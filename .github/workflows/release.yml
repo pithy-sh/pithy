@@ -289,6 +289,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bun run version
 
+      # `bun run version` ends by settling the lockfile: in a checkout the job has already installed, the
+      # first `bun install --lockfile-only` after the bump records the new versions and keeps the old peer
+      # ranges, and a second records the ranges. This holds the commit below to a lockfile one more pass
+      # would not change, before anything publishes.
+      - name: Lockfile matches the manifests
+        run: bun scripts/lockfile.ts --check
+
       # Step 3. Build, **after** the bump and never before it — #476.
       #
       # This step used to sit above `Snapshot the changesets`, and moving it is the whole of what that
@@ -296,8 +303,9 @@ jobs:
       # and the root `version` script chains `stampVersions.ts`, which rewrites each package's
       # `src/version.generated.ts` from the manifest beside it. Both are inputs to the build.
       #
-      # The third is `bun install --lockfile-only`, and it is there because Changesets does not touch the
-      # lockfile. Eleven packages' recorded versions drifted before anybody noticed — `bun.lock` said
+      # The third is `scripts/lockfile.ts`, which repeats `bun install --lockfile-only` until a pass changes
+      # nothing, and it is there because Changesets does not touch the lockfile. Eleven packages' recorded
+      # versions drifted before anybody noticed — `bun.lock` said
       # `@pithy-sh/auth` was 0.6.3 while its manifest said 0.6.4 — because every release rewrote the
       # manifests and left the lockfile behind. Nothing failed over it, which is why it accumulated:
       # `bun install` reports no change to the resolved graph, so the drift is invisible until somebody

@@ -237,7 +237,11 @@ jobs:
             turbo-verify-${{ github.ref_name }}-
             turbo-verify-main-
 
-      # CI sets CI=true, so `bun install` freezes the lockfile (no --frozen-lockfile needed).
+      # Before the install, which reconciles a lockfile whose peer ranges disagree with the manifests and
+      # exits 0, so after it a stale `bun.lock` is already level on disk. This reads the committed one.
+      - name: Lockfile matches the manifests
+        run: bun scripts/lockfile.ts --check
+
       - name: Install
         run: bun install
 
