@@ -27,7 +27,7 @@ app.post(
 - **`maxAgeSeconds`** is the window, a whole number above zero. Five minutes suits a secret shown once; fifteen suits a settings change. It is the route's own, so two routes can hold two windows.
 - **`purpose`** names what the route protects as `<domain>/<reason>`, in your app's own domain. It is recorded on every refusal.
 
-Both are checked when the route is declared. A `maxAgeSeconds` of `0`, `2.5` or `"300"`, or a `purpose` that is not `<domain>/<reason>`, throws at startup rather than on a request.
+Both are checked when the route is declared, and a capability's routes are declared when they load. A `maxAgeSeconds` of `0`, `2.5` or `"300"`, or a `purpose` that is not `<domain>/<reason>`, throws as the module that mounts the routes loads: on the first request that reaches one of them, and when `pithy contract` reads the route table.
 
 ## What it checks
 
