@@ -1,6 +1,6 @@
 {
   "name": "@pithy-sh/support",
-  "version": "0.8.10",
+  "version": "0.9.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -41,13 +41,13 @@
     "tldts": "^7.4.10"
   },
   "peerDependencies": {
-    "@pithy-sh/auth": "^0.18.0",
-    "@pithy-sh/core": "^0.27.0",
-    "@pithy-sh/email": "^0.11.2",
-    "@pithy-sh/payments": "^0.9.2",
-    "@pithy-sh/secrets": "^0.6.15",
-    "@pithy-sh/storage": "^0.7.13",
-    "@pithy-sh/vector": "^0.5.15",
+    "@pithy-sh/auth": "^0.19.0",
+    "@pithy-sh/core": "^0.28.0",
+    "@pithy-sh/email": "^0.12.0",
+    "@pithy-sh/payments": "^0.10.0",
+    "@pithy-sh/secrets": "^0.7.0",
+    "@pithy-sh/storage": "^0.8.0",
+    "@pithy-sh/vector": "^0.6.0",
     "hono": "^4.13.2",
     "kysely": "^0.29.0",
     "zod": "^4.4.0"

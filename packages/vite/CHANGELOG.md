@@ -1,5 +1,12 @@
 # @pithy-sh/vite
 
+## 0.28.0
+
+### Patch Changes
+
+- Updated dependencies [[`615f790`](https://github.com/pithy-sh/pithy/commit/615f7904d08e30e0b4c11d195ac81191d14254b9), [`0520147`](https://github.com/pithy-sh/pithy/commit/05201479b4e0201f8b68d6333e41e0a96d526d5b)]:
+  - @pithy-sh/core@0.28.0
+
 ## 0.27.0
 
 ### Minor Changes
