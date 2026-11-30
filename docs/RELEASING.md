@@ -306,6 +306,8 @@ Nothing is backfilled. Retroactively deciding whether a two-year-old patch was s
 
 **`changeset version` exits 1 with no changesets.** There is nothing to release. Expected under `@changesets/cli` 3.0.0.
 
+**`Lockfile matches the manifests` fails.** `bun.lock` does not match the `package.json` files, so one more `bun install --lockfile-only` would change it. Changesets rewrites every manifest and never the lockfile, and in a checkout that is already installed bun takes two lockfile passes to catch up: the first records the new versions, the second the new peer ranges. So the root `version` script ends with `scripts/lockfile.ts`, which repeats the pass until one changes nothing, and this step checks that it did. It runs before the build, so nothing has published. Read the diff it leaves in the job's log, fix whatever kept the lockfile moving, and dry-run again. The same check runs on every pull request; there, run `bun run lockfile` and commit `bun.lock`.
+
 **`npm error 404 Not Found - PUT https://registry.npmjs.org/@pithy-sh%2f<name>`** on an OIDC publish. The trusted publisher is missing or points at the wrong workflow. Check `npm trust list @pithy-sh/<name>` — the repository must be `pithy-sh/pithy` and the file `release.yml`.
 
 **`npm trust` refuses.** It needs npm 11.15.0+, 2FA on your account, write access to the package, and the package to already exist.
