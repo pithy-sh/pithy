@@ -7,8 +7,10 @@ import { adminRouteTable, type DeclaredRoute, declareRoutes } from "@pithy-sh/co
 import { DEV_LOGIN_ROUTE } from "@pithy-sh/core/src/seed/devLogin";
 import { attestationIsConfigured } from "../attestation/config";
 import type { AuthConfig } from "../capability";
+import { handleSettings } from "../handle/config";
 import type { SignInMethods } from "../instance/signInMethods";
 import { authAdminRoutes } from "./guards";
+import { HANDLE_PATHS } from "./handlePaths";
 
 /**
  * Whether the dev sign-in route mounts in this composition. Two gates, independently: the composition's
@@ -38,8 +40,8 @@ function emailSignInTable(methods: SignInMethods): (readonly ["GET" | "POST", st
 
 /**
  * Every route the auth capability mounts, in the order it mounts them: the dev sign-in when it mounts, the
- * attestation routes once any environment has an attestation block, the session and account routes, the
- * email sign-in endpoints `methods` leaves on, the management surface, and Better Auth's catch-all last.
+ * attestation routes once any environment has an attestation block, the session and account routes, the handle
+ * routes under `handles`, the email sign-in endpoints `methods` leaves on, the management surface, and Better Auth's catch-all last.
  */
 export function authRouteTable(config: AuthConfig, devLogin: boolean): DeclaredRoute[] {
   const base = config.basePath;
@@ -61,6 +63,13 @@ export function authRouteTable(config: AuthConfig, devLogin: boolean): DeclaredR
       ["POST", "/link-social"],
       ["POST", "/unlink-account"],
       ["GET", "/profile/image"],
+      ...(handleSettings(config.handles) === null
+        ? []
+        : ([
+            ["GET", HANDLE_PATHS.own],
+            ["PUT", HANDLE_PATHS.own],
+            ["POST", HANDLE_PATHS.lookup],
+          ] as const)),
       ...emailSignInTable(config.methods),
     ]),
     ...adminRouteTable(authAdminRoutes(base)),

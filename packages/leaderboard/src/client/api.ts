@@ -176,6 +176,8 @@ export interface RankedEntry {
   rank: number;
   /** The tier the score falls in, or null when the board has no tiers. */
   tier: string | null;
+  /** The player's public handle, with `include: "handle"`: null when they have none. Absent otherwise. */
+  handle?: string | null;
 }
 
 /** A page of ranked entries from one board and window. */
@@ -206,6 +208,8 @@ export interface OwnRank {
   visible: boolean;
   /** True when `rank` came from the stored column and may lag the score beside it. */
   rankStale: boolean;
+  /** The caller's public handle, with `include: "handle"`: null when they have none. Absent otherwise. */
+  handle?: string | null;
 }
 
 /** Which window a call reads or writes. Omit `window` for the one open now. */
@@ -214,8 +218,17 @@ export interface WindowOptions {
   window?: string;
 }
 
+/** What a read returns beside each entry. */
+export interface IncludeOptions {
+  /** `"handle"` returns each player's public handle, where the Worker composes `auth({ handles })`. */
+  include?: "handle";
+}
+
+/** The caller's own rank. */
+export interface OwnRankOptions extends WindowOptions, IncludeOptions {}
+
 /** A page of the top of a board. */
-export interface TopOptions extends WindowOptions {
+export interface TopOptions extends WindowOptions, IncludeOptions {
   /** How many entries, 1 to 100. The Worker defaults to 20. */
   limit?: number;
   /** How many entries to skip. */
@@ -223,7 +236,7 @@ export interface TopOptions extends WindowOptions {
 }
 
 /** The slice of a board around the caller. */
-export interface AroundOptions extends WindowOptions {
+export interface AroundOptions extends WindowOptions, IncludeOptions {
   /** How many entries either side of the caller, 1 to 25. The Worker defaults to 5. */
   radius?: number;
 }
@@ -401,7 +414,13 @@ function isRankedEntry(value: unknown): value is RankedEntry {
   if (!isRecord(value)) return false;
   if (!isText(value.userId) || !isNumber(value.score) || !isText(value.achievedAt) || !isNumber(value.rank))
     return false;
-  return value.tier === null || isText(value.tier);
+  if (value.tier !== null && !isText(value.tier)) return false;
+  return isHandle(value.handle);
+}
+
+/** Whether a value is a handle as a read returns one: text, null, or absent. */
+function isHandle(value: unknown): boolean {
+  return value === undefined || value === null || isText(value);
 }
 
 function isBoardPage(value: unknown): value is BoardPage {
@@ -419,7 +438,7 @@ function isOwnRank(value: unknown): value is OwnRank {
   if (!isText(value.board) || !isText(value.window) || !isText(value.userId) || !isNumber(value.score)) return false;
   if (value.rank !== null && !isNumber(value.rank)) return false;
   if (value.tier !== null && !isText(value.tier)) return false;
-  return typeof value.visible === "boolean" && typeof value.rankStale === "boolean";
+  return typeof value.visible === "boolean" && typeof value.rankStale === "boolean" && isHandle(value.handle);
 }
 
 function isSubmitResult(value: unknown): value is { window: string } {
@@ -463,7 +482,7 @@ export function readTop(
   page: TopOptions = {},
   options: LeaderboardClientOptions = {},
 ): Promise<LeaderboardResult<BoardPage>> {
-  const search = query({ window: page.window, limit: page.limit, offset: page.offset });
+  const search = query({ window: page.window, limit: page.limit, offset: page.offset, include: page.include });
   return read(`/${boardPath(board)}/top${search}`, { method: "GET" }, options, isBoardPage);
 }
 
@@ -473,17 +492,24 @@ export function readSegment(
   page: SegmentOptions,
   options: LeaderboardClientOptions = {},
 ): Promise<LeaderboardResult<BoardPage>> {
-  const body = { userIds: page.userIds, limit: page.limit, offset: page.offset, window: page.window };
+  const body = {
+    userIds: page.userIds,
+    limit: page.limit,
+    offset: page.offset,
+    window: page.window,
+    include: page.include,
+  };
   return read(`/${boardPath(board)}/segment`, json("POST", body), options, isBoardPage);
 }
 
 /** The caller's own standing on `board`. */
 export function readOwnRank(
   board: string,
-  at: WindowOptions = {},
+  at: OwnRankOptions = {},
   options: LeaderboardClientOptions = {},
 ): Promise<LeaderboardResult<OwnRank>> {
-  return read(`/${boardPath(board)}/me${query({ window: at.window })}`, { method: "GET" }, options, isOwnRank);
+  const search = query({ window: at.window, include: at.include });
+  return read(`/${boardPath(board)}/me${search}`, { method: "GET" }, options, isOwnRank);
 }
 
 /** The players ranked around the caller on `board`. */
@@ -492,7 +518,7 @@ export function readAround(
   around: AroundOptions = {},
   options: LeaderboardClientOptions = {},
 ): Promise<LeaderboardResult<BoardPage>> {
-  const search = query({ window: around.window, radius: around.radius });
+  const search = query({ window: around.window, radius: around.radius, include: around.include });
   return read(`/${boardPath(board)}/around${search}`, { method: "GET" }, options, isBoardPage);
 }
 

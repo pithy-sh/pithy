@@ -25,6 +25,7 @@ import type { AuthWiring } from "../capability";
 import { resolveDb } from "../data/binding";
 import { authDatabase } from "../data/tables";
 import { deleteDevice, deviceSessionTokens, listDevices } from "../device/registry";
+import { handleSettings } from "../handle/config";
 import type { SignInMethods } from "../instance/signInMethods";
 import { noticedRefusal } from "../lifecycle/enforce";
 import { lifecycleDeps } from "../lifecycle/request";
@@ -41,6 +42,7 @@ import {
 import { registerAuthAdminRoutes } from "./adminRoutes";
 import { guardErrorCallbackURL } from "./errorCallbackUrl";
 import { apiErrorToPithy } from "./errors";
+import { registerHandleRoutes } from "./handleRoutes";
 import { exchangeHandoff, handOffToApp, startNativeSignIn } from "./handoff";
 import { admitsRefusedAccount, lifecycleRedirect } from "./lifecycleGate";
 import { accountHolder, requireAccountHolder, requireAuthUnnarrowed } from "./middleware";
@@ -165,6 +167,7 @@ function db(c: Ctx, wiring: AuthWiring) {
  * | `GET  /devices`            | bearer/session  | none                        |
  * | `POST /devices/revoke`     | bearer/session  | json `RevokeDeviceBody`     |
  * | `DELETE /account`          | bearer/session  | json `DeleteAccountBody`    |
+ * | `* /handle`, `/handles/*`  | see `./handleRoutes` | under `handles` only   |
  * | `*    /admin/*`            | control-plane   | see `./adminRoutes`         |
  *
  * The catch-all takes NO validator, deliberately: `handleBetterAuth` hands Better Auth `c.req.raw`,
@@ -368,6 +371,10 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
       requireAuthUnnarrowed(),
       (c) => serveMyImage(c, wiring),
     );
+
+    // The handle routes, under `handles` only. Ahead of the catch-all, or they are dead.
+    const handles = handleSettings(wiring.config.handles);
+    if (handles) registerHandleRoutes(wiring, handles)(app);
 
     // The email sign-in endpoints this composition offers, so the contract names each one. Better Auth answers them.
     for (const route of emailSignInRoutes(wiring.config.methods)) {

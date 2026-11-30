@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import type { Migration } from "kysely/migration";
 import { auth_0001_init } from "./0001_init";
 import { auth_0002_session_authenticated_at } from "./0002_session_authenticated_at";
 import { auth_0003_account_issuer_nullable } from "./0003_account_issuer_nullable";
@@ -12,6 +13,7 @@ import { auth_0008_last_active } from "./0008_last_active";
 import { auth_0009_attestation_challenges } from "./0009_attestation_challenges";
 import { auth_0010_app_attest_keys } from "./0010_app_attest_keys";
 import { auth_0011_retained_basis_key } from "./0011_retained_basis_key";
+import { auth_0012_handles } from "./0012_handles";
 
 /**
  * Every migration `@pithy-sh/auth` ships, keyed as `pithy migrate` composes them.
@@ -39,3 +41,16 @@ export const AUTH_MIGRATIONS = {
   "0010_app_attest_keys": auth_0010_app_attest_keys,
   "0011_retained_basis_key": auth_0011_retained_basis_key,
 } as const;
+
+/**
+ * The migrations `auth({ handles })` adds, beside {@link AUTH_MIGRATIONS}. Composed only while handles are on, so a
+ * project without them has neither table.
+ */
+export const AUTH_HANDLE_MIGRATIONS = {
+  "0012_handles": auth_0012_handles,
+} as const;
+
+/** Every migration a composition runs: the kit's own, and the handle tables when handles are on. */
+export function authMigrations(handles: boolean): Record<string, Migration> {
+  return handles ? { ...AUTH_MIGRATIONS, ...AUTH_HANDLE_MIGRATIONS } : { ...AUTH_MIGRATIONS };
+}

@@ -10,6 +10,7 @@ import { deferredMiddleware } from "@pithy-sh/core/src/capability/deferred";
 import { type PurgeStep, purgeSteps } from "@pithy-sh/core/src/capability/purge";
 import { type AmbientEnv, ambientEnv } from "@pithy-sh/core/src/env/ambient";
 import { ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import type { PublicIdentity } from "@pithy-sh/core/src/identity/publicIdentity";
 import type { EmailCapability } from "@pithy-sh/email/src/capability";
 import { isEmailCapability } from "@pithy-sh/email/src/capability";
 import { isTurnstileCapability, type TurnstileCapability } from "@pithy-sh/turnstile/src/capability";
@@ -24,7 +25,8 @@ import { AttestationConfig, attestationFor, testAssertionAllowedIn } from "./att
 import { type AttestationVerifiers, PLATFORM_VERIFIERS } from "./attestation/verifier";
 import { AuthAuditActions } from "./audit/actions";
 import type { AuthClientProjection } from "./client/projection";
-import { authTables } from "./data/tables";
+import { authHandleTables, authTables } from "./data/tables";
+import { HandlesConfig, handleSettings } from "./handle/config";
 import type { HookRuntime } from "./hooks/runtime";
 import { baseURLResolver } from "./http/baseUrl";
 import { publishSameOrigin } from "./http/csrf";
@@ -45,7 +47,7 @@ import type { McpHost, McpWiring } from "./mcp/host";
 import { isMcpCapability } from "./mcp/marker";
 import { AUTH_MIGRATION_ORDER } from "./migrations/0001_init";
 import { authPluginPlan } from "./migrations/pluginTables";
-import { AUTH_MIGRATIONS } from "./migrations/set";
+import { authMigrations } from "./migrations/set";
 import { type AuthPeer, authPeer } from "./peer";
 import { AUTH_PROCESSING } from "./processing/activities";
 import { authAddressOf, authPurgeContribution } from "./purge/contribution";
@@ -201,6 +203,7 @@ export const AuthConfig = z
     attestation: AttestationConfig.prefault({}).describe(
       "Native app attestation on the email send routes, per environment. An environment with a block takes an attestation in the `x-pithy-attestation` header in place of a Turnstile token, and requires one when turnstile is not composed. Apple App Attest and Google Play Integrity are verified, and the test assertion in a test environment. See the README's attestation section.",
     ),
+    handles: HandlesConfig,
     plugins: z
       .array(AuthPlugin)
       .default([])
@@ -517,6 +520,8 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
   // And the tables those plugins imply, derived now so a collision is a config error at `auth()` rather
   // than a half-applied migration against a database with no transactional DDL.
   const pluginPlan = authPluginPlan(resolved.plugins);
+  // Public handles, or null when they are off: then no table, no migration, no route and no identity is composed.
+  const handles = handleSettings(resolved.handles);
   const wiring: AuthWiring = {
     config: resolved,
     resolveGithubUserInfo,
@@ -540,6 +545,18 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
       "*",
       deferredMiddleware(async () => (await import("./http/middleware")).sessionResolver(wiring)),
     );
+  };
+
+  // The public-identity seam, filled from the handle table. The lookup module loads on the first lookup.
+  const publicIdentityMiddleware: PithyMiddleware = (app) => {
+    app.use("*", async (c, next) => {
+      const env = c.env as Record<string, unknown>;
+      c.set("publicIdentity", {
+        handles: true,
+        handlesOf: async (userIds) => (await import("./handle/identity")).handlesFor(env, resolved.database, userIds),
+      } satisfies PublicIdentity);
+      await next();
+    });
   };
 
   const rateLimitMiddleware: PithyMiddleware = (app) => {
@@ -588,7 +605,7 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
     databases: {
       app: {
         binding: resolved.database,
-        tables: authTables,
+        tables: handles ? { ...authTables, ...authHandleTables } : authTables,
         migrationOrder: AUTH_MIGRATION_ORDER,
         // One namespace, one order. `AUTH_MIGRATION_ORDER` is stable forever — renumbering it would
         // rename `0300_auth_0001_init` and re-run every applied auth migration.
@@ -601,11 +618,11 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
         // Every kit migration, from one definition — see `migrations/set.ts` for why it is not written
         // out here. Appended, never folded into `0001`: this capability has shipped, so that migration is
         // history and re-shaping it would re-shape a database somebody is already running.
-        migrations: { ...AUTH_MIGRATIONS, ...pluginPlan.migrations },
+        migrations: { ...authMigrations(handles !== null), ...pluginPlan.migrations },
       },
     },
     // What erasing a person means for the `pithy_auth_*` tables, and what exporting them hands back.
-    purge: [authPurgeContribution(resolved.database, pluginPlan.userTables)],
+    purge: [authPurgeContribution(resolved.database, pluginPlan.userTables, handles)],
     processing: AUTH_PROCESSING,
     // How a purge's record is read back for the control plane's erasure attestation.
     erasureRecords: authErasureRecords(resolved.database),
@@ -699,7 +716,12 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
     // Order matters: the same-origin policy is published first, so it is on the request before any
     // route can gate on it; then the tier-1 edge rate limiter (before session resolution touches D1);
     // then the session-resolution middleware fills the AuthContext.
-    middleware: [publishSameOrigin(wiring), rateLimitMiddleware, sessionMiddleware],
+    middleware: [
+      publishSameOrigin(wiring),
+      rateLimitMiddleware,
+      sessionMiddleware,
+      ...(handles ? [publicIdentityMiddleware] : []),
+    ],
     // The dev-login redirect goes on **first**, and the reason is `basePath`: it defaults to `/auth`,
     // but an adopter may mount auth at the root, and Better Auth's catch-all (`${basePath}/*`) returns
     // a Response, which ends the chain. Registered after it, `/__pithy/dev-login` would be a route the

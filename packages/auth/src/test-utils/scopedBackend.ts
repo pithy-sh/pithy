@@ -12,7 +12,7 @@ import { type SecretFixture, seedSecrets } from "@pithy-sh/secrets/src/test-util
 import type { Migration } from "kysely/migration";
 import { authSecretsRegistry } from "../instance/secrets";
 import { AUTH_MIGRATION_ORDER } from "../migrations/0001_init";
-import { AUTH_MIGRATIONS } from "../migrations/set";
+import { authMigrations } from "../migrations/set";
 import { dropOrder } from "./dropOrder";
 import { signInTestUser } from "./signIn";
 
@@ -56,7 +56,8 @@ export interface ExtraMigrations {
 }
 
 /**
- * Drop every table, re-run every migration the composition needs, then seed the secrets it resolves.
+ * Drop every table, re-run every migration the composition needs, then seed the secrets it resolves. `handles` adds
+ * the migration `auth({ handles })` composes.
  *
  * Every table rather than a list of them, so a suite composing a capability beside auth does not have to
  * restate what that capability's migrations create, and a second test never meets the first one's rows.
@@ -66,10 +67,16 @@ export interface ExtraMigrations {
 export async function prepareScopedBackend(
   env: SecretsStoreEnv & { DB: D1Database },
   extra: readonly ExtraMigrations[] = [],
+  options: { handles?: boolean } = {},
 ): Promise<void> {
   await dropEveryTable(env.DB);
   const provider = createMigrationRegistry([
-    { database: "app", namespace: "auth", order: AUTH_MIGRATION_ORDER, migrations: AUTH_MIGRATIONS },
+    {
+      database: "app",
+      namespace: "auth",
+      order: AUTH_MIGRATION_ORDER,
+      migrations: authMigrations(options.handles ?? false),
+    },
     { database: "app", namespace: "email", order: EMAIL_MIGRATION_ORDER, migrations: { "0001_init": email_0001_init } },
     ...extra.map((entry) => ({ database: "app", ...entry })),
   ]).app;

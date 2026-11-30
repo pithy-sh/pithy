@@ -5,7 +5,7 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { MIGRATION_TABLE } from "@pithy-sh/core/src/migrations/bookkeeping";
 import { rollbackMigration } from "@pithy-sh/core/src/migrations/runner";
 import type { MigrationProvider } from "kysely/migration";
-import type { AUTH_MIGRATIONS } from "../migrations/set";
+import type { AUTH_HANDLE_MIGRATIONS, AUTH_MIGRATIONS } from "../migrations/set";
 
 /**
  * Roll the auth chain back until `key` is no longer applied, so a migration's own `down` is reached however many
@@ -14,7 +14,7 @@ import type { AUTH_MIGRATIONS } from "../migrations/set";
 export async function rollbackThrough(
   d1: D1Database,
   provider: MigrationProvider,
-  key: keyof typeof AUTH_MIGRATIONS,
+  key: keyof typeof AUTH_MIGRATIONS | keyof typeof AUTH_HANDLE_MIGRATIONS,
 ): Promise<void> {
   const applied = async () =>
     (await d1.prepare(`select name from ${MIGRATION_TABLE} where name like ? limit 1`).bind(`%auth_${key}`).first()) !==

@@ -424,6 +424,25 @@ const AuthExportTransition = z
     "One transition in the account's history. The operator's identity is theirs, not the person's, so it is not here.",
   );
 
+/** An account's public handle, as its export holds it. */
+const AuthExportHandle = z
+  .object({
+    handle: z.string().describe("The handle as the person typed it."),
+    setAt: z.iso.datetime().describe("When the account first set a handle, ISO-8601."),
+    changedAt: z.iso.datetime().nullable().describe("When it last changed after the first set, ISO-8601, or null."),
+    held: z
+      .array(
+        z
+          .object({
+            folded: z.string().describe("The handle given up, in the folded form uniqueness is judged by."),
+            expiresAt: z.iso.datetime().describe("When the hold ends, ISO-8601."),
+          })
+          .describe("A handle given up, held for this account to take back."),
+      )
+      .describe("Every handle this account gave up that is still held for it."),
+  })
+  .describe("The account's public handle, and the handles held for it.");
+
 /**
  * What `@pithy-sh/auth` holds about one account, as its purge contribution exports it — the `data` of
  * the `auth` entry in an export.
@@ -456,6 +475,11 @@ export const AuthUserExport = z
       .record(z.string(), z.array(z.record(z.string(), z.unknown())))
       .describe(
         "The account's rows in each table a composed Better Auth plugin created keyed by `userId` — two-factor, passkeys, API keys — keyed by table. Without a column that holds a credential. Empty when no such plugin is composed.",
+      ),
+    handle: AuthExportHandle.nullable()
+      .optional()
+      .describe(
+        "The account's public handle, or null when it has none. Absent from a Worker that does not compose `auth({ handles })`.",
       ),
   })
   .describe("Everything `@pithy-sh/auth` holds about one account, without a credential.");
@@ -658,3 +682,30 @@ export const AccountDeleteResponse = z
   })
   .describe("The caller's own account, deleted: when its data will be erased, and whether they were mailed.");
 export type AccountDeleteResponse = z.output<typeof AccountDeleteResponse>;
+
+/** `GET {base}/handle` and `PUT {base}/handle`: the caller's own handle. */
+export const OwnHandleResponse = z
+  .object({
+    handle: z.string().nullable().describe("The caller's handle as they typed it, or null when they have none."),
+    changeableAt: z.iso
+      .datetime()
+      .nullable()
+      .describe("When the handle may change next, ISO-8601, or null when it may change now."),
+  })
+  .describe("The caller's own public handle, and when it may next change.");
+export type OwnHandleResponse = z.output<typeof OwnHandleResponse>;
+
+/** `POST {base}/handles/lookup` on a hit. A miss is 404 `core/not_found`. Never an account id. */
+export const HandleLookupResponse = z
+  .object({
+    handle: z
+      .string()
+      .describe("The handle as its owner shows it, or as asked when it is held and has no owner to show it."),
+    held: z
+      .boolean()
+      .describe(
+        "True when nobody shows the handle and it is not free: it was given up or its account erased, and it is held until the cooldown ends.",
+      ),
+  })
+  .describe("The handle is taken.");
+export type HandleLookupResponse = z.output<typeof HandleLookupResponse>;

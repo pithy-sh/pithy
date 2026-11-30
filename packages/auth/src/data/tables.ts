@@ -8,6 +8,7 @@ import { AppAttestKey } from "./appAttestKey";
 import { AttestationChallenge } from "./attestationChallenge";
 import { Account, Jwks, RateLimit, Session, User, Verification } from "./betterAuth";
 import { Device } from "./device";
+import { HandleHold, UserHandle } from "./handle";
 import { RotatedToken } from "./rotatedToken";
 import { UserLifecycleEvent } from "./userLifecycle";
 import { VerificationOutcome } from "./verificationOutcome";
@@ -43,4 +44,22 @@ export type AuthDatabase = Kysely<DatabaseSchema<AuthTables>>;
 /** Build the auth Kysely over a D1 binding. Carries `CamelCasePlugin`, so query code stays camelCase. */
 export function authDatabase(d1: D1Database): AuthDatabase {
   return createDatabase(d1, authTables);
+}
+
+/**
+ * The tables `auth({ handles })` adds: each account's handle, and the handles held after a change or an erasure.
+ * Declared and migrated only while handles are on.
+ */
+export const authHandleTables = {
+  pithyAuthHandles: UserHandle,
+  pithyAuthHandleHolds: HandleHold,
+};
+export type AuthHandleTables = typeof authHandleTables;
+
+/** The auth Kysely with the handle tables beside the rest. */
+export type HandleDatabase = Kysely<DatabaseSchema<AuthTables & AuthHandleTables>>;
+
+/** Build the auth Kysely with the handle tables, over a D1 binding. */
+export function handleDatabase(d1: D1Database): HandleDatabase {
+  return createDatabase(d1, { ...authTables, ...authHandleTables });
 }

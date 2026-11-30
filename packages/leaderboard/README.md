@@ -16,6 +16,10 @@ _Everything else is on the site. `pithy.sh/docs` is canonical — new prose goes
 
 A board whose key follows your content — one per level, per player-made level, per variation — is a family, not a list. `families: [{ pattern: "level/:levelId", direction: "asc" }]` declares the shape once; `POST /leaderboard/level/abc` and every read under it address the board `level/abc`, made by its first accepted score. A read before then answers an empty board. An optional `allow(key, c)` refuses an id the Worker does not know before anything is written, as `leaderboard/board_not_found`. An instance ranks, windows, moderates, purges and exports exactly as a configured board does, and its shape is fixed once it has entries: change the family and an instance that already has scores refuses the next one with `leaderboard/board_immutable`, while a new instance takes the new shape. An id is letters, digits, dashes and underscores, up to 64 characters, and cannot be `segment`. Instances are never removed, and nothing caps how many a family has; `allow` is how you bound them.
 
+## Player handles
+
+The top, around, segment and own-rank reads take `include=handle` (in the body for a segment) and return each player's public handle beside their entry, from `auth({ handles: true })`: null for a player who has none. The handles for a page come from one batched call to core's `PublicIdentity` seam, `c.var.publicIdentity`, so the leaderboard never reads auth's tables. In a Worker without handles the field is absent, not an error. `readTop`, `readAround`, `readSegment` and `readOwnRank` in the web client take `include: "handle"`.
+
 ## Clients
 
 A web app the Worker serves calls the routes through `@pithy-sh/leaderboard/src/client/api`, on its own origin and nowhere else. A mobile app or a game engine generates its client from the Worker's `openapi.json`, which `pithy contract` writes.

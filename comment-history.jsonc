@@ -145,7 +145,6 @@
     "packages/auth/src/migrations/0007_erasure_record.ts": 1,
     "packages/auth/src/migrations/pluginTables.ts": 2,
     "packages/auth/src/peer.ts": 1,
-    "packages/auth/src/purge/contribution.ts": 3,
     "packages/auth/src/purge/retryPolicy.ts": 1,
     "packages/auth/src/purge/specs.ts": 1,
     "packages/auth/src/purge/start.ts": 1,

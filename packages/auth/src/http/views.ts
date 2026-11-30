@@ -6,6 +6,7 @@ import type { Account, Session, User } from "../data/betterAuth";
 import type { Device } from "../data/device";
 import type { UserLifecycleEvent } from "../data/userLifecycle";
 import { type VerificationOutcome, verificationStateAt } from "../data/verificationOutcome";
+import type { HandleExport } from "../handle/store";
 import { type AccountStanding, accountStanding } from "../lifecycle/state";
 import type {
   DeleteTransition,
@@ -240,6 +241,8 @@ export function authUserExportView(input: {
   history: readonly UserLifecycleEvent[];
   verifications?: readonly VerificationOutcome[];
   plugins?: Record<string, Record<string, unknown>[]>;
+  /** The account's handle, null for none, or absent when handles are not composed. */
+  handle?: HandleExport | null;
 }): AuthUserExport {
   const { user } = input;
   return {
@@ -265,6 +268,7 @@ export function authUserExportView(input: {
     })),
     verifications: (input.verifications ?? []).map((row) => verificationView(row, input.now)),
     plugins: input.plugins ?? {},
+    ...(input.handle === undefined ? {} : { handle: input.handle }),
   };
 }
 
