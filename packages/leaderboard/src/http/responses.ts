@@ -24,6 +24,13 @@ export const RankedEntryView = z
     achievedAt: z.iso.datetime().describe("When the score that counts was recorded, ISO-8601."),
     rank: z.number().int().describe("Position on the board, from 1. Ties share a rank."),
     tier: z.string().nullable().describe("The tier the score falls in, or null when the board has no tiers."),
+    handle: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
+      ),
   })
   .describe("One ranked player on a board.");
 export type RankedEntryView = z.infer<typeof RankedEntryView>;
@@ -51,6 +58,13 @@ export const OwnRank = z
     tier: z.string().nullable().describe("The caller's tier, or null when the board has no tiers."),
     visible: z.boolean().describe("Whether the caller appears to other players. False after they opted out."),
     rankStale: z.boolean().describe("True when `rank` came from the stored column and may lag the score beside it."),
+    handle: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "The caller's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
+      ),
   })
   .describe("The caller's own standing on a board.");
 export type OwnRank = z.infer<typeof OwnRank>;

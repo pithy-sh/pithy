@@ -120,6 +120,10 @@ export const EXIT_CLASS_BY_CODE = {
   "testers/invalid_token": "usage",
   "turnstile/missing_token": "usage",
   "auth/attestation_missing": "usage",
+  "auth/handle_charset": "usage",
+  "auth/handle_in_review": "usage",
+  "auth/handle_length": "usage",
+  "auth/handle_rejected": "usage",
   "validation/invalid_input": "usage",
   "vector/dimension_mismatch": "usage",
   "vector/filter_too_large": "usage",
@@ -224,6 +228,8 @@ export const EXIT_CLASS_BY_CODE = {
   "testers/withdrawn": "precondition",
   "turnstile/failed": "precondition",
   "auth/attestation_failed": "precondition",
+  "auth/handle_cooldown": "precondition",
+  "auth/handle_taken": "precondition",
   "vector/index_not_found": "precondition",
   // Upstream or transient (4): a service the kit does not control failed or asked us to slow down. Three
   // are 500s by status and upstream by cause — enrichment, multipart assembly and classification each fail

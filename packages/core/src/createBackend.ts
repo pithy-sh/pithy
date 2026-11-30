@@ -28,6 +28,7 @@ import { rateLimitGate } from "./http/rateLimitDeclarations";
 import { describeRoute } from "./http/routeSpec";
 import { assertMessageDomains, catalogFor, composeMessages } from "./i18n/registry";
 import { bakedTranslator, DEFAULT_LOCALE, deferredTranslator } from "./i18n/translator";
+import { noPublicIdentity } from "./identity/publicIdentity";
 import { buildKvRegistry, composeKv, type KvRegistry } from "./kv/namespaces";
 import { loggingErrorHandler } from "./logger/errorHandler";
 import type { Logger } from "./logger/logger";
@@ -344,6 +345,8 @@ export function createBackend<
     if (c.get("moderator") === undefined) {
       c.set("moderator", guardModerator(moderation.moderator, { timeoutMs: moderation.timeoutMs, log: c.var.log }));
     }
+    // No handles until `@pithy-sh/auth`'s middleware publishes them, so a reader leaves the field out.
+    if (c.get("publicIdentity") === undefined) c.set("publicIdentity", noPublicIdentity);
     if (c.get("db") === undefined) c.set("db", buildDbRegistry(env, databases));
     if (c.get("kv") === undefined) c.set("kv", buildKvRegistry(env, namespaces, c.var.log));
     if (c.get("workflows") === undefined) c.set("workflows", buildWorkflowDispatcher(env, workflows, c.var.log));

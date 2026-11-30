@@ -728,3 +728,45 @@ describe("auth<Env>()", () => {
     expect(cap.lifecycleHooks.onUserPurged).toBe(onUserPurged);
   });
 });
+
+describe("public handles", () => {
+  const handleRoutes = ["GET /auth/handle", "PUT /auth/handle", "POST /auth/handles/lookup"];
+  const declared = (cap: AuthCapability) =>
+    (cap.routes?.declared ?? []).map((route) => `${route.method} ${route.path}`);
+
+  test("off by default: no table, no migration, no route in the declared table, no identity middleware", () => {
+    const cap = build();
+    expect(cap.authConfig.handles).toBe(false);
+    const db = cap.databases?.app;
+    expect(Object.keys(db?.tables ?? {})).not.toContain("pithyAuthHandles");
+    expect(Object.keys(db?.tables ?? {})).not.toContain("pithyAuthHandleHolds");
+    expect(Object.keys(db?.migrations ?? {})).not.toContain("0012_handles");
+    for (const route of handleRoutes) expect(declared(cap)).not.toContain(route);
+    expect(cap.middleware?.length).toBe(3);
+  });
+
+  test("handles: true adds the migration, both tables, the three routes and the identity middleware", () => {
+    const cap = build({ handles: true });
+    const db = cap.databases?.app;
+    expect(Object.keys(db?.tables ?? {})).toEqual(expect.arrayContaining(["pithyAuthHandles", "pithyAuthHandleHolds"]));
+    expect(Object.keys(db?.migrations ?? {}).at(-1)).toBe("0012_handles");
+    expect(db?.migrationOrder).toBe(AUTH_MIGRATION_ORDER);
+    expect(declared(cap)).toEqual(expect.arrayContaining(handleRoutes));
+    // The handle routes are ahead of Better Auth's catch-all, which is last.
+    expect(declared(cap).at(-1)).toBe("ALL /auth/*");
+    expect(cap.middleware?.length).toBe(4);
+  });
+
+  test("takes a length range and a cooldown, and refuses a range that cannot hold a handle", () => {
+    expect(build({ handles: { minLength: 4, cooldownHours: 1 } }).authConfig.handles).toEqual({
+      minLength: 4,
+      maxLength: 20,
+      cooldownHours: 1,
+    });
+    expect(() => build({ handles: { minLength: 9, maxLength: 3 } })).toThrow();
+  });
+
+  test("the config key describes itself", () => {
+    expect(AuthConfig.shape.handles.description).toMatch(/handle/);
+  });
+});

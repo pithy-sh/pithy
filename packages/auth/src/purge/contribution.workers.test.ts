@@ -7,12 +7,20 @@ import { createMigrationRegistry } from "@pithy-sh/core/src/migrations/registry"
 import { runMigrations } from "@pithy-sh/core/src/migrations/runner";
 import { twoFactor } from "better-auth/plugins/two-factor";
 import { beforeEach, describe, expect, test } from "vitest";
+import { handleDatabase } from "../data/tables";
+import { HandleSettings } from "../handle/config";
+import { setHandle } from "../handle/store";
 import { AuthUserExport } from "../http/responses";
 import { AUTH_MIGRATION_ORDER } from "../migrations/0001_init";
 import { authPluginPlan } from "../migrations/pluginTables";
-import { AUTH_MIGRATIONS } from "../migrations/set";
+import { AUTH_MIGRATIONS, authMigrations } from "../migrations/set";
 import { footprintCounts, seedAccountFootprint } from "../test-utils/accountFootprint";
-import { AUTH_PURGE_SUMMARY, authAddressOf, authPurgeContribution } from "./contribution";
+import {
+  AUTH_PURGE_SUMMARY,
+  AUTH_PURGE_SUMMARY_WITH_HANDLES,
+  authAddressOf,
+  authPurgeContribution,
+} from "./contribution";
 
 /**
  * Auth's own purge contribution against real D1: every `pithy_auth_*` row keyed to the account goes,
@@ -24,6 +32,8 @@ const TABLES = [
   "pithy_auth_app_attest_keys",
   "pithy_auth_attestation_challenges",
   "pithy_auth_devices",
+  "pithy_auth_handle_holds",
+  "pithy_auth_handles",
   "pithy_auth_jwks",
   "pithy_auth_rate_limit",
   "pithy_auth_rotated_tokens",
@@ -188,5 +198,70 @@ describe("auth's purge contribution, with a Better Auth plugin that keeps rows a
     expect(wire).not.toContain("totp-secret-u1");
     expect(wire).not.toContain("backup-codes-u1");
     expect(wire).not.toContain("tf-u2");
+  });
+});
+
+describe("auth's purge contribution, with public handles", () => {
+  const settings = HandleSettings.parse({});
+  const contribution = authPurgeContribution("DB", [], settings);
+  const d1 = env.DB as unknown as Parameters<typeof handleDatabase>[0];
+  const db = handleDatabase(d1);
+  const HOUR = 3_600_000;
+  const T0 = new Date("2026-11-30T12:00:00.000Z");
+  const set = (userId: string, handle: string, now: Date) =>
+    setHandle(db, d1, { userId, handle, settings, now, moderate: async () => ({ verdict: "allow" }) });
+
+  beforeEach(async () => {
+    for (const table of [...TABLES, "pithy_migrations", "pithy_migrations_lock"]) {
+      await env.DB.prepare(`drop table if exists ${table}`).run();
+    }
+    const provider = createMigrationRegistry([
+      { database: "app", namespace: "auth", order: AUTH_MIGRATION_ORDER, migrations: authMigrations(true) },
+    ]).app;
+    if (!provider) throw new Error('expected a provider for database "app"');
+    await runMigrations(env.DB, provider);
+    await seedAccountFootprint(env.DB, "u1");
+    await seedAccountFootprint(env.DB, "u2", "sam@test.com");
+    await set("u1", "Ada", new Date(T0.getTime() - 2 * HOUR));
+    await set("u1", "Countess", new Date(T0.getTime() - HOUR));
+    await set("u2", "Grace", T0);
+  });
+
+  const naming = async (userId: string) =>
+    (
+      await env.DB.prepare(
+        "select (select count(*) from pithy_auth_handles where user_id = ?1) + (select count(*) from pithy_auth_handle_holds where user_id = ?1) as n",
+      )
+        .bind(userId)
+        .first<{ n: number }>()
+    )?.n;
+
+  test("says it erases the handle", () => {
+    expect(contribution.summary).toBe(AUTH_PURGE_SUMMARY_WITH_HANDLES);
+  });
+
+  test("the export holds the handle and what is held for the account", async () => {
+    const parsed = AuthUserExport.parse(await contribution.export?.({ subject: SUBJECT, env: ENV }));
+    expect(parsed.handle).toMatchObject({ handle: "Countess", held: [{ folded: "ada" }] });
+  });
+
+  test("the purge erases the handle, holds it for nobody, and leaves no hold that names the account", async () => {
+    await contribution.erase({ subject: SUBJECT, env: ENV });
+    expect(await naming("u1")).toBe(0);
+    expect(await naming("u2")).toBe(1);
+    const held = await env.DB.prepare("select folded, user_id from pithy_auth_handle_holds order by folded").all<{
+      folded: string;
+      user_id: string | null;
+    }>();
+    expect(held.results).toEqual([
+      { folded: "ada", user_id: null },
+      { folded: "countess", user_id: null },
+    ]);
+    await expect(contribution.erase({ subject: SUBJECT, env: ENV })).resolves.toBeUndefined();
+  });
+
+  test("without handles, the export has no handle key", async () => {
+    const exported = await authPurgeContribution("DB").export?.({ subject: SUBJECT, env: ENV });
+    expect(exported).not.toHaveProperty("handle");
   });
 });

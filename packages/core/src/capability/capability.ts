@@ -24,6 +24,7 @@ import type { SocketChannel } from "../http/socket";
 import type { LocaleCatalogs } from "../i18n/catalog";
 import type { LocaleContext } from "../i18n/locale";
 import type { Translator } from "../i18n/translator";
+import type { PublicIdentity } from "../identity/publicIdentity";
 import type { KvNamespaceSpecMap } from "../kv/namespaces";
 import type { Logger } from "../logger/logger";
 import { declareRetained } from "../migrations/retainedDeclaration";
@@ -95,6 +96,13 @@ export interface PithyVars {
    * `reject` or `review`, and a moderator that throws or runs out of time is `review`, never `allow`.
    */
   moderator: TextModerator;
+  /**
+   * The public-identity seam (`c.var.publicIdentity`) — each player's public handle, resolved in one batch.
+   *
+   * **Zero-config, so nothing null-checks it.** `@pithy-sh/auth` fills it under `auth({ handles: true })`; with
+   * nothing composed it is {@link import("../identity/publicIdentity").noPublicIdentity}, which has no handles.
+   */
+  publicIdentity: PublicIdentity;
   /**
    * The verified control-plane caller (`c.var.controlPlane`), populated only by the `control-plane`
    * middleware; `null` on every other request. Read through `requireControlPlane(scope)`.

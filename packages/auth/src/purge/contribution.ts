@@ -7,20 +7,22 @@ import { InternalError } from "@pithy-sh/core/src/error/pithyError";
 import { type CompiledQuery, type Kysely, type SqlBool, sql } from "kysely";
 import { Account, Session, User } from "../data/betterAuth";
 import { Device } from "../data/device";
-import { type AuthDatabase, authDatabase } from "../data/tables";
+import { type AuthDatabase, authDatabase, handleDatabase } from "../data/tables";
 import { UserLifecycleEvent } from "../data/userLifecycle";
 import { VerificationOutcome } from "../data/verificationOutcome";
+import type { HandleSettings } from "../handle/config";
+import { eraseHandleStatements, exportHandle } from "../handle/store";
 import type { AuthUserExport } from "../http/responses";
 import { authUserExportView } from "../http/views";
 import { purgeAddress } from "../lifecycle/transitions";
 
 /**
- * Auth's own purge contribution (#622): what erasing one person means for the `pithy_auth_*` tables, and what
+ * Auth's own purge contribution: what erasing one person means for the `pithy_auth_*` tables, and what
  * exporting them hands back.
  *
  * **Every row keyed to the account goes, except its history.** The user row, its sessions, its linked
  * providers, its devices, its refresh-token ledger, any sign-in code or link still pending for its address, its
- * rows in the verification ledger (#829), and its rows in every table a composed Better Auth plugin created keyed by `userId` — a two-factor secret
+ * rows in the verification ledger, its public handle under `auth({ handles })`, and its rows in every table a composed Better Auth plugin created keyed by `userId` — a two-factor secret
  * and its backup codes, a passkey, an API key. Those tables have no foreign key to the user row, so deleting
  * it removes nothing from them; they are named by the plugin plan (`../migrations/pluginTables.ts`). `pithy_auth_user_lifecycle` stays: it is the record that the account existed, was deleted and was
  * erased, and it names the account by id and holds nothing else about the person (`../data/userLifecycle.ts`).
@@ -37,6 +39,9 @@ import { purgeAddress } from "../lifecycle/transitions";
 /** The one sentence the purge records with this step. */
 export const AUTH_PURGE_SUMMARY =
   "Deletes the account, its sessions, linked providers, devices, refresh-token ledger, pending sign-in codes, the record of the sign-in links and codes it was sent, and its rows in the tables its Better Auth plugins created. Its lifecycle history stays.";
+
+/** The sentence under `auth({ handles })`, which erases the handle too. */
+export const AUTH_PURGE_SUMMARY_WITH_HANDLES = `${AUTH_PURGE_SUMMARY} Its public handle goes, and is held for nobody until the cooldown ends.`;
 
 /**
  * A plugin table's column that holds a credential — a TOTP secret, backup codes, a key or its hash, a token.
@@ -86,6 +91,7 @@ export async function eraseAuthUser(
   d1: D1Database,
   userId: string,
   pluginTables: readonly string[] = [],
+  handles: HandleSettings | null = null,
 ): Promise<void> {
   const user = await db.selectFrom("pithyAuthUsers").select("email").where("id", "=", userId).executeTakeFirst();
   const statements = [
@@ -93,10 +99,12 @@ export async function eraseAuthUser(
     db.deleteFrom("pithyAuthAccounts").where("userId", "=", userId),
     db.deleteFrom("pithyAuthDevices").where("userId", "=", userId),
     db.deleteFrom("pithyAuthRotatedTokens").where("userId", "=", userId),
-    // The sign-in links and codes it was sent (#829). A sign-up nobody completed names no account and holds no
+    // The sign-in links and codes it was sent. A sign-up nobody completed names no account and holds no
     // address, so there is nothing of the person's in it to find.
     db.deleteFrom("pithyAuthVerificationOutcomes").where("userId", "=", userId),
   ].map((query) => prepared(d1, query.compile()));
+  // The handle, held for nobody, and every hold kept for the account made ownerless: no row names it after this.
+  if (handles) statements.push(...eraseHandleStatements(handleDatabase(d1), d1, userId, new Date(), handles));
   // A plugin's rows, in the same batch: `CamelCasePlugin` snake-cases the table and `user_id` as it does for
   // the plugin's own migration, so the names match what `pithy migrate` created.
   for (const table of pluginTables) {
@@ -129,10 +137,11 @@ export async function exportAuthUser(
   db: AuthDatabase,
   userId: string,
   pluginTables: readonly string[] = [],
+  handles: { d1: D1Database } | null = null,
 ): Promise<AuthUserExport | null> {
   const row = await db.selectFrom("pithyAuthUsers").selectAll().where("id", "=", userId).executeTakeFirst();
   if (!row) return null;
-  const [sessions, accounts, devices, history, verifications, plugins] = await Promise.all([
+  const [sessions, accounts, devices, history, verifications, plugins, handle] = await Promise.all([
     db
       .selectFrom("pithyAuthSessions")
       .selectAll()
@@ -163,6 +172,7 @@ export async function exportAuthUser(
       .orderBy("id", "desc")
       .execute(),
     Promise.all(pluginTables.map(async (table) => [table, await pluginRows(db, table, userId)] as const)),
+    handles ? exportHandle(handleDatabase(handles.d1), userId) : undefined,
   ]);
   return authUserExportView({
     now: new Date(),
@@ -173,6 +183,7 @@ export async function exportAuthUser(
     history: history.map((event) => UserLifecycleEvent.parse(event)),
     verifications: verifications.map((row) => VerificationOutcome.parse(row)),
     plugins: Object.fromEntries(plugins),
+    ...(handle === undefined ? {} : { handle }),
   });
 }
 
@@ -201,6 +212,7 @@ export function authAddressOf(database: string) {
 export function authPurgeContribution(
   database: string,
   pluginTables: readonly string[] = [],
+  handles: HandleSettings | null = null,
 ): ErasingPurgeContribution {
   const open = (context: PurgeContext) => {
     const d1 = bindingOf(context.env, database);
@@ -208,11 +220,14 @@ export function authPurgeContribution(
   };
   return {
     subject: "user",
-    summary: AUTH_PURGE_SUMMARY,
+    summary: handles ? AUTH_PURGE_SUMMARY_WITH_HANDLES : AUTH_PURGE_SUMMARY,
     erase: async (context) => {
       const { d1, db } = open(context);
-      await eraseAuthUser(db, d1, context.subject.id, pluginTables);
+      await eraseAuthUser(db, d1, context.subject.id, pluginTables, handles);
     },
-    export: async (context) => (await exportAuthUser(open(context).db, context.subject.id, pluginTables)) ?? {},
+    export: async (context) => {
+      const { d1, db } = open(context);
+      return (await exportAuthUser(db, context.subject.id, pluginTables, handles ? { d1 } : null)) ?? {};
+    },
   };
 }

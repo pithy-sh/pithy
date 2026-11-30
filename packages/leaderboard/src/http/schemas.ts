@@ -104,6 +104,20 @@ export const WindowQuery = z
   .describe("Selects the window a read applies to.");
 export type WindowQuery = z.infer<typeof WindowQuery>;
 
+/** What a read may return beside each entry. */
+const Include = z
+  .enum(["handle"])
+  .optional()
+  .describe(
+    "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+  );
+
+/** The caller's own rank: a window, and whether to return their handle. */
+export const OwnRankQuery = WindowQuery.extend({ include: Include }).describe(
+  "Selects the window the caller's rank is read in, and what to return beside it.",
+);
+export type OwnRankQuery = z.infer<typeof OwnRankQuery>;
+
 export const TopQuery = WindowQuery.extend({
   limit: z.coerce
     .number()
@@ -113,6 +127,7 @@ export const TopQuery = WindowQuery.extend({
     .default(20)
     .describe("How many entries to return, capped at 100 — a page, not the whole board."),
   offset: z.coerce.number().int().min(0).default(0).describe("How many entries to skip. Ranks number from here."),
+  include: Include,
 }).describe("A page of a board, best first.");
 export type TopQuery = z.infer<typeof TopQuery>;
 
@@ -124,6 +139,7 @@ export const AroundQuery = WindowQuery.extend({
     .max(25)
     .default(5)
     .describe("How many entries to return either side of the player."),
+  include: Include,
 }).describe("The slice of a board centered on the calling player.");
 export type AroundQuery = z.infer<typeof AroundQuery>;
 
@@ -142,6 +158,7 @@ export const SegmentBody = z
     limit: z.number().int().min(1).max(100).default(20).describe("How many entries to return."),
     offset: z.number().int().min(0).default(0).describe("How many entries to skip."),
     window: z.string().optional().describe("Which window to read; omit for the one open now."),
+    include: Include,
   })
   .describe("A friends or cohort view of a board.");
 export type SegmentBody = z.infer<typeof SegmentBody>;

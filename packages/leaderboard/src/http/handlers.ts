@@ -4,6 +4,7 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import type { PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
 import { InternalError } from "@pithy-sh/core/src/error/pithyError";
+import type { PublicIdentity } from "@pithy-sh/core/src/identity/publicIdentity";
 import type { Context } from "hono";
 import { assertBoardDefinition } from "../board/registry";
 import {
@@ -43,6 +44,29 @@ export interface HandlerDeps {
   now: () => Date;
   /** The request, handed to a family's `allow` hook. Required only to submit to a family that has one. */
   context?: Context<PithyHonoEnv>;
+  /** Each player's public handle, from core's seam, for a read that asks for it. Absent is no handles. */
+  publicIdentity?: PublicIdentity;
+}
+
+/** What a read may return beside each entry. */
+export type ReadInclude = "handle" | undefined;
+
+/** A ranked entry, with its player's handle when the read asked for it and the Worker has handles. */
+export type PageEntry = RankedEntry & { handle?: string | null };
+
+/**
+ * `entries` with each player's handle beside them, in one lookup through the public-identity seam: null for a player
+ * with none. Unchanged when the read did not ask, or when nothing in this Worker holds handles.
+ */
+async function withHandles<T extends { userId: string }>(
+  deps: HandlerDeps,
+  entries: T[],
+  include: ReadInclude,
+): Promise<(T & { handle?: string | null })[]> {
+  const identity = deps.publicIdentity;
+  if (include !== "handle" || !identity?.handles || entries.length === 0) return entries;
+  const handles = await identity.handlesOf(entries.map((entry) => entry.userId));
+  return entries.map((entry) => ({ ...entry, handle: handles.get(entry.userId) ?? null }));
 }
 
 /**
@@ -90,7 +114,7 @@ function readWindow(deps: HandlerDeps, b: LeaderboardBoard, requested: string | 
 export interface BoardPage {
   board: string;
   window: string;
-  entries: RankedEntry[];
+  entries: PageEntry[];
 }
 
 export async function submitScore(
@@ -120,22 +144,20 @@ export async function submitScore(
 export async function readTop(
   deps: HandlerDeps,
   boardKey: string,
-  query: { window?: string; limit: number; offset: number },
+  query: { window?: string; limit: number; offset: number; include?: ReadInclude },
 ): Promise<BoardPage> {
   const b = board(deps, boardKey);
   const window = readWindow(deps, b, query.window);
-  return { board: b.key, window, entries: await topEntries(deps.db, b, window, query.limit, query.offset) };
+  const entries = await topEntries(deps.db, b, window, query.limit, query.offset);
+  return { board: b.key, window, entries: await withHandles(deps, entries, query.include) };
 }
 
 export async function readSegment(deps: HandlerDeps, boardKey: string, body: SegmentBody): Promise<BoardPage> {
   const b = board(deps, boardKey);
   const { userIds, limit, offset, window: requested } = body;
   const window = readWindow(deps, b, requested);
-  return {
-    board: b.key,
-    window,
-    entries: await topEntries(deps.db, b, window, limit, offset, { segment: userIds }),
-  };
+  const entries = await topEntries(deps.db, b, window, limit, offset, { segment: userIds });
+  return { board: b.key, window, entries: await withHandles(deps, entries, body.include) };
 }
 
 export interface OwnRank {
@@ -148,9 +170,15 @@ export interface OwnRank {
   visible: boolean;
   /** True when `rank` came from the stored column and may lag the score beside it. */
   rankStale: boolean;
+  /** The caller's handle, with `include=handle` in a Worker that has handles; null when they have none. */
+  handle?: string | null;
 }
 
-export async function readOwnRank(deps: HandlerDeps, boardKey: string, query: { window?: string }): Promise<OwnRank> {
+export async function readOwnRank(
+  deps: HandlerDeps,
+  boardKey: string,
+  query: { window?: string; include?: ReadInclude },
+): Promise<OwnRank> {
   const b = board(deps, boardKey);
   const window = readWindow(deps, b, query.window);
   const materialized = typeof deps.config.rank === "object";
@@ -160,26 +188,35 @@ export async function readOwnRank(deps: HandlerDeps, boardKey: string, query: { 
       detail: `User ${deps.userId} has no entry on board "${b.key}" in window ${window}.`,
     });
   }
-  return {
-    board: b.key,
-    window,
-    userId: deps.userId,
-    score: own.entry.score,
-    rank: own.rank,
-    tier: own.tier,
-    visible: own.entry.visible,
-    rankStale: materialized,
-  };
+  const [ranked] = await withHandles(
+    deps,
+    [
+      {
+        board: b.key,
+        window,
+        userId: deps.userId,
+        score: own.entry.score,
+        rank: own.rank,
+        tier: own.tier,
+        visible: own.entry.visible,
+        rankStale: materialized,
+      },
+    ],
+    query.include,
+  );
+  if (!ranked) throw new InternalError({ detail: "withHandles dropped the caller's own rank" });
+  return ranked;
 }
 
 export async function readAround(
   deps: HandlerDeps,
   boardKey: string,
-  query: { window?: string; radius: number },
+  query: { window?: string; radius: number; include?: ReadInclude },
 ): Promise<BoardPage> {
   const b = board(deps, boardKey);
   const window = readWindow(deps, b, query.window);
-  return { board: b.key, window, entries: await entriesAround(deps.db, b, window, deps.userId, query.radius) };
+  const entries = await entriesAround(deps.db, b, window, deps.userId, query.radius);
+  return { board: b.key, window, entries: await withHandles(deps, entries, query.include) };
 }
 
 export async function setOwnVisibility(

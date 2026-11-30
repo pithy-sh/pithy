@@ -32,6 +32,7 @@ import {
   HideBody,
   InstanceEntryParam,
   InstanceParam,
+  OwnRankQuery,
   SegmentBody,
   SubmitScoreBody,
   TopQuery,
@@ -50,7 +51,7 @@ import {
  *   POST   /leaderboard/:board/segment           → friends/cohort (bearer | session)
  *                                                  param BoardParam, json SegmentBody
  *   GET    /leaderboard/:board/me                → my rank        (bearer | session)
- *                                                  param BoardParam, query WindowQuery
+ *                                                  param BoardParam, query OwnRankQuery
  *   GET    /leaderboard/:board/around            → around me      (bearer | session)
  *                                                  param BoardParam, query AroundQuery
  *   PUT    /leaderboard/:board/me/visibility     → my consent     (bearer | session)
@@ -113,6 +114,7 @@ function defaultResolveDeps(config: LeaderboardConfig) {
       userId: auth.userId,
       now: () => new Date(),
       context: c,
+      publicIdentity: c.var.publicIdentity,
       bookmark: session.bookmark,
     };
   };
@@ -209,7 +211,7 @@ export function registerLeaderboardRoutes(options: LeaderboardRoutesOptions): (a
         }),
         requireAuth(),
         validate("param", root.board),
-        validate("query", WindowQuery),
+        validate("query", OwnRankQuery),
         (c) => respond(c, false, (deps) => readOwnRank(deps, boardKeyOf(c.req.valid("param")), c.req.valid("query"))),
       );
 

@@ -209,6 +209,45 @@ describe("every route, with what it sends and what it reads back", () => {
   });
 });
 
+describe("include: handle", () => {
+  const WITH_HANDLES = BoardPage.parse({
+    board: "b1",
+    window: "all",
+    entries: [
+      { userId: "u1", score: 10, achievedAt: "2026-07-25T10:00:00.000Z", rank: 1, tier: null, handle: "Ada" },
+      { userId: "u2", score: 9, achievedAt: "2026-07-25T10:00:00.000Z", rank: 2, tier: null, handle: null },
+    ],
+  });
+  const MY_HANDLE = OwnRank.parse({ ...ME, handle: "Ada" });
+
+  test("asks for each entry's handle and reads it back, null included", async () => {
+    const { send, calls } = answering(WITH_HANDLES);
+    expect(await readTop("b1", { include: "handle" }, { fetch: send })).toEqual({ ok: true, value: WITH_HANDLES });
+    expect(await readAround("b1", { include: "handle" }, { fetch: send })).toEqual({ ok: true, value: WITH_HANDLES });
+    expect(await readSegment("b1", { userIds: ["u1"], include: "handle" }, { fetch: send })).toEqual({
+      ok: true,
+      value: WITH_HANDLES,
+    });
+    expect(calls.map((call) => call.url)).toEqual([
+      `${LEADERBOARD_BASE_PATH}/b1/top?include=handle`,
+      `${LEADERBOARD_BASE_PATH}/b1/around?include=handle`,
+      `${LEADERBOARD_BASE_PATH}/b1/segment`,
+    ]);
+    expect(JSON.parse(calls[2]?.init?.body ?? "")).toEqual({ userIds: ["u1"], include: "handle" });
+  });
+
+  test("the caller's own rank carries their handle", async () => {
+    const { send, calls } = answering(MY_HANDLE);
+    expect(await readOwnRank("b1", { include: "handle" }, { fetch: send })).toEqual({ ok: true, value: MY_HANDLE });
+    expect(calls[0]?.url).toBe(`${LEADERBOARD_BASE_PATH}/b1/me?include=handle`);
+  });
+
+  test("a handle that is neither text nor null is unreadable", async () => {
+    const { send } = answering({ ...PAGE, entries: [{ ...PAGE.entries[0], handle: 7 }] });
+    expect((await readTop("b1", { include: "handle" }, { fetch: send })).ok).toBe(false);
+  });
+});
+
 describe("nothing throws, and every failure is renderable", () => {
   test("a refusal arrives as the server's own code and message", async () => {
     const { send } = answering(

@@ -4,6 +4,7 @@
 import { env } from "cloudflare:test";
 import type { PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
 import { pithyErrorHandler } from "@pithy-sh/core/src/error/http";
+import { noPublicIdentity, type PublicIdentity } from "@pithy-sh/core/src/identity/publicIdentity";
 import { createMigrationRegistry } from "@pithy-sh/core/src/migrations/registry";
 import { runMigrations } from "@pithy-sh/core/src/migrations/runner";
 import { Hono } from "hono";
@@ -38,7 +39,7 @@ function provider(): MigrationProvider {
  * A Hono app with the leaderboard routes and a stand-in for `@pithy-sh/auth`: `x-user` sets the player,
  * `x-scopes` their scopes. That is the whole seam leaderboard depends on.
  */
-function makeApp(input: LeaderboardConfigInput) {
+function makeApp(input: LeaderboardConfigInput, identity?: PublicIdentity) {
   const app = new Hono<PithyHonoEnv>();
   app.onError(pithyErrorHandler);
   app.use("*", async (c, next) => {
@@ -46,6 +47,7 @@ function makeApp(input: LeaderboardConfigInput) {
     const scopes = c.req.header("x-scopes")?.split(",").filter(Boolean) ?? [];
     if (user) c.set("auth", { userId: user, sessionId: "s1", scopes });
     else c.set("auth", null);
+    if (identity) c.set("publicIdentity", identity);
     await next();
   });
   registerLeaderboardRoutes({ config: LeaderboardConfig.parse(input) })(app);
@@ -688,5 +690,85 @@ describe("board families", () => {
     test("allows every matching key when a family sets none", async () => {
       expect((await submitTo(makeApp(FAMILY), "/leaderboard/level/anything-at-all", "u1", 10)).status).toBe(201);
     });
+  });
+});
+
+describe("include=handle", () => {
+  /** An identity that knows `u1` and `u3`, and records every batch it was asked for. */
+  function identity(): PublicIdentity & { asked: (readonly string[])[] } {
+    const asked: (readonly string[])[] = [];
+    return {
+      asked,
+      handles: true,
+      handlesOf: async (userIds) => {
+        asked.push(userIds);
+        const known = new Map([
+          ["u1", "Ada"],
+          ["u3", "Grace"],
+        ]);
+        return new Map(userIds.flatMap((id) => (known.has(id) ? [[id, known.get(id) as string] as const] : [])));
+      },
+    };
+  }
+
+  async function seeded(app: Hono<PithyHonoEnv>) {
+    await submit(app, "u1", 30);
+    await submit(app, "u2", 20);
+    await submit(app, "u3", 10);
+  }
+
+  test("the top returns each entry's handle, null for a player with none, in one batched lookup", async () => {
+    const id = identity();
+    const app = makeApp(CONFIG, id);
+    await seeded(app);
+    const body = await page(await req(app, "GET", "/leaderboard/b1/top?include=handle", { user: "u1" }));
+    expect(body.entries.map((entry) => [entry.userId, entry.handle])).toEqual([
+      ["u1", "Ada"],
+      ["u2", null],
+      ["u3", "Grace"],
+    ]);
+    expect(id.asked).toEqual([["u1", "u2", "u3"]]);
+  });
+
+  test("around, a segment and the caller's own rank take it too", async () => {
+    const id = identity();
+    const app = makeApp(CONFIG, id);
+    await seeded(app);
+    const around = await page(await req(app, "GET", "/leaderboard/b1/around?include=handle&radius=1", { user: "u2" }));
+    expect(around.entries.map((entry) => entry.handle)).toEqual(["Ada", null, "Grace"]);
+    const segment = await page(
+      await req(app, "POST", "/leaderboard/b1/segment", { user: "u1", body: { userIds: ["u3"], include: "handle" } }),
+    );
+    expect(segment.entries.map((entry) => entry.handle)).toEqual(["Grace"]);
+    const own = await conforming(await req(app, "GET", "/leaderboard/b1/me?include=handle", { user: "u1" }), OwnRank);
+    expect(own.handle).toBe("Ada");
+    expect(id.asked).toHaveLength(3);
+  });
+
+  test("without it, no handle is read and none is returned", async () => {
+    const id = identity();
+    const app = makeApp(CONFIG, id);
+    await seeded(app);
+    const body = await page(await req(app, "GET", "/leaderboard/b1/top", { user: "u1" }));
+    for (const entry of body.entries) expect(entry).not.toHaveProperty("handle");
+    expect(id.asked).toEqual([]);
+  });
+
+  test.each([
+    ["no identity composed", undefined],
+    ["an identity with no handles", noPublicIdentity],
+  ])("with %s, the field is absent and the read is not an error", async (_name, composed) => {
+    const app = makeApp(CONFIG, composed);
+    await seeded(app);
+    const res = await req(app, "GET", "/leaderboard/b1/top?include=handle", { user: "u1" });
+    expect(res.status).toBe(200);
+    for (const entry of (await page(res)).entries) expect(entry).not.toHaveProperty("handle");
+    const own = await conforming(await req(app, "GET", "/leaderboard/b1/me?include=handle", { user: "u1" }), OwnRank);
+    expect(own).not.toHaveProperty("handle");
+  });
+
+  test("an include the board does not know is refused at the boundary", async () => {
+    const res = await req(makeApp(CONFIG, identity()), "GET", "/leaderboard/b1/top?include=avatar", { user: "u1" });
+    expect(res.status).toBe(400);
   });
 });

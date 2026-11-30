@@ -286,6 +286,78 @@ function build() {
     })
     .describe("The native app attestation gate is misconfigured (500).");
 
+  const AuthHandleLengthPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_length")
+        .describe(
+          "A handle is shorter or longer than this Worker allows: 3 to 20 characters unless `auth({ handles })` sets another range. `params.minLength` and `params.maxLength` name the range.",
+        ),
+      status: z.literal(400).describe("Bad Request — the handle breaks the length rule."),
+      ...publicFields,
+    })
+    .describe("A handle outside the allowed length (400).");
+
+  const AuthHandleCharsetPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_charset")
+        .describe(
+          "A handle holds a character outside the rule, or does not start with a letter or a digit. A handle is ASCII letters, digits, `_` and `-`, starting with a letter or a digit.",
+        ),
+      status: z.literal(400).describe("Bad Request — the handle breaks the character rule."),
+      ...publicFields,
+    })
+    .describe("A handle with a character outside the rule (400).");
+
+  const AuthHandleTakenPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_taken")
+        .describe(
+          "Somebody else holds that handle, or one that differs from it only by case or an ASCII look-alike (`0` and `o`, `1`, `l` and `i`), or it is held for its previous owner after a change or for nobody after an account was erased.",
+        ),
+      status: z.literal(409).describe("Conflict — the handle is not free."),
+      ...publicFields,
+    })
+    .describe("That handle is taken or held (409).");
+
+  const AuthHandleRejectedPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_rejected")
+        .describe(
+          "The text moderator refused the handle. `params.reason` is the moderator's short reason, such as `blocklist`. Nothing was stored.",
+        ),
+      status: z.literal(400).describe("Bad Request — the handle may not be shown."),
+      ...publicFields,
+    })
+    .describe("The moderator refused the handle (400).");
+
+  const AuthHandleInReviewPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_in_review")
+        .describe(
+          "The text moderator asked for a person to look at the handle, so it was not set. The account keeps the handle it had, or none. Choosing another is the remedy.",
+        ),
+      status: z.literal(400).describe("Bad Request — the handle cannot be set as it stands."),
+      ...publicFields,
+    })
+    .describe("The moderator held the handle for review, and it was not set (400).");
+
+  const AuthHandleCooldownPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_cooldown")
+        .describe(
+          "The handle changed too recently to change again. The first set is free; after it, a handle changes at most once per cooldown, 24 hours unless `auth({ handles })` sets another. `params.changeableAt` names when it may change, as ISO-8601. Taking back a handle you gave up inside its hold is never refused for this.",
+        ),
+      status: z.literal(409).describe("Conflict — the handle cannot change yet."),
+      ...publicFields,
+    })
+    .describe("The handle changed too recently to change again (409).");
+
   const NotFoundPublic = z
     .object({
       code: z.literal("core/not_found").describe("The requested resource does not exist."),
@@ -2128,6 +2200,12 @@ function build() {
       AuthAttestationMissingPublic,
       AuthAttestationFailedPublic,
       AuthAttestationConfigPublic,
+      AuthHandleLengthPublic,
+      AuthHandleCharsetPublic,
+      AuthHandleTakenPublic,
+      AuthHandleRejectedPublic,
+      AuthHandleInReviewPublic,
+      AuthHandleCooldownPublic,
       NotFoundPublic,
       ConflictPublic,
       PayloadTooLargePublic,
@@ -2325,6 +2403,24 @@ function build() {
   );
   const AuthAttestationConfig = AuthAttestationConfigPublic.extend(internalFields).describe(
     AuthAttestationConfigPublic.description ?? "",
+  );
+  const AuthHandleLength = AuthHandleLengthPublic.extend(internalFields).describe(
+    AuthHandleLengthPublic.description ?? "",
+  );
+  const AuthHandleCharset = AuthHandleCharsetPublic.extend(internalFields).describe(
+    AuthHandleCharsetPublic.description ?? "",
+  );
+  const AuthHandleTaken = AuthHandleTakenPublic.extend(internalFields).describe(
+    AuthHandleTakenPublic.description ?? "",
+  );
+  const AuthHandleRejected = AuthHandleRejectedPublic.extend(internalFields).describe(
+    AuthHandleRejectedPublic.description ?? "",
+  );
+  const AuthHandleInReview = AuthHandleInReviewPublic.extend(internalFields).describe(
+    AuthHandleInReviewPublic.description ?? "",
+  );
+  const AuthHandleCooldown = AuthHandleCooldownPublic.extend(internalFields).describe(
+    AuthHandleCooldownPublic.description ?? "",
   );
   const NotFound = NotFoundPublic.extend(internalFields).describe(NotFoundPublic.description ?? "");
   const Conflict = ConflictPublic.extend(internalFields).describe(ConflictPublic.description ?? "");
@@ -2811,6 +2907,12 @@ function build() {
       AuthAttestationMissing,
       AuthAttestationFailed,
       AuthAttestationConfig,
+      AuthHandleLength,
+      AuthHandleCharset,
+      AuthHandleTaken,
+      AuthHandleRejected,
+      AuthHandleInReview,
+      AuthHandleCooldown,
       NotFound,
       Conflict,
       PayloadTooLarge,

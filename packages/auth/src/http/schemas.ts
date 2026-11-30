@@ -407,3 +407,21 @@ export const DeleteAccountBody = z
   })
   .describe("A self-service deletion: the person's own confirmation. Always soft, on the configured window.");
 export type DeleteAccountBody = z.output<typeof DeleteAccountBody>;
+
+/**
+ * A handle as a caller sends one: bounded, and nothing more. The rule is the handler's, so a handle that breaks it
+ * is refused with the code naming the rule (`auth/handle_length`, `auth/handle_charset`), never a bare 400.
+ */
+const HandleText = z.string().max(256).describe("The handle, as it should be shown.");
+
+/** The body of `PUT /handle`, the signed-in person setting their own handle. */
+export const SetHandleBody = z
+  .object({ handle: HandleText })
+  .describe("The handle to set. The subject is the session's own account; a key naming another is dropped.");
+export type SetHandleBody = z.output<typeof SetHandleBody>;
+
+/** The body of `POST /handles/lookup`. In a body, because a handle is something a person typed. */
+export const LookupHandleBody = z
+  .object({ handle: HandleText.describe("The handle to look up. Case and ASCII look-alikes are folded.") })
+  .describe("A handle to check.");
+export type LookupHandleBody = z.output<typeof LookupHandleBody>;

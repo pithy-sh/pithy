@@ -6,7 +6,8 @@ import type { Capability, PithyHonoEnv } from "@pithy-sh/core/src/capability/cap
 import { missingAdminRoutes, undeclaredAdminRoutes } from "@pithy-sh/core/src/controlPlane/discovery/drift";
 import { compositionEnvironment } from "@pithy-sh/core/src/env/ambient";
 import { pithyErrorHandler } from "@pithy-sh/core/src/error/http";
-import { mountRoutes } from "@pithy-sh/core/src/http/lazyRoutes";
+import { mountRoutes, routeDrift } from "@pithy-sh/core/src/http/lazyRoutes";
+import { routeRateLimitBindings } from "@pithy-sh/core/src/http/rateLimitDeclarations";
 import { pathParams, uncoveredParamRoutes } from "@pithy-sh/core/src/http/routeContract";
 import { noopLogger } from "@pithy-sh/core/src/logger/logger";
 import { openApiDocument, undescribedFields, undescribedRoutes } from "@pithy-sh/core/src/openapi/document";
@@ -44,7 +45,8 @@ import { createAuthRoutes } from "./routes";
 
 /**
  * The wiring `createAuthRoutes` needs to register: config only. The email and turnstile seams are optional. An
- * attestation block is set so the attestation routes mount, as they do in a project that configures one.
+ * attestation block is set so the attestation routes mount, as they do in a project that configures one, and
+ * handles are on so the handle routes mount.
  */
 function buildWiring(turnstile?: TurnstileLoginGate, basePath = "/auth"): AuthWiring {
   return {
@@ -53,6 +55,7 @@ function buildWiring(turnstile?: TurnstileLoginGate, basePath = "/auth"): AuthWi
       basePath,
       trustedOrigins: ["http://localhost"],
       attestation: { environments: { prod: { ios: [{ teamId: "ABCDE12345", bundleId: "com.example.app" }] } } },
+      handles: true,
     }),
     resolveGithubUserInfo: undefined,
     enqueueEmail: undefined,
@@ -356,8 +359,8 @@ describe("the advertised admin surface matches what is mounted", () => {
   });
 
   test("the probe reads the whole mounted surface, not a slice of it", () => {
-    // Anti-vacuity for the check above, exact rather than a floor: twenty-eight routes carry a method — the thirteen
-    // admin ones and the fifteen a person or an app calls. A twenty-ninth is either a new admin route, which the
+    // Anti-vacuity for the check above, exact rather than a floor: thirty-one routes carry a method — the thirteen
+    // admin ones and the eighteen a person or an app calls. A thirty-second is either a new admin route, which the
     // check above then demands a declaration for, or a new user route, which is a deliberate edit here.
     expect(
       mountedRoutes(makeApp())
@@ -372,6 +375,8 @@ describe("the advertised admin surface matches what is mounted", () => {
       "GET /auth/admin/users/:userId",
       "GET /auth/admin/verifications",
       "GET /auth/devices",
+      // The caller's own public handle, under `handles` only.
+      "GET /auth/handle",
       // Better Auth's email sign-in endpoints, mounted ahead of the catch-all so the contract names each method
       // composed. Both methods are on here.
       "GET /auth/magic-link/verify",
@@ -394,6 +399,7 @@ describe("the advertised admin surface matches what is mounted", () => {
       "POST /auth/devices/revoke",
       "POST /auth/email-otp/send-verification-otp",
       // A native app trading the one-time code a redirect sign-in left on its deep link. Public: the code is the credential.
+      "POST /auth/handles/lookup",
       "POST /auth/handoff",
       // Better Auth's own endpoint, mounted explicitly ahead of the catch-all so the link-freshness gate
       // can sit in front of it. It takes no kit validator for the catch-all's own reason: the body is
@@ -405,6 +411,7 @@ describe("the advertised admin surface matches what is mounted", () => {
       // Better Auth's own, mounted ahead of the catch-all for the same reason `link-social` is: its own
       // guard reads `session.createdAt`, which a rotation resets. See `http/providerFreshness.ts`.
       "POST /auth/unlink-account",
+      "PUT /auth/handle",
     ]);
   });
 
@@ -528,5 +535,32 @@ describe("route contract: the email sign-in routes follow the methods composed",
     expect((capability as ReturnType<typeof auth>).authConfig.methods).toEqual({ magicLink: false, emailOtp: false });
     const paths = await documentedPaths(capability);
     for (const path of [...MAGIC_LINK, ...OTP]) expect(paths).not.toContain(path);
+  });
+});
+
+describe("route contract: the handle routes follow handles", () => {
+  const HANDLE_ROUTES = ["GET /auth/handle", "PUT /auth/handle", "POST /auth/handles/lookup"];
+
+  test.each([
+    ["off", false],
+    ["on", true],
+  ] as const)("with handles %s, the declared table and the lazily loaded module agree", async (_name, handles) => {
+    const capability = auth({ baseURL: "http://localhost", handles });
+    if (!capability.routes) throw new Error("auth declares routes");
+    expect(await routeDrift(capability.routes)).toEqual({ undeclared: [], unmounted: [] });
+    const declared = capability.routes.declared.map((route) => `${route.method} ${route.path}`);
+    for (const route of HANDLE_ROUTES) expect(declared.includes(route)).toBe(handles);
+  });
+
+  test("the public lookup declares its own rate limit, per client address", async () => {
+    const capability = auth({ baseURL: "http://localhost", handles: true });
+    const app = new Hono<PithyHonoEnv>();
+    await mountRoutes(capability.routes, app);
+    const document = openApiDocument({ title: "auth", version: "0" }, [{ tag: "auth", routes: app.routes }]);
+    const operation = (document.paths["/auth/handles/lookup"] as Record<string, unknown> | undefined)?.post;
+    expect(operation).toBeDefined();
+    expect(routeRateLimitBindings([{ tag: "auth", routes: app.routes }])).toEqual([
+      { name: "ROUTE_RATE_LIMIT_30_PER_60S", limit: 30, period: 60 },
+    ]);
   });
 });

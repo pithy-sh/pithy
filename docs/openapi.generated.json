@@ -8347,6 +8347,226 @@
         ]
       }
     },
+    "/auth/handle": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "getAuthHandle",
+        "summary": "Read the caller's own public handle.",
+        "responses": {
+          "200": {
+            "description": "The caller's own public handle, and when it may next change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "handle": {
+                      "description": "The caller's handle as they typed it, or null when they have none.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "changeableAt": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "When the handle may change next, ISO-8601, or null when it may change now."
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "changeableAt"
+                  ],
+                  "description": "The caller's own public handle, and when it may next change."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ]
+      },
+      "put": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "putAuthHandle",
+        "summary": "Set the caller's own public handle.",
+        "description": "A handle is letters, digits, `_` and `-`, starts with a letter or a digit, and is 3 to 20 characters unless configured otherwise: `auth/handle_length` and `auth/handle_charset` name the rule it broke. It is unique after folding case and the ASCII look-alikes, so one another account holds, or one held after a change or an erasure, is `auth/handle_taken`. The text moderator checks every write: `reject` is `auth/handle_rejected` with the reason in `params.reason`, and `review` is `auth/handle_in_review`, leaving the handle as it was. The first set is free; after it, a handle changes once per cooldown, and a change inside it is `auth/handle_cooldown` with `params.changeableAt`. A handle given up is held for its previous owner for the cooldown, and taking it back is never refused for the cooldown. A take-back holds the handle it gives up for nobody until that hold would have ended, so it cannot be taken back in turn.",
+        "requestBody": {
+          "required": true,
+          "description": "The handle to set. The subject is the session's own account; a key naming another is dropped.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "The handle, as it should be shown."
+                  }
+                },
+                "required": [
+                  "handle"
+                ],
+                "description": "The handle to set. The subject is the session's own account; a key naming another is dropped."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The caller's own public handle, and when it may next change.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "handle": {
+                      "description": "The caller's handle as they typed it, or null when they have none.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "changeableAt": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "When the handle may change next, ISO-8601, or null when it may change now."
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "changeableAt"
+                  ],
+                  "description": "The caller's own public handle, and when it may next change."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ]
+      }
+    },
+    "/auth/handles/lookup": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthHandlesLookup",
+        "summary": "Check whether a public handle is taken.",
+        "description": "Folds case and the ASCII look-alikes, as uniqueness does. A hit answers the handle and nothing else, never an account id; a miss is 404 `core/not_found`. Rate limited per client address.",
+        "requestBody": {
+          "required": true,
+          "description": "A handle to check.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "The handle to look up. Case and ASCII look-alikes are folded."
+                  }
+                },
+                "required": [
+                  "handle"
+                ],
+                "description": "A handle to check."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The handle is taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "handle": {
+                      "type": "string",
+                      "description": "The handle as its owner shows it, or as asked when it is held and has no owner to show it."
+                    },
+                    "held": {
+                      "type": "boolean",
+                      "description": "True when nobody shows the handle and it is not free: it was given up or its account erased, and it is held until the cooldown ends."
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "held"
+                  ],
+                  "description": "The handle is taken."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "x-pithy-verification": [
+          "public"
+        ],
+        "x-pithy-rate-limit": {
+          "key": "ip",
+          "limit": 30,
+          "period": 60
+        }
+      }
+    },
     "/auth/sign-in/magic-link": {
       "post": {
         "tags": [
@@ -22594,6 +22814,13 @@
                   "window": {
                     "description": "Which window to read; omit for the one open now.",
                     "type": "string"
+                  },
+                  "include": {
+                    "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+                    "type": "string",
+                    "enum": [
+                      "handle"
+                    ]
                   }
                 },
                 "required": [
@@ -22647,6 +22874,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
@@ -22745,6 +22979,18 @@
               "minimum": 0,
               "maximum": 9007199254740991
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -22790,6 +23036,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
@@ -22868,6 +23121,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -22921,6 +23186,13 @@
                     "rankStale": {
                       "type": "boolean",
                       "description": "True when `rank` came from the stored column and may lag the score beside it."
+                    },
+                    "handle": {
+                      "description": "The caller's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -23000,6 +23272,18 @@
               "minimum": 1,
               "maximum": 25
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -23045,6 +23329,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
@@ -23436,6 +23727,13 @@
                   "window": {
                     "description": "Which window to read; omit for the one open now.",
                     "type": "string"
+                  },
+                  "include": {
+                    "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+                    "type": "string",
+                    "enum": [
+                      "handle"
+                    ]
                   }
                 },
                 "required": [
@@ -23489,6 +23787,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
@@ -23599,6 +23904,18 @@
               "minimum": 0,
               "maximum": 9007199254740991
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -23644,6 +23961,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
@@ -23734,6 +24058,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -23787,6 +24123,13 @@
                     "rankStale": {
                       "type": "boolean",
                       "description": "True when `rank` came from the stored column and may lag the score beside it."
+                    },
+                    "handle": {
+                      "description": "The caller's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -23878,6 +24221,18 @@
               "minimum": 1,
               "maximum": 25
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "description": "`handle` returns each player's public handle beside their entry, from `auth({ handles })`, in one lookup for the page: null for a player with none. A Worker with no handles leaves the field out rather than refusing.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "handle"
+              ]
+            }
           }
         ],
         "responses": {
@@ -23923,6 +24278,13 @@
                           },
                           "tier": {
                             "description": "The tier the score falls in, or null when the board has no tiers.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "handle": {
+                            "description": "The player's public handle, with `include=handle`: null when they have none. Absent without it, and from a Worker with no handles.",
                             "type": [
                               "string",
                               "null"
