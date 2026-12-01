@@ -1,0 +1,61 @@
+{
+  "name": "kysely-basin",
+  "version": "0.0.0",
+  "description": "A Kysely dialect for Cloudflare Basin SQL, with guards that refuse what Basin does not run and queries that skip a required tenant or time filter.",
+  "keywords": [
+    "kysely",
+    "cloudflare",
+    "basin",
+    "r2-sql",
+    "iceberg",
+    "sql",
+    "dialect"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pithy-sh/pithy.git",
+    "directory": "packages/kysely-basin"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.*",
+    "!dist/**/*.test.*"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/dialect.d.ts",
+      "default": "./dist/dialect.js"
+    },
+    "./src/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown && tsc -p tsconfig.build.json && bun ../../tooling/build/src/stampDeclarations.ts",
+    "typecheck": "bun check -p tsconfig.json",
+    "test": "vitest run",
+    "test:node": "vitest run",
+    "clean": "rm -rf dist .turbo",
+    "reset": "bun run clean && rm -rf node_modules"
+  },
+  "peerDependencies": {
+    "kysely": "^0.29.0"
+  },
+  "devDependencies": {
+    "@pithy-sh/tsconfig": "workspace:*",
+    "@types/node": "^22.15.0",
+    "@vitest/coverage-v8": "^4.1.0",
+    "kysely": "^0.29.0",
+    "tsdown": "^0.23.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.0"
+  }
+}
