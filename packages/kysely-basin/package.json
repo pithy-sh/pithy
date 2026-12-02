@@ -1,6 +1,6 @@
 {
   "name": "kysely-basin",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A Kysely dialect for Cloudflare Basin SQL, with guards that refuse what Basin does not run and queries that skip a required tenant or time filter.",
   "keywords": [
     "kysely",

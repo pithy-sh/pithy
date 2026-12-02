@@ -354,7 +354,7 @@
     },
     "packages/kysely-basin": {
       "name": "kysely-basin",
-      "version": "0.0.0",
+      "version": "0.1.0",
       "devDependencies": {
         "@pithy-sh/tsconfig": "workspace:*",
         "@types/node": "^22.15.0",
