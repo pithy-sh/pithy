@@ -8,6 +8,8 @@ It depends on `kysely` and nothing else. It makes no HTTP call: you hand it a fu
 npm install kysely kysely-basin
 ```
 
+`kysely` is a peer dependency, `^0.29.0`. CI runs the suite at 0.29.0 and at the newest 0.29 release.
+
 ## Use it
 
 ```ts

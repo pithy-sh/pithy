@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { z } from "zod";
+import { BasinError } from "../error";
+import { type StreamField, StreamFieldSchema } from "../pipelines/client";
+
+/** How many hex characters of the schema hash name a version's table. */
+export const HASH_LENGTH = 8;
+
+/**
+ * One version of a table: a physical table, and while it is the newest, the stream, sink and pipeline
+ * that write it. A retired version keeps only its table, which reads still reach.
+ */
+export const TableVersion = z
+  .object({
+    schemaHash: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .describe("SHA-256 of the version's stream schema."),
+    tableName: z
+      .string()
+      .regex(/^[a-z][a-z0-9_]*$/)
+      .describe("The physical table, <table>__<hash>."),
+    fields: z
+      .array(StreamFieldSchema)
+      .describe("The version's columns, which a union read projects to the current shape."),
+    streamName: z.string().nullable().describe("The stream writing this version, or null once retired."),
+    streamId: z.string().nullable().describe("The stream's id, which a Worker's stream binding names."),
+    endpoint: z.string().nullable().describe("The stream's HTTP ingest endpoint."),
+    sinkId: z.string().nullable().describe("The sink that creates and writes the table."),
+    pipelineId: z.string().nullable().describe("The pipeline joining the stream to the sink."),
+    createdAt: z.iso.datetime().describe("When sync() minted this version."),
+  })
+  .describe("One schema version of a Basin table.");
+export type TableVersion = z.infer<typeof TableVersion>;
+
+/** One logical table and every version it has had, oldest first. */
+export const TableVersions = z
+  .object({
+    namespace: z.string().describe("The table's Basin Catalog namespace."),
+    versions: z.array(TableVersion).min(1).describe("Every version, oldest first. The last is the one written to."),
+  })
+  .describe("A logical table's versions.");
+export type TableVersions = z.infer<typeof TableVersions>;
+
+/**
+ * The version manifest `sync()` returns and `createBasin()` reads: logical table name to its ordered
+ * versions. Store it wherever suits. With it, a read knows every table it unions with no lookup.
+ */
+export const VersionManifest = z
+  .object({
+    format: z.literal(1).describe("The manifest's own format."),
+    tables: z.record(z.string(), TableVersions).describe("Each logical table, by its camelCase name."),
+  })
+  .describe("Every table's schema versions.");
+export type VersionManifest = z.infer<typeof VersionManifest>;
+
+/** A manifest with no tables. */
+export const EMPTY_MANIFEST: VersionManifest = { format: 1, tables: {} };
+
+/** Parse a stored manifest, refusing one that does not validate. */
+export function parseManifest(value: unknown): VersionManifest {
+  const parsed = VersionManifest.safeParse(value);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new BasinError(
+      "invalid_table",
+      `The version manifest is not valid: ${issue?.path.join(".") ?? ""} ${issue?.message ?? ""}`.trim(),
+    );
+  }
+  return parsed.data;
+}
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, canonical((value as Record<string, unknown>)[key])]),
+    );
+  }
+  return value;
+}
+
+/**
+ * The hash that names a version: SHA-256 of the stream schema, every key sorted.
+ *
+ * It covers the columns, their types and whether each is required, so a union table's hash covers every
+ * variant's fields. Maintenance, lateness and skew are not part of it: changing them mints nothing.
+ */
+export async function schemaHash(fields: readonly StreamField[]): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(canonical(fields)));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/** The physical table a version is written to: `<table>__<first 8 hex of the hash>`. */
+export function versionTableName(tableName: string, hash: string): string {
+  return `${tableName}__${hash.slice(0, HASH_LENGTH)}`;
+}

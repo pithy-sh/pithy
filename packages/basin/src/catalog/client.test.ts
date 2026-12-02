@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { describe, expect, it } from "vitest";
+import { BasinError } from "../error";
+import { fakeFetch } from "../testing/fakeFetch";
+import {
+  ACCOUNT,
+  BUCKET,
+  catalogGet,
+  icebergConfig,
+  loadTableSinkCreated,
+  loadTableTwoSpecs,
+  tableExpiryRefused,
+  tableMaintenanceSet,
+  tableMaintenanceUnset,
+} from "../testing/probe";
+import { createCatalogClient, partitioningProblem, TableMetadata } from "./client";
+
+const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/r2-catalog/${BUCKET}`;
+const REST = `https://catalog.cloudflarestorage.com/${ACCOUNT}/${BUCKET}/v1`;
+const PREFIX = icebergConfig.overrides.prefix;
+const CONFIG = {
+  method: "GET",
+  url: `${REST}/config?warehouse=${ACCOUNT}_${BUCKET}`,
+  reply: { json: icebergConfig },
+} as const;
+
+function client(fake: ReturnType<typeof fakeFetch>) {
+  return createCatalogClient({ accountId: ACCOUNT, bucket: BUCKET, token: "cat-token", fetch: fake.fetch });
+}
+
+describe("createCatalogClient", () => {
+  it("reads the catalog and its maintenance settings", async () => {
+    const fake = fakeFetch({ method: "GET", url: API, reply: { json: catalogGet } });
+    const catalog = await client(fake).get();
+    expect(catalog.status).toBe("active");
+    expect(catalog.maintenance_config?.snapshot_expiration?.state).toBe("disabled");
+  });
+
+  it("reads a table's maintenance, set or unset", async () => {
+    const fake = fakeFetch({
+      method: "GET",
+      url: `${API}/namespaces/app/tables/events__1/maintenance-configs`,
+      reply: { json: tableMaintenanceSet },
+    });
+    const set = await client(fake).getTableMaintenance("app", "events__1");
+    expect(set.compaction).toMatchObject({ state: "enabled", target_size_mb: "64" });
+    fake.on({
+      method: "GET",
+      url: `${API}/namespaces/app/tables/events__1/maintenance-configs`,
+      reply: { json: tableMaintenanceUnset },
+    });
+    expect(await client(fake).getTableMaintenance("app", "events__1")).toEqual({ interval: "1h" });
+  });
+
+  it("surfaces 40013 when table expiry needs the catalog's first", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: `${API}/namespaces/app/tables/t/maintenance-configs`,
+      reply: { status: tableExpiryRefused.status, json: tableExpiryRefused.body },
+    });
+    await expect(
+      client(fake).setTableMaintenance("app", "t", {
+        snapshot_expiration: { state: "enabled", max_snapshot_age: "7d", min_snapshots_to_keep: 5 },
+      }),
+    ).rejects.toMatchObject({ kind: "rejected", code: 40013 });
+  });
+
+  it("loads a table through the Iceberg REST prefix, and keeps no storage credential", async () => {
+    const fake = fakeFetch(CONFIG, {
+      method: "GET",
+      url: `${REST}/${PREFIX}/namespaces/probe/tables/events`,
+      reply: { json: loadTableSinkCreated },
+    });
+    const metadata = await client(fake).loadTable("probe", "events");
+    expect(metadata["default-spec-id"]).toBe(0);
+    expect(JSON.stringify(metadata)).not.toContain("access-key");
+  });
+
+  it("answers whether a table exists, false on 404", async () => {
+    const fake = fakeFetch(CONFIG, {
+      method: "GET",
+      url: `${REST}/${PREFIX}/namespaces/probe/tables/events`,
+      reply: {
+        status: 404,
+        json: { error: { message: "Table does not exist", type: "NoSuchTableException", code: 404 } },
+      },
+    });
+    expect(await client(fake).tableExists("probe", "events")).toBe(false);
+  });
+
+  it("refuses to change a sink-created table's partition spec, sending nothing", async () => {
+    const fake = fakeFetch(CONFIG);
+    const catalog = client(fake);
+    for (const action of ["add-spec", "set-default-spec"]) {
+      const error = await catalog
+        .commitTable("probe", "events", { requirements: [], updates: [{ action }] })
+        .catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(BasinError);
+      expect((error as BasinError).kind).toBe("refused");
+      expect((error as BasinError).message).toContain("40004");
+    }
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("commits any other update", async () => {
+    const fake = fakeFetch(CONFIG, {
+      method: "POST",
+      url: `${REST}/${PREFIX}/namespaces/probe/tables/events`,
+      reply: { json: loadTableSinkCreated },
+    });
+    await client(fake).commitTable("probe", "events", {
+      requirements: [],
+      updates: [{ action: "set-properties", updates: { a: "b" } }],
+    });
+    expect(fake.requests.at(-1)?.method).toBe("POST");
+  });
+});
+
+describe("partitioningProblem", () => {
+  it("passes the one day(__ingest_ts) spec a sink creates", () => {
+    expect(partitioningProblem(TableMetadata.parse(loadTableSinkCreated.metadata))).toBeUndefined();
+  });
+
+  it("names a table that spans two specs, which Basin SQL refuses", () => {
+    expect(partitioningProblem(TableMetadata.parse(loadTableTwoSpecs.metadata))).toContain("2 partition specs");
+  });
+});

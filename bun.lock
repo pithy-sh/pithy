@@ -127,6 +127,30 @@
         "zod": "^4.4.0",
       },
     },
+    "packages/basin": {
+      "name": "@pithy-sh/basin",
+      "version": "0.0.0",
+      "bin": {
+        "basin": "./dist/bin/basin.js",
+      },
+      "dependencies": {
+        "kysely-basin": "^0.1.0",
+      },
+      "devDependencies": {
+        "@pithy-sh/tsconfig": "workspace:*",
+        "@types/node": "^22.15.0",
+        "@vitest/coverage-v8": "^4.1.0",
+        "kysely": "^0.29.0",
+        "tsdown": "^0.23.0",
+        "typescript": "^7.0.2",
+        "vitest": "^4.1.0",
+        "zod": "^4.0.16",
+      },
+      "peerDependencies": {
+        "kysely": "^0.29.0",
+        "zod": "^4.0.16",
+      },
+    },
     "packages/cli": {
       "name": "@pithy-sh/cli",
       "version": "0.31.0",
@@ -157,6 +181,7 @@
         "@pithy-sh/artifacts": "workspace:*",
         "@pithy-sh/audit": "workspace:*",
         "@pithy-sh/auth": "workspace:*",
+        "@pithy-sh/basin": "workspace:*",
         "@pithy-sh/consent": "workspace:*",
         "@pithy-sh/i18n": "workspace:*",
         "@pithy-sh/leaderboard": "workspace:*",
@@ -1741,6 +1766,8 @@
     "@pithy-sh/audit": ["@pithy-sh/audit@workspace:packages/audit"],
 
     "@pithy-sh/auth": ["@pithy-sh/auth@workspace:packages/auth"],
+
+    "@pithy-sh/basin": ["@pithy-sh/basin@workspace:packages/basin"],
 
     "@pithy-sh/browser-scopes": ["@pithy-sh/browser-scopes@workspace:tooling/browser-scopes"],
 

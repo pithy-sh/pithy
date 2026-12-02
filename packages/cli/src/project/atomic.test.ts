@@ -752,6 +752,10 @@ describe("the gate on the gate", () => {
    * Adding a line here is the review. Deleting one is the fix.
    */
   const ALLOWED = new Map<string, string>([
+    [
+      "packages/basin/src/bin/main.ts",
+      "`basin sync` writes the version manifest through a temp file and a rename. The package stands alone, so it cannot import writeFileAtomic.",
+    ],
     ["packages/cli/src/project/atomic.ts", "This module. It is the one that is allowed to."],
     ["packages/cli/src/project/scaffold.ts", "Moves scaffolded template files into place after the copy."],
     ["packages/cli/src/project/workerCommand.ts", "`worker rename` moves a directory. Not a file write."],

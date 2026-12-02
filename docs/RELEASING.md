@@ -105,7 +105,7 @@ npm trust list @pithy-sh/core   # confirm one landed
 
 `--file` is the workflow **filename only**, not a path. It must stay `release.yml`: renaming the workflow breaks publishing for every package until every trust is re-pointed.
 
-**A package added later needs its own trust, and until it has one CI cannot cut a release at all** — `changeset publish` publishes the set or fails. `@pithy-sh/organization` was the first to arrive after setup, which is why its first version was cut from a laptop: there was no package for a publisher to attach to. `@pithy-sh/artifacts` was the second. `@pithy-sh/consent`, `@pithy-sh/ui-core`, `@pithy-sh/ui-react-native` and `kysely-basin` take the same two steps before the first release that carries them. Once a package exists, run the one-package form and the loop above is whole again:
+**A package added later needs its own trust, and until it has one CI cannot cut a release at all** — `changeset publish` publishes the set or fails. `@pithy-sh/organization` was the first to arrive after setup, which is why its first version was cut from a laptop: there was no package for a publisher to attach to. `@pithy-sh/artifacts` was the second. `@pithy-sh/consent`, `@pithy-sh/ui-core`, `@pithy-sh/ui-react-native`, `kysely-basin` and `@pithy-sh/basin` take the same two steps before the first release that carries them. Once a package exists, run the one-package form and the loop above is whole again:
 
 ```bash
 npm trust github "@pithy-sh/organization" \

@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { sync } from "../sync/sync";
+import { gameEvents } from "../testing/exampleTables";
+import { fakeAccount } from "../testing/fakeAccount";
+import { ACCOUNT, BUCKET } from "../testing/probe";
+import { parseManifest } from "../versions/manifest";
+import { main } from "./main";
+
+const env = { CLOUDFLARE_ACCOUNT_ID: ACCOUNT, CLOUDFLARE_API_TOKEN: "edit-token" };
+
+async function harness() {
+  const dir = await mkdtemp(join(tmpdir(), "basin-bin-"));
+  const account = fakeAccount();
+  const out: string[] = [];
+  const err: string[] = [];
+  const io = {
+    env,
+    cwd: dir,
+    out: (line: string) => void out.push(line),
+    err: (line: string) => void err.push(line),
+    load: async () => ({ gameEvents, notATable: 7 }),
+    sync: (options: Parameters<typeof sync>[0]) => sync({ ...options, fetch: account.fetch }),
+  };
+  return { dir, account, out, err, io };
+}
+
+const ARGS = [
+  "sync",
+  "--tables",
+  "./tables.ts",
+  "--versions",
+  "basin.versions.json",
+  "--bucket",
+  BUCKET,
+  "--prefix",
+  "shop_prod",
+];
+
+describe("basin sync", () => {
+  it("syncs every exported table, writes the manifest, and says what it did", async () => {
+    const { dir, out, io, account } = await harness();
+    expect(await main(ARGS, io)).toBe(0);
+    const manifest = parseManifest(JSON.parse(await readFile(join(dir, "basin.versions.json"), "utf8")));
+    expect(manifest.tables.gameEvents?.versions).toHaveLength(1);
+    expect(out[0]).toMatch(/^Created stream shop_prod_analytics_game_events__[0-9a-f]{8}_stream\.$/);
+    expect(out.at(-1)).toBe("Done.");
+    expect(account.streams.size).toBe(1);
+  });
+
+  it("reads the manifest it wrote, and a second run does nothing", async () => {
+    const { out, io } = await harness();
+    await main(ARGS, io);
+    out.length = 0;
+    expect(await main(ARGS, io)).toBe(0);
+    expect(out).toEqual(["Nothing to do."]);
+  });
+
+  it("prints one JSON line with --json", async () => {
+    const { out, io } = await harness();
+    expect(await main([...ARGS, "--json"], io)).toBe(0);
+    const line = JSON.parse(out[0] as string) as { ok: boolean; actions: unknown[] };
+    expect(out).toHaveLength(1);
+    expect(line.ok).toBe(true);
+    expect(line.actions).toHaveLength(4);
+  });
+
+  it("names what is missing and exits 2", async () => {
+    const { err, io } = await harness();
+    expect(await main(["sync", "--tables", "x.ts"], { ...io, env: {} })).toBe(2);
+    expect(err[0]).toMatch(/^Missing --versions, --bucket, --prefix, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN\./);
+  });
+
+  it("exits 1 with the reason when the module exports no table", async () => {
+    const { err, io } = await harness();
+    expect(await main(ARGS, { ...io, load: async () => ({}) })).toBe(1);
+    expect(err[0]).toBe("./tables.ts exports no table. Export what defineTable() returns.");
+  });
+
+  it("refuses a manifest file that does not validate", async () => {
+    const { dir, err, io } = await harness();
+    await writeFile(join(dir, "basin.versions.json"), JSON.stringify({ format: 9 }));
+    expect(await main(ARGS, io)).toBe(1);
+    expect(err[0]).toContain("The version manifest is not valid");
+  });
+});

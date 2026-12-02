@@ -113,6 +113,17 @@ describe("thirdPartyFloors", () => {
     expect(thirdPartyFloors(disagreeing)).toEqual({ kysely: "0.29.0" });
   });
 
+  // A standalone package's ranges are proven by CI's `Peer ranges` job, at both ends, on their own. Pinning
+  // the whole kit to a standalone package's lower zod floor would install a zod the kit does not run on.
+  it("leaves out the ranges of a standalone package", () => {
+    const withStandalone: CleanRoomManifest[] = [
+      { name: "@pithy-sh/core", peerDependencies: { zod: "^4.4.0" } },
+      { name: "@pithy-sh/basin", peerDependencies: { zod: "^4.0.16", kysely: "^0.29.0" } },
+    ];
+
+    expect(thirdPartyFloors(withStandalone)).toEqual({ zod: "4.4.0" });
+  });
+
   it("skips a range with no floor to pin", () => {
     expect(thirdPartyFloors([{ name: "a", dependencies: { anything: "*" } }])).toEqual({});
   });

@@ -1,0 +1,66 @@
+{
+  "name": "@pithy-sh/basin",
+  "version": "0.0.0",
+  "description": "Typed Cloudflare Basin tables from one Zod object: provisioned streams and sinks, validated inserts, and typed queries that read across every schema version.",
+  "keywords": [
+    "cloudflare",
+    "basin",
+    "iceberg",
+    "pipelines",
+    "kysely",
+    "zod",
+    "analytics"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pithy-sh/pithy.git",
+    "directory": "packages/basin"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.*",
+    "!dist/**/*.test.*"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "basin": "./dist/bin/basin.js"
+  },
+  "exports": {
+    "./src/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown && tsc -p tsconfig.build.json && bun ../../tooling/build/src/stampDeclarations.ts",
+    "typecheck": "bun check -p tsconfig.json",
+    "test": "vitest run",
+    "test:node": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "clean": "rm -rf dist .turbo",
+    "reset": "bun run clean && rm -rf node_modules"
+  },
+  "dependencies": {
+    "kysely-basin": "^0.1.0"
+  },
+  "peerDependencies": {
+    "kysely": "^0.29.0",
+    "zod": "^4.0.16"
+  },
+  "devDependencies": {
+    "@pithy-sh/tsconfig": "workspace:*",
+    "@types/node": "^22.15.0",
+    "@vitest/coverage-v8": "^4.1.0",
+    "kysely": "^0.29.0",
+    "tsdown": "^0.23.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.0",
+    "zod": "^4.0.16"
+  }
+}

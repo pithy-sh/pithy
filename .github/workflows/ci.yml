@@ -594,6 +594,68 @@ jobs:
       - name: Auth suites
         run: bunx turbo run test:node test:workers --filter=@pithy-sh/auth --concurrency=2 --continue=always
 
+  # `@pithy-sh/basin` and `kysely-basin` at both ends of every peer range they declare.
+  #
+  # The two stand alone: a Basin user installs them without the kit, so each declares the widest `zod` and
+  # `kysely` ranges its own code runs on rather than the kit's. A range is a promise about every version in
+  # it, and the `Tests` job only ever runs the one `bun.lock` holds. So this job runs both packages' typecheck
+  # and suites twice: with every peer at the floor its range declares, and with every peer at the top of its
+  # range. Both packages take the same `kysely` in each leg, since `@pithy-sh/basin` runs `kysely-basin` on
+  # its own copy. Nothing is committed from here.
+  peer-ranges:
+    name: Peer ranges (${{ matrix.bound }})
+    needs: plan
+    if: needs.plan.outputs.any == 'true' && (contains(needs.plan.outputs.dirs, 'packages/basin') || contains(needs.plan.outputs.dirs, 'packages/kysely-basin'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        bound: [lowest, highest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+
+      - name: Install
+        run: bun install
+
+      # The floor is the version a caret range starts at. The top is whatever `bun update` resolves inside
+      # the range, which is what a fresh install hands an adopter.
+      - name: Move every peer to the ${{ matrix.bound }} end of its range
+        env:
+          BOUND: ${{ matrix.bound }}
+        run: |
+          set -euo pipefail
+          floor() { jq -r ".peerDependencies[\"$2\"]" "packages/$1/package.json" | sed -E 's/^[^0-9]*//'; }
+          if [ "$BOUND" = lowest ]; then
+            (cd packages/kysely-basin && bun add --dev "kysely@$(floor basin kysely)")
+            (cd packages/basin && bun add --dev "kysely@$(floor basin kysely)" "zod@$(floor basin zod)")
+          else
+            (cd packages/kysely-basin && bun update kysely)
+            (cd packages/basin && bun update kysely zod)
+          fi
+          zod="$(jq -r .version packages/basin/node_modules/zod/package.json)"
+          basin_kysely="$(jq -r .version packages/basin/node_modules/kysely/package.json)"
+          dialect_kysely="$(jq -r .version packages/kysely-basin/node_modules/kysely/package.json)"
+          echo "zod ${zod}. kysely ${basin_kysely} in @pithy-sh/basin, ${dialect_kysely} in kysely-basin."
+          if [ "$basin_kysely" != "$dialect_kysely" ]; then echo "The two packages resolved different kysely versions."; exit 1; fi
+          echo "### Peer ranges, ${BOUND}: zod ${zod}, kysely ${basin_kysely}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: kysely-basin
+        working-directory: packages/kysely-basin
+        run: bun run typecheck && bun run test && bun run build
+
+      - name: "@pithy-sh/basin"
+        working-directory: packages/basin
+        run: bun run typecheck && bun run test
+
   # The React Native templates are copied into an Expo app that may run either the SDK the scaffold pins or the one
   # after it, since `expo install expo` picks the newest. `verify` typechecks them against the workspace's pinned SDK;
   # this job typechecks the same program against the next one. The script installs that SDK's packages, at the
@@ -839,7 +901,7 @@ jobs:
   # `.github/rulesets/main.json`, and `packages/cli/src/ci/mainRuleset.test.ts` holds both files to it.
   ci:
     name: CI
-    needs: [plan, verify, test, test-node, clean-room, auth-newest, rn-second-sdk, windows, plugins, unity-client, workflows, startup]
+    needs: [plan, verify, test, test-node, clean-room, auth-newest, peer-ranges, rn-second-sdk, windows, plugins, unity-client, workflows, startup]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15

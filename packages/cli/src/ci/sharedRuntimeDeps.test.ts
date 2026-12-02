@@ -88,6 +88,15 @@ const RANGES: Record<(typeof SHARED)[number], string> = {
   hono: "^4.13.2",
 };
 
+/**
+ * The packages that state their own range instead, frozen too. A standalone package is installed without
+ * the kit, so its range is the widest its own code runs on rather than the kit's, and CI's `Peer ranges`
+ * job proves it at both ends.
+ */
+const STANDALONE_RANGES: Readonly<Record<string, Partial<Record<(typeof SHARED)[number], string>>>> = {
+  "packages/basin": { zod: "^4.0.16" },
+};
+
 /** Every workspace member's directory, relative to the root. */
 const MEMBERS = sourcePaths(REPO_ROOT, { keep: (name) => name === "package.json" })
   .map((path) => relative(REPO_ROOT, path).split(sep).join("/"))
@@ -175,8 +184,9 @@ describe("the runtime a package shares with its adopter is a peer dependency", (
       const peers = manifest(directory).peerDependencies ?? {};
       for (const name of SHARED) {
         const declared = peers[name];
-        if (declared !== undefined && declared !== RANGES[name]) {
-          faults.push(`${directory} declares ${name}@${declared}, not ${RANGES[name]}`);
+        const expected = STANDALONE_RANGES[directory]?.[name] ?? RANGES[name];
+        if (declared !== undefined && declared !== expected) {
+          faults.push(`${directory} declares ${name}@${declared}, not ${expected}`);
         }
       }
     }
