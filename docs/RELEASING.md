@@ -20,7 +20,7 @@ The order matters and is not rearrangeable. `changeset version` **consumes and d
 
 ### 1. The npm organization
 
-Create the `pithy-sh` organization at [npmjs.com/org/create](https://www.npmjs.com/org/create). The scope has to match the package names exactly — every package is `@pithy-sh/<name>`, so the org is `pithy-sh`.
+Create the `pithy-sh` organization at [npmjs.com/org/create](https://www.npmjs.com/org/create). The scope has to match the package names exactly — every package but one is `@pithy-sh/<name>`, so the org is `pithy-sh`. The one is `kysely-basin`, unscoped to follow the `kysely-<target>` naming of Kysely dialects, so it sits outside the org and its npm settings are its own.
 
 **Turn on two-factor authentication for your own account first.** `npm trust` in step 5 refuses to run without it, and org-level publishing settings are unavailable without it.
 
@@ -105,7 +105,7 @@ npm trust list @pithy-sh/core   # confirm one landed
 
 `--file` is the workflow **filename only**, not a path. It must stay `release.yml`: renaming the workflow breaks publishing for every package until every trust is re-pointed.
 
-**A package added later needs its own trust, and until it has one CI cannot cut a release at all** — `changeset publish` publishes the set or fails. `@pithy-sh/organization` was the first to arrive after setup, which is why its first version was cut from a laptop: there was no package for a publisher to attach to. `@pithy-sh/artifacts` was the second. `@pithy-sh/consent`, `@pithy-sh/ui-core` and `@pithy-sh/ui-react-native` take the same two steps before the first release that carries them. Once a package exists, run the one-package form and the loop above is whole again:
+**A package added later needs its own trust, and until it has one CI cannot cut a release at all** — `changeset publish` publishes the set or fails. `@pithy-sh/organization` was the first to arrive after setup, which is why its first version was cut from a laptop: there was no package for a publisher to attach to. `@pithy-sh/artifacts` was the second. `@pithy-sh/consent`, `@pithy-sh/ui-core`, `@pithy-sh/ui-react-native` and `kysely-basin` take the same two steps before the first release that carries them. Once a package exists, run the one-package form and the loop above is whole again:
 
 ```bash
 npm trust github "@pithy-sh/organization" \
@@ -117,7 +117,7 @@ It needs 2FA, so it is a person's step and not a script's. Set the new package's
 
 `--env npm-publish` is what makes step 4 load-bearing — it tells npm to verify the environment claim, so a run from any other ref is refused even though the repository and filename match.
 
-Then, on npm, set each package's publishing access to **"Require two-factor authentication and disallow tokens."** That closes token-based publishing entirely while leaving trusted publishing working — after this, the only thing that can publish `@pithy-sh/*` is this repository's release workflow, from `main`.
+Then, on npm, set each package's publishing access to **"Require two-factor authentication and disallow tokens."** That closes token-based publishing entirely while leaving trusted publishing working — after this, the only thing that can publish `@pithy-sh/*` and `kysely-basin` is this repository's release workflow, from `main`.
 
 ### 6. GitHub
 

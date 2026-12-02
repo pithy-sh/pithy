@@ -477,6 +477,7 @@ pithy/
 │   ├── testers/          # @pithy-sh/testers — the roster and the fourteen-day clock for a Google Play closed test
 │   ├── support/          # @pithy-sh/support — a support inbox in D1, classified on Workers AI
 │   ├── artifacts/        # @pithy-sh/artifacts — Git repositories for your customers, on Cloudflare Artifacts
+│   ├── kysely-basin/     # kysely-basin — the Kysely dialect for Cloudflare Basin SQL; unscoped, imports no @pithy-sh/*
 │   ├── vite/             # @pithy-sh/vite — the pithy() Vite plugin that resolves virtual:pithy/*
 │   ├── ui-core/          # @pithy-sh/ui-core — the route table, useRead, useAction and <Redirect>, shared by both screen sets
 │   ├── ui-react/         # @pithy-sh/ui-react — the React templates `pithy ui add react` copies into a Worker
