@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
-import { EMPTY_MANIFEST, parseManifest, schemaHash, versionTableName } from "./manifest";
+import { defineTable } from "../table/define";
+import { EMPTY_MANIFEST, parseManifest, schemaHash, versionHash, versionTableName } from "./manifest";
 
 const FIELDS: StreamField[] = [
   { name: "id", type: "string", required: true },
@@ -27,6 +29,32 @@ describe("schemaHash", () => {
     expect(await schemaHash([{ ...FIELDS[0], required: false } as StreamField, FIELDS[1] as StreamField])).not.toBe(
       base,
     );
+  });
+});
+
+describe("versionHash", () => {
+  const Row = z
+    .object({ id: z.string().describe("The row."), at: z.date().describe("When."), seen: z.date().describe("Seen.") })
+    .describe("One row.");
+  const table = (options: { derived?: boolean; timeField?: "at" | "seen" } = {}) =>
+    defineTable({
+      name: "rows",
+      namespace: "analytics",
+      schema: Row,
+      timeField: options.timeField ?? "at",
+      ...options,
+    });
+
+  it("is the schema hash for a table a stream writes, so no existing version is renamed", async () => {
+    expect(await versionHash(table())).toBe(await schemaHash(table().fields));
+  });
+
+  it("differs for a derived table with the same columns, and with its time field, which its partitioning follows", async () => {
+    const stream = await versionHash(table());
+    const derived = await versionHash(table({ derived: true }));
+    expect(derived).not.toBe(stream);
+    expect(await versionHash(table({ derived: true, timeField: "seen" }))).not.toBe(derived);
+    expect(await versionHash(table({ derived: true }))).toBe(derived);
   });
 });
 

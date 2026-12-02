@@ -31,6 +31,10 @@ export interface FakeAccount extends FakeFetch {
   readonly pipelines: Map<string, Resource>;
   /** Tables that exist, as `namespace.table`. A sink's table appears only when {@link FakeAccount.land} says rows arrived. */
   readonly tables: Set<string>;
+  /** Tables created through the Iceberg REST catalog, by `namespace.table`, with the metadata they load as. */
+  readonly created: Map<string, Record<string, unknown>>;
+  /** Namespaces created through the Iceberg REST catalog. */
+  readonly namespaces: Set<string>;
   /** Per-table maintenance, as `namespace.table`. */
   readonly maintenance: Map<string, Record<string, unknown>>;
   /** Whether the catalog's own snapshot expiration is on. */
@@ -54,6 +58,8 @@ export function fakeAccount(): FakeAccount {
     sinks: new Map(),
     pipelines: new Map(),
     tables: new Set(),
+    created: new Map(),
+    namespaces: new Set(),
     maintenance: new Map(),
     catalogExpiry: false,
     land() {
@@ -159,15 +165,48 @@ export function fakeAccount(): FakeAccount {
     },
     { method: "GET", url: `${REST}/config?warehouse=${ACCOUNT}_${BUCKET}`, reply: { json: icebergConfig } },
     {
+      method: "POST",
+      url: new RegExp(`^${REST}/[^/]+/namespaces$`),
+      reply: (request) => {
+        const [namespace] = (request.body as { namespace: string[] }).namespace;
+        if (account.namespaces.has(namespace as string))
+          return { status: 409, json: { error: { message: "exists", type: "AlreadyExistsException", code: 409 } } };
+        account.namespaces.add(namespace as string);
+        return { json: { namespace: [namespace], properties: {} } };
+      },
+    },
+    {
+      method: "POST",
+      url: new RegExp(`^${REST}/[^/]+/namespaces/([^/]+)/tables$`),
+      reply: (request) => {
+        const namespace = decodeURIComponent(/namespaces\/([^/]+)\/tables$/.exec(request.url)?.[1] ?? "");
+        const body = request.body as { name: string; schema: unknown; "partition-spec": unknown };
+        const key = `${namespace}.${body.name}`;
+        if (account.tables.has(key))
+          return { status: 409, json: { error: { message: "exists", type: "AlreadyExistsException", code: 409 } } };
+        const metadata = {
+          "table-uuid": `uuid-${key}`,
+          "default-spec-id": 0,
+          "partition-specs": [body["partition-spec"]],
+          schemas: [body.schema],
+        };
+        account.tables.add(key);
+        account.created.set(key, metadata);
+        return { json: { "metadata-location": `s3://${BUCKET}/${key}/0.json`, metadata } };
+      },
+    },
+    {
       method: "GET",
       url: new RegExp(`^${REST}/[^/]+/namespaces/[^/]+/tables/[^/]+$`),
       reply: (request) =>
-        account.tables.has(tableKey(request.url))
-          ? { json: loadTableSinkCreated }
-          : {
-              status: 404,
-              json: { error: { message: "Table does not exist", type: "NoSuchTableException", code: 404 } },
-            },
+        account.created.has(tableKey(request.url))
+          ? { json: { "metadata-location": "s3://created", metadata: account.created.get(tableKey(request.url)) } }
+          : account.tables.has(tableKey(request.url))
+            ? { json: loadTableSinkCreated }
+            : {
+                status: 404,
+                json: { error: { message: "Table does not exist", type: "NoSuchTableException", code: 404 } },
+              },
     },
     {
       method: "GET",

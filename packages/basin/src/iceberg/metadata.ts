@@ -121,10 +121,15 @@ export function parseWritableTable(body: unknown, what: string): WritableTable {
   return { metadata: parsed.metadata as unknown as IcebergTableMetadata, storage: parsed.config };
 }
 
+/** The partition field a spec derives with `day(<column>)`, or `undefined` when it derives none. */
+export function dayField(metadata: IcebergTableMetadata, specId: number, column: string): string | undefined {
+  const spec = metadata["partition-specs"].find((candidate) => candidate["spec-id"] === specId);
+  const source = metadata.schemas.flatMap((schema) => schema.fields).find((field) => field.name === column);
+  if (spec === undefined || source === undefined) return undefined;
+  return spec.fields.find((field) => field.transform === "day" && field["source-id"] === source.id)?.name;
+}
+
 /** The partition field a spec derives with `day(__ingest_ts)`, the one every sink-created table has. */
 export function ingestDayField(metadata: IcebergTableMetadata, specId: number): string | undefined {
-  const spec = metadata["partition-specs"].find((candidate) => candidate["spec-id"] === specId);
-  const ingest = metadata.schemas.flatMap((schema) => schema.fields).find((field) => field.name === "__ingest_ts");
-  if (spec === undefined || ingest === undefined) return undefined;
-  return spec.fields.find((field) => field.transform === "day" && field["source-id"] === ingest.id)?.name;
+  return dayField(metadata, specId, "__ingest_ts");
 }

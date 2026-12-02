@@ -5,6 +5,7 @@ import { parseIcebergJson, stringifyIcebergJson } from "icebird/src/json.js";
 import { z } from "zod";
 import { BasinError } from "../error";
 import { parseWritableTable, type WritableTable } from "../iceberg/metadata";
+import type { IcebergTableSpec } from "../iceberg/schema";
 import { CLOUDFLARE_API } from "../pipelines/client";
 import { callCloudflare, callIceberg, type RestOptions } from "../rest/http";
 
@@ -105,20 +106,24 @@ export const PARTITION_SPEC_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether a table's partitioning is still the one its sink created: a single spec, `day(__ingest_ts)`.
+ * Whether a table's partitioning is still the one it was created with: a single spec, `day(<column>)`.
+ * A sink creates `day(__ingest_ts)`, the default; `sync()` creates a derived table on its time column.
  *
  * A second spec means the table spans two partition specifications, and Basin SQL then refuses every
  * query on it: 40004 `Query spans multiple partition specifications`.
  */
-export function partitioningProblem(metadata: TableMetadata): string | undefined {
+export function partitioningProblem(metadata: TableMetadata, column = "__ingest_ts"): string | undefined {
   const specs = metadata["partition-specs"];
   if (specs.length !== 1) {
     return `has ${specs.length} partition specs. Basin SQL refuses a table whose manifests span more than one.`;
   }
-  const ingest = metadata.schemas.flatMap((schema) => schema.fields).find((field) => field.name === "__ingest_ts");
+  const source = metadata.schemas.flatMap((schema) => schema.fields).find((field) => field.name === column);
   const fields = specs[0]?.fields ?? [];
-  const ok = fields.length === 1 && fields[0]?.transform === "day" && fields[0]["source-id"] === ingest?.id;
-  return ok ? undefined : "is not partitioned day(__ingest_ts), which every sink-created table is.";
+  const ok = fields.length === 1 && fields[0]?.transform === "day" && fields[0]["source-id"] === source?.id;
+  if (ok) return undefined;
+  return column === "__ingest_ts"
+    ? "is not partitioned day(__ingest_ts), which every sink-created table is."
+    : `is not partitioned day(${column}), which a derived table is.`;
 }
 
 /** How a {@link createCatalogClient} is configured. */
@@ -146,6 +151,10 @@ export interface CatalogClient {
    * storage credentials Basin Catalog vends with it.
    */
   loadWritableTable(namespace: string, table: string): Promise<WritableTable>;
+  /** Create a namespace. One that already exists counts as created. */
+  createNamespace(namespace: string): Promise<void>;
+  /** Create a table through the Iceberg REST catalog, as `sync()` creates a derived table. */
+  createTable(namespace: string, table: string, spec: IcebergTableSpec): Promise<TableMetadata>;
   /** Whether a table exists. A sink creates its table on the first rows, not when the sink is made. */
   tableExists(namespace: string, table: string): Promise<boolean>;
   /**
@@ -260,6 +269,35 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
       );
       return parseWritableTable(body, what);
     },
+    createNamespace: async (namespace) => {
+      try {
+        await callIceberg(
+          options,
+          {
+            method: "POST",
+            url: `${rest}/${await resolvePrefix()}/namespaces`,
+            body: { namespace: [namespace], properties: {} },
+          },
+          z.unknown(),
+          `Create namespace ${namespace}`,
+        );
+      } catch (error) {
+        if (!(error instanceof BasinError && error.status === 409)) throw error;
+      }
+    },
+    createTable: async (namespace, table, spec) =>
+      (
+        await callIceberg(
+          options,
+          {
+            method: "POST",
+            url: `${rest}/${await resolvePrefix()}/namespaces/${encodeURIComponent(namespace)}/tables`,
+            body: { name: table, ...spec, "stage-create": false },
+          },
+          LoadTable,
+          `Create ${namespace}.${table}`,
+        )
+      ).metadata,
     tableExists: async (namespace, table) => {
       try {
         await callIceberg(

@@ -227,3 +227,55 @@ describe("BasinStore", () => {
     });
   });
 });
+
+describe("BasinStore.replaceWindow", () => {
+  const scope = {
+    timeColumn: "occurred_at",
+    from: new Date("2026-12-01T00:00:00.000Z"),
+    to: new Date("2026-12-02T00:00:00.000Z"),
+    equals: { page: "/" },
+  };
+  const pages = async () =>
+    (await store.read(`SELECT page, views FROM analytics.page_views__abcd1234 ORDER BY page, views`)).rows.map(
+      (row) => `${String(row.page)}:${String(row.views)}`,
+    );
+
+  it("has the table at once when created empty, as the catalog creates a derived table", async () => {
+    await store.createTable(target);
+    expect(await store.hasTable("analytics", "page_views__abcd1234")).toBe(true);
+    expect(await pages()).toEqual([]);
+  });
+
+  it("replaces only the rows in the window and the scope, in one write", async () => {
+    await store.createTable(target);
+    await store.append(
+      target,
+      [
+        { page: "/", views: 1, occurred_at: "2026-12-01T00:00:00.000Z" },
+        { page: "/a", views: 2, occurred_at: "2026-12-01T00:00:00.000Z" },
+        { page: "/", views: 3, occurred_at: "2026-12-02T00:00:00.000Z" },
+      ],
+      at,
+    );
+    const result = await store.replaceWindow(
+      target,
+      scope,
+      [{ page: "/", views: 9, occurred_at: "2026-12-01T00:00:00.000Z" }],
+      at,
+    );
+    expect(result).toEqual({ replaced: 1, written: 1 });
+    expect(await pages()).toEqual(["/:3", "/:9", "/a:2"]);
+  });
+
+  it("changes nothing when a record does not fit, and answers a table not there as Basin's not found", async () => {
+    await store.createTable(target);
+    await store.append(target, [{ page: "/", views: 1, occurred_at: "2026-12-01T00:00:00.000Z" }], at);
+    await expect(store.replaceWindow(target, scope, [{ page: "/", views: "x" }], at)).rejects.toMatchObject({
+      kind: "invalid_row",
+    });
+    expect(await pages()).toEqual(["/:1"]);
+    await expect(store.replaceWindow({ ...target, table: "missing__00000000" }, scope, [], at)).rejects.toMatchObject({
+      kind: "not_found",
+    });
+  });
+});

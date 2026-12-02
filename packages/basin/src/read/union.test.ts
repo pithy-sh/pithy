@@ -27,6 +27,7 @@ import {
   interactions,
   manifest,
   pageViews,
+  pageViewsDaily,
   sessions,
   version,
 } from "../testing/exampleTables";
@@ -53,6 +54,21 @@ function db(
 const from = new Date("2026-11-01T00:00:00.000Z");
 const to = new Date("2026-11-02T00:00:00.000Z");
 const count = (text: string, part: string) => text.split(part).length - 1;
+
+describe("a derived table", () => {
+  it("takes no ingest bound: its partitioning on the time column prunes, and its ingest time is when it was materialized", () => {
+    const text = db([pageViewsDaily])
+      .selectFrom("pageViewsDaily")
+      .select(["page", "views"])
+      .where("tenantId", "=", "acme")
+      .where("day", ">=", from)
+      .where("day", "<", to)
+      .compile().sql;
+    expect(text).toBe(
+      `select "page", "views" from "analytics"."page_views_daily__dddd0001" as "page_views_daily" where "tenant_id" = 'acme' and "day" >= TIMESTAMP '2026-11-01T00:00:00.000Z' and "day" < TIMESTAMP '2026-11-02T00:00:00.000Z'`,
+    );
+  });
+});
 
 describe("a table with one version", () => {
   it("reads the physical table in place, and bounds __ingest_ts by the defaults: from - 5 minutes, to + 1 hour", () => {
@@ -331,6 +347,35 @@ describe("a table with two versions", () => {
       .where(sql<boolean>`some_udf(player_id)`)
       .compile().sql;
     expect(text.endsWith(`as "game_events" where some_udf(player_id)`)).toBe(true);
+  });
+});
+
+describe("a manifest that lists one table twice", () => {
+  const twice = (name: keyof typeof manifest.tables): VersionManifest => {
+    const entry = manifest.tables[name];
+    if (entry === undefined) throw new Error(`no ${name} in the manifest`);
+    return {
+      ...manifest,
+      tables: { ...manifest.tables, [name]: { ...entry, versions: [...entry.versions, ...entry.versions] } },
+    };
+  };
+
+  it("reads a table listed twice once, in place", () => {
+    const text = db(undefined, twice("pageViews")).selectFrom("pageViews").select("page").compile().sql;
+    expect(text).toBe(`select "page" from "analytics"."page_views__11111111" as "page_views"`);
+  });
+
+  it("unions each table of a multi-version manifest once", () => {
+    const text = db(undefined, twice("gameEvents")).selectFrom("gameEvents").select("playerId").compile().sql;
+    expect(count(text, " union all ")).toBe(1);
+    expect(count(text, `"analytics"."game_events__a3f1aaaa"`)).toBe(1);
+    expect(count(text, `"analytics"."game_events__9c2d9999"`)).toBe(1);
+  });
+
+  it("puts each table into a latest-wins window once", () => {
+    const text = db([sessions], twice("sessions")).selectFrom("sessions").select("sessionId").compile().sql;
+    expect(count(text, " union all ")).toBe(1);
+    expect(count(text, "qualify ")).toBe(1);
   });
 });
 

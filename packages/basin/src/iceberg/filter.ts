@@ -49,3 +49,22 @@ export function dayInRange(day: number | undefined, filter: RowFilter): boolean 
   if (filter.ingestBefore === undefined) return true;
   return day !== undefined && day < epochDay(filter.ingestBefore);
 }
+
+/**
+ * The rows an overwrite replaces: those whose time column falls in `[from, to)` and whose every named
+ * column equals its value. Columns are the table's own, snake_case.
+ */
+export interface ReplaceScope {
+  readonly timeColumn: string;
+  readonly from: Date;
+  readonly to: Date;
+  readonly equals: Readonly<Record<string, Scalar>>;
+}
+
+/** Whether a row, keyed by column, is one the scope replaces. */
+export function inScope(row: Readonly<Record<string, unknown>>, scope: ReplaceScope): boolean {
+  const at = row[scope.timeColumn];
+  if (!(at instanceof Date)) return false;
+  const time = at.getTime();
+  return time >= scope.from.getTime() && time < scope.to.getTime() && rowMatches(row, { equals: scope.equals });
+}

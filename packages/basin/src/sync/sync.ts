@@ -8,6 +8,7 @@ import {
   partitioningProblem,
 } from "../catalog/client";
 import { BasinError } from "../error";
+import { derivedTableSpec } from "../iceberg/schema";
 import {
   createPipelinesClient,
   type Pipeline,
@@ -21,9 +22,9 @@ import type { Table, TableMaintenance } from "../table/define";
 import {
   EMPTY_MANIFEST,
   HASH_LENGTH,
-  schemaHash,
   type TableVersion,
   type VersionManifest,
+  versionHash,
   versionTableName,
 } from "../versions/manifest";
 
@@ -34,7 +35,9 @@ export interface SyncAction {
     | "create-stream"
     | "create-sink"
     | "create-pipeline"
+    | "create-table"
     | "mint-version"
+    | "restore-version"
     | "retire-pipeline"
     | "retire-sink"
     | "retire-stream"
@@ -151,6 +154,14 @@ interface Remote {
  * received a row. Resources are found by name before any is created, so a run cut short is finished by
  * the next. A change to maintenance alone updates settings and mints no version. A table whose partition
  * spec was changed is refused, since Basin SQL refuses every query on it.
+ *
+ * A schema reverted to one an older version still holds moves that version to newest, so the manifest
+ * never lists one table twice. A stream table's restored version takes back its write path when it was
+ * never retired, and is refused when it was retired with rows, since no sink writes an existing table.
+ *
+ * A derived table gets no stream, sink or pipeline. Its version's table is created at once through Basin
+ * Catalog, partitioned `day(<time column>)`, and its manifest entry has no write path to name: only
+ * `materialize()` writes it.
  */
 export async function sync(options: SyncOptions): Promise<SyncResult> {
   const fetch = options.fetch === undefined ? {} : { fetch: options.fetch };
@@ -186,7 +197,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
   };
 
   for (const table of options.tables) {
-    const hash = await schemaHash(table.fields);
+    const hash = await versionHash(table);
     const tableName = versionTableName(table.tableName, hash);
     const resource = resourceNames(options.prefix, table, hash);
     const entry = manifest.tables[table.name];
@@ -198,23 +209,55 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     }
     const newest = entry?.versions.at(-1);
     const current = newest?.schemaHash === hash ? newest : undefined;
+    const earlier = current === undefined ? entry?.versions.find((version) => version.schemaHash === hash) : undefined;
+    const others = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
 
-    if (current === undefined || current.streamId === null || current.sinkId === null || current.pipelineId === null) {
+    if (table.derived) {
+      if (!(await catalog.tableExists(table.namespace, tableName))) {
+        await catalog.createNamespace(table.namespace);
+        await catalog.createTable(table.namespace, tableName, derivedTableSpec(table));
+        actions.push({ table: table.name, action: "create-table", name: tableName });
+      }
+      if (current === undefined) {
+        const minted: TableVersion = {
+          schemaHash: hash,
+          tableName,
+          fields: [...table.fields],
+          streamName: null,
+          streamId: null,
+          endpoint: null,
+          sinkId: null,
+          pipelineId: null,
+          createdAt: earlier?.createdAt ?? now().toISOString(),
+        };
+        manifest.tables[table.name] = { namespace: table.namespace, versions: [...others, minted] };
+        actions.push({
+          table: table.name,
+          action: earlier === undefined ? "mint-version" : "restore-version",
+          name: tableName,
+        });
+      }
+    } else if (
+      current === undefined ||
+      current.streamId === null ||
+      current.sinkId === null ||
+      current.pipelineId === null
+    ) {
       const found = await loadRemote();
+      let sink = found.sinks.find((candidate) => candidate.name === resource.sink);
+      if (sink === undefined && (await catalog.tableExists(table.namespace, tableName))) {
+        throw new BasinError(
+          "refused",
+          `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
+        );
+      }
       let stream = found.streams.find((candidate) => candidate.name === resource.stream);
       if (stream === undefined) {
         stream = await pipelines.createStream(resource.stream, table.fields);
         found.streams.push(stream);
         actions.push({ table: table.name, action: "create-stream", name: resource.stream });
       }
-      let sink = found.sinks.find((candidate) => candidate.name === resource.sink);
       if (sink === undefined) {
-        if (await catalog.tableExists(table.namespace, tableName)) {
-          throw new BasinError(
-            "refused",
-            `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
-          );
-        }
         sink = await pipelines.createSink({
           name: resource.sink,
           bucket: options.bucket,
@@ -242,11 +285,15 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         endpoint: stream.endpoint ?? `https://${stream.id}.ingest.cloudflare.com`,
         sinkId: sink.id,
         pipelineId: pipeline.id,
-        createdAt: current?.createdAt ?? now().toISOString(),
+        createdAt: (current ?? earlier)?.createdAt ?? now().toISOString(),
       };
       if (current === undefined) {
-        manifest.tables[table.name] = { namespace: table.namespace, versions: [...(entry?.versions ?? []), live] };
-        actions.push({ table: table.name, action: "mint-version", name: tableName });
+        manifest.tables[table.name] = { namespace: table.namespace, versions: [...others, live] };
+        actions.push({
+          table: table.name,
+          action: earlier === undefined ? "mint-version" : "restore-version",
+          name: tableName,
+        });
       } else {
         manifest.tables[table.name] = {
           namespace: table.namespace,
@@ -297,7 +344,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
       throw error;
     });
     if (metadata !== undefined) {
-      const problem = partitioningProblem(metadata);
+      const problem = partitioningProblem(metadata, table.derived ? table.timeColumn : undefined);
       if (problem !== undefined) throw new BasinError("refused", `${table.namespace}.${tableName} ${problem}`);
     }
 

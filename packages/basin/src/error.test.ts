@@ -54,6 +54,11 @@ describe("BasinError", () => {
     expect(new BasinError("conflict", "x").retryable).toBe(false);
   });
 
+  it("takes an explicit answer to whether a retry can succeed over the one its kind gives", () => {
+    expect(new BasinError("conflict", "x", { retryable: true }).retryable).toBe(true);
+    expect(new BasinError("edge", "x", { retryable: false }).retryable).toBe(false);
+  });
+
   it("keeps what it was given", () => {
     const cause = new Error("under");
     const error = new BasinError("query", "failed", { status: 400, code: 40004, sql: "select", requestId: "r", cause });

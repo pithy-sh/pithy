@@ -12,7 +12,7 @@ import {
 } from "@duckdb/node-api";
 import { tokenize } from "kysely-basin/src/guard/tokens";
 import { BasinError } from "../error";
-import { epochDay, type RowFilter } from "../iceberg/filter";
+import { epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
 import { DAY } from "../table/define";
 import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, timestampLiteral } from "./columns";
@@ -192,6 +192,64 @@ export class BasinStore {
       const statement = await connection.prepare(`DELETE FROM ${from} WHERE ${conditions.join(" AND ")}`);
       bindAll(statement, parameters);
       return (await statement.run()).rowsChanged;
+    });
+  }
+
+  /** Create a version's table with no rows, as `sync()` creates a derived table through Basin Catalog. */
+  async createTable(target: StoredTable): Promise<void> {
+    await this.#write(async (connection) => {
+      for (const statement of createTableSql(target.namespace, target.table, target.fields))
+        await connection.run(statement);
+    });
+  }
+
+  /**
+   * Replace one window of a table in one transaction, as an overwrite commit does on Basin: every row the
+   * scope names goes, and the records arrive with `ingestedAt` as their `__ingest_ts`. A record the
+   * table's schema refuses fails the whole write, and nothing changes. A table that is not there is
+   * Basin's 404.
+   */
+  async replaceWindow(
+    target: StoredTable,
+    scope: ReplaceScope,
+    records: readonly unknown[],
+    ingestedAt: Date,
+  ): Promise<{ replaced: number; written: number }> {
+    if (!(await this.hasTable(target.namespace, target.table))) {
+      throw new BasinError("not_found", `iceberg table not found "${target.namespace}.${target.table}"`, {
+        status: 404,
+      });
+    }
+    const ingest = timestampLiteral(ingestedAt.getTime()) as string;
+    const rows = records.map((record, index) => {
+      const literals = rowLiterals(target.fields, record);
+      if (literals === undefined) {
+        throw new BasinError("invalid_row", `Row ${index} does not fit ${target.namespace}.${target.table}.`);
+      }
+      return `(${[ingest, ...literals].join(", ")})`;
+    });
+    const equals = Object.entries(scope.equals);
+    const parameters: unknown[] = [scope.from, scope.to, ...equals.map(([, value]) => value)];
+    const conditions = [
+      `${quoteIdentifier(scope.timeColumn)} >= $1`,
+      `${quoteIdentifier(scope.timeColumn)} < $2`,
+      ...equals.map(([column], at) => `${quoteIdentifier(column)} = $${at + 3}`),
+    ];
+    const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
+    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name)].map(quoteIdentifier).join(", ");
+    return this.#write(async (connection) => {
+      await connection.run("BEGIN TRANSACTION");
+      try {
+        const statement = await connection.prepare(`DELETE FROM ${into} WHERE ${conditions.join(" AND ")}`);
+        bindAll(statement, parameters);
+        const replaced = (await statement.run()).rowsChanged;
+        if (rows.length > 0) await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
+        await connection.run("COMMIT");
+        return { replaced, written: rows.length };
+      } catch (error) {
+        await connection.run("ROLLBACK");
+        throw error;
+      }
     });
   }
 

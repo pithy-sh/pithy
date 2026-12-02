@@ -12,7 +12,15 @@ import {
 } from "kysely";
 import { RequiredPredicatePlugin } from "kysely-basin/src/guard/requiredPredicate";
 import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
+import type { z } from "zod";
 import { BasinError } from "./error";
+import {
+  type Materialization,
+  type MaterializeOptions,
+  type MaterializeResult,
+  runMaterialization,
+  type TableWriter,
+} from "./materialize/materialize";
 import type { StreamType } from "./pipelines/client";
 import { BasinRuntimeDialect, type QueryEvent } from "./read/driver";
 import { MissingTables } from "./read/missing";
@@ -54,8 +62,14 @@ export interface BasinOptions<T extends readonly Table[]> {
   readonly plugins?: readonly KyselyPlugin[];
   /** Called with what each query cost. */
   readonly onQuery?: (event: QueryEvent) => void;
-  /** The clock `insert()` judges lateness by. */
+  /** The clock `insert()` judges lateness by, and `materialize()` times a run on. */
   readonly now?: () => Date;
+  /**
+   * Where `materialize()` writes a derived table: `createCatalogWriter()` from `src/materialize/catalog`
+   * on Basin, or `emulator.writer` locally. A Basin given none still queries and inserts, and loads no
+   * Iceberg writer.
+   */
+  readonly writer?: TableWriter;
 }
 
 /** A query's rows, with what it cost. */
@@ -75,6 +89,16 @@ export interface Basin<T extends readonly Table[]> {
   execute<Row>(query: Compilable<Row>): Promise<ExecuteResult<Row>>;
   /** Validate rows against the table's Zod object, then send them to its newest version. */
   insert<N extends NameOf<T[number]>>(table: N, rows: readonly InputOf<T, N>[]): Promise<InsertResult<InputOf<T, N>>>;
+  /**
+   * Run a query for one window and write its rows into a derived table, replacing what that window held
+   * in the newest version in one commit, so a rerun of the window leaves one result. After a schema
+   * change, each older version's window is emptied in a commit of its own, after the newest's. Every row is validated against the
+   * target's Zod object first; a failure says whether running the window again can succeed.
+   */
+  materialize<P extends z.ZodObject, R extends readonly Table[]>(
+    definition: Materialization<P, R>,
+    options: MaterializeOptions<P>,
+  ): Promise<MaterializeResult>;
 }
 
 /**
@@ -162,28 +186,52 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
 
   const byName = new Map(options.tables.map((table) => [table.name, table]));
 
+  async function execute<Row>(query: Compilable<Row>): Promise<ExecuteResult<Row>> {
+    const compiled = query.compile();
+    const { rows } = await db.executeQuery(compiled);
+    const result = results.get(compiled.queryId);
+    if (result === undefined) throw new BasinError("invalid_response", "The query ran but its cost was not recorded.");
+    return {
+      rows,
+      bytesScanned: result.bytesScanned,
+      durationMs: result.durationMs,
+      requestId: result.requestId,
+      cached: result.cached,
+    };
+  }
+
   return {
     db,
-    async execute<Row>(query: Compilable<Row>) {
-      const compiled = query.compile();
-      const { rows } = await db.executeQuery(compiled);
-      const result = results.get(compiled.queryId);
-      if (result === undefined)
-        throw new BasinError("invalid_response", "The query ran but its cost was not recorded.");
-      return {
-        rows,
-        bytesScanned: result.bytesScanned,
-        durationMs: result.durationMs,
-        requestId: result.requestId,
-        cached: result.cached,
-      };
-    },
+    execute,
     async insert(name, rows) {
       const table = byName.get(name);
       const newest = options.versions.tables[name]?.versions.at(-1);
       if (table === undefined || newest === undefined)
         throw new BasinError("refused", `${name} is not a table this Basin was given.`);
+      if (table.derived)
+        throw new BasinError("refused", `${name} is derived. Only materialize() writes it; insert() never does.`);
       return insertRows(table, newest, rows, options.ingest ?? {}, options.now?.() ?? new Date());
+    },
+    async materialize(definition, materializeOptions) {
+      const missing = [...definition.tables, materializeOptions.into].find((table) => byName.get(table.name) !== table);
+      if (missing !== undefined) {
+        throw new BasinError(
+          "refused",
+          `materialize ${definition.name}: ${missing.name} is not a table this Basin was given. Nothing was written, final.`,
+          { retryable: false },
+        );
+      }
+      return runMaterialization(
+        {
+          db: db as unknown as Kysely<never>,
+          execute,
+          versions: options.versions,
+          writer: options.writer,
+          now: options.now ?? (() => new Date()),
+        },
+        definition as unknown as Materialization<z.ZodObject, readonly Table[]>,
+        materializeOptions,
+      );
     },
   };
 }

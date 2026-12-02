@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { BasinError } from "../error";
 import type { RowFilter } from "../iceberg/filter";
 import { defineTable } from "../table/define";
-import { gameEvents, manifest, PageView, pageViews, version } from "../testing/exampleTables";
+import { gameEvents, manifest, PageView, pageViews, pageViewsDaily, version } from "../testing/exampleTables";
 import type { VersionManifest } from "../versions/manifest";
 import { createDeletes, type DeleteOutcome, type RowDeleter } from "./deletes";
 
@@ -54,6 +54,21 @@ describe("createDeletes", () => {
         { tableName: "game_events__9c2d9999", ...outcome(1) },
       ],
     });
+  });
+
+  it("purges and erases a derived table, and refuses to expire it, which has no ingest days", async () => {
+    const { calls, deleter } = recording();
+    const deletes = createDeletes({ tables: [pageViewsDaily], versions: manifest, deleter });
+    await deletes.purgeTenant("pageViewsDaily", "acme");
+    await deletes.erase("pageViewsDaily", { where: { page: "/old" }, tenant: "acme" });
+    expect(calls.map((call) => call.filter)).toEqual([
+      { equals: { tenant_id: "acme" } },
+      { equals: { page: "/old", tenant_id: "acme" } },
+    ]);
+    await expect(deletes.expire("pageViewsDaily", { before: new Date() })).rejects.toThrow(
+      /pageViewsDaily is derived, partitioned by its time field, not by ingest day/,
+    );
+    expect(calls).toHaveLength(2);
   });
 
   it("expires by ingest day, for every tenant or for one", async () => {

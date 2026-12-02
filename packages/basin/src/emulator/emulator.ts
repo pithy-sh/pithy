@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { Kysely } from "kysely";
 import type { RowDeleter } from "../delete/deletes";
 import { BasinError } from "../error";
+import type { TableWriter } from "../materialize/materialize";
 import type { Table } from "../table/define";
 import { EMPTY_MANIFEST, parseManifest, type VersionManifest } from "../versions/manifest";
 import type { StreamBinding } from "../write/insert";
@@ -69,6 +70,11 @@ export interface BasinEmulator {
    * `createDeletes({ deleter })`. Rows go at once, and there are no files to expire.
    */
   readonly deleter: RowDeleter;
+  /**
+   * Writes derived tables, as `createCatalogWriter` writes them on Basin: pass it to
+   * `createBasin({ writer })` and `materialize()` replaces a window's rows here in one transaction.
+   */
+  readonly writer: TableWriter;
   /** A Kysely instance over the same tables, compiled by `kysely-duckdb`, with `kysely-basin`'s guards. */
   kysely<DB>(options?: LocalDbOptions): Kysely<DB>;
   /** Stop listening and close the files. An ephemeral directory is removed. */
@@ -161,6 +167,11 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
         exists: (namespace, table) => store.hasTable(namespace, table),
       });
       for (const namespace of new Set(tables.map((table) => table.namespace))) await store.createNamespace(namespace);
+      for (const table of tables.filter((candidate) => candidate.derived)) {
+        const newest = manifest.tables[table.name]?.versions.at(-1);
+        if (newest !== undefined)
+          await store.createTable({ namespace: table.namespace, table: newest.tableName, fields: newest.fields });
+      }
       writeManifest(manifestFile, manifest);
       streams = liveStreams(manifest);
       nonNullable = requiredColumns(manifest);
@@ -186,6 +197,24 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
       async deleteRows(namespace, table, filter) {
         const deletedRows = await store.deleteRows(namespace, table, filter);
         return { deletedRows, deletedFiles: 0, rewrittenFiles: 0, attempts: deletedRows > 0 ? 1 : 0 };
+      },
+    },
+    writer: {
+      async replaceWindow(namespace, table, scope, records) {
+        const version = Object.values(manifest.tables)
+          .filter((entry) => entry.namespace === namespace)
+          .flatMap((entry) => entry.versions)
+          .find((candidate) => candidate.tableName === table);
+        if (version === undefined) {
+          throw new BasinError("not_found", `iceberg table not found "${namespace}.${table}"`, { status: 404 });
+        }
+        const { replaced, written } = await store.replaceWindow(
+          { namespace, table, fields: version.fields },
+          scope,
+          records,
+          now(),
+        );
+        return { replacedRows: replaced, writtenRows: written, attempts: replaced + written > 0 ? 1 : 0 };
       },
     },
     kysely(localOptions) {

@@ -5,8 +5,8 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { BasinError } from "../error";
 import { defineTable } from "../table/define";
-import { pageViews } from "../testing/exampleTables";
-import { EMPTY_MANIFEST, parseManifest, schemaHash, versionTableName } from "../versions/manifest";
+import { pageViews, pageViewsDaily } from "../testing/exampleTables";
+import { EMPTY_MANIFEST, parseManifest, schemaHash, versionHash, versionTableName } from "../versions/manifest";
 import { liveStreams, localVersions, withEndpoints } from "./versions";
 
 const ORIGIN = "http://127.0.0.1:4100";
@@ -30,6 +30,15 @@ const events = (schema: typeof v1) =>
   defineTable({ name: "gameEvents", namespace: "games", schema, timeField: "occurredAt" });
 
 describe("localVersions", () => {
+  it("mints a derived table's version with no stream, sink or pipeline, named by its version hash", async () => {
+    const manifest = await localVersions([pageViewsDaily], EMPTY_MANIFEST, options());
+    const version = manifest.tables.pageViewsDaily?.versions[0];
+    expect(version?.tableName).toBe(versionTableName("page_views_daily", await versionHash(pageViewsDaily)));
+    expect(version).toMatchObject({ streamName: null, streamId: null, endpoint: null, sinkId: null, pipelineId: null });
+    expect(liveStreams(manifest).size).toBe(0);
+    expect(await localVersions([pageViewsDaily], manifest, options())).toEqual(manifest);
+  });
+
   it("mints a version for a new table, named by its schema hash, with a stream that ingests at the emulator", async () => {
     const manifest = await localVersions([pageViews], EMPTY_MANIFEST, options());
     const hash = await schemaHash(pageViews.fields);
@@ -69,6 +78,19 @@ describe("localVersions", () => {
     });
     expect(versions[1]?.streamId).not.toBeNull();
     expect(versions[1]?.fields.map((field) => field.name)).toContain("mode");
+  });
+
+  it("moves a reverted schema's version to newest, listing its table once and keeping when it was minted", async () => {
+    const first = await localVersions([events(v1)], EMPTY_MANIFEST, options());
+    const later = { ...options(async () => true), now: () => new Date("2026-12-02T00:00:00.000Z") };
+    const second = await localVersions([events(v2 as unknown as typeof v1)], first, later);
+    const reverted = await localVersions([events(v1)], second, later);
+    const [original] = first.tables.gameEvents?.versions ?? [];
+    expect(reverted.tables.gameEvents?.versions.map((version) => version.tableName)).toEqual([
+      second.tables.gameEvents?.versions[1]?.tableName,
+      original?.tableName,
+    ]);
+    expect(reverted.tables.gameEvents?.versions[1]).toEqual(original);
   });
 
   it("drops a superseded version whose table never received a row", async () => {

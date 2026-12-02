@@ -1,8 +1,8 @@
 # @pithy-sh/basin
 
-Typed Cloudflare Basin tables from one Zod object. It provisions the stream, the sink and the pipeline, validates every insert, and gives you a typed Kysely surface that reads across every schema version. It also deletes, through Basin Catalog: one tenant, the days past a retention cutoff, or one person's rows.
+Typed Cloudflare Basin tables from one Zod object. It provisions the stream, the sink and the pipeline, validates every insert, and gives you a typed Kysely surface that reads across every schema version. It also writes and deletes through Basin Catalog: a rollup a query computes, one tenant, the days past a retention cutoff, or one person's rows.
 
-It runs in any Worker or Node app and needs no other Pithy package. It depends on `kysely-basin`, the Kysely dialect for Basin SQL, on icebird for the Iceberg writes a delete makes, and on `kysely` and `zod` as peers.
+It runs in any Worker or Node app and needs no other Pithy package. It depends on `kysely-basin`, the Kysely dialect for Basin SQL, on icebird for the Iceberg writes a rollup or a delete makes, and on `kysely` and `zod` as peers.
 
 ```sh
 npm install @pithy-sh/basin kysely zod
@@ -143,6 +143,23 @@ export const interactions = defineTable({ name: "interactions", namespace: "anal
 // db.selectFrom("interactions"), db.selectFrom("pageViewInteractions"), db.selectFrom("clickInteractions"), db.selectFrom("fileDownloadInteractions")
 ```
 
+### Derived tables
+
+`derived: true` makes a table only [`materialize()`](#i-a-daily-rollup-from-a-cron-trigger) writes. It has no stream, pipeline or sink. `sync()` creates its table at once through Basin Catalog, partitioned `day(<timeField>)`, since no sink constrains it, and versions and hashes it like any other table. `insert()` refuses it.
+
+```ts
+export const pageViewsDaily = defineTable({
+  name: "pageViewsDaily",
+  namespace: "analytics",
+  schema: PageViewsDaily, // tenantId, page, day, views, sessions
+  timeField: "day",
+  tenantField: "tenantId",
+  derived: true,
+});
+```
+
+A bound on its time field prunes its files by itself, so its reads take no `__ingest_ts` bound, and its `__ingest_ts` is when the run that wrote a row ran. A rerun replaces its window rather than appending, so it never holds a stale or a repeated copy: it takes no `latestWins`, no `dedupe`, and no `maxLateness` or `clockSkew`. `purgeTenant` and `erase` reach it. `expire` refuses it, since it has no ingest days: clear a window by materializing it empty.
+
 ## Versions
 
 A stream's schema cannot change and a sink cannot write to an existing table, so the schema's hash names the physical table: `page_views__a3f19c2d`. `sync()`:
@@ -151,14 +168,16 @@ A stream's schema cannot change and a sink cannot write to an existing table, so
 - mints a new stream, `basin-catalog` sink, pipeline and hashed table when the schema changes, and appends it to the manifest;
 - retires the superseded version's stream, sink and pipeline once the new one is live, keeping its table, which reads still reach. An account holds 20 of each. Pass `retire: false` (`--keep-superseded`) while writers still send to the old stream, and sync again once they have moved: rows sent to a deleted stream are lost;
 - drops a superseded version whose table never received a row;
+- moves a version to newest when the schema changes back to it, so the manifest lists each table once. A stream table's version takes back its write path when it was kept with `retire: false`, and is refused when it was retired with rows, since no sink can write its table again: change the schema to mint a new version;
 - applies each table's maintenance. A change to maintenance alone updates settings and mints no version. Table snapshot expiration needs it on for the whole catalog first;
-- does nothing against an unchanged schema.
+- does nothing against an unchanged schema;
+- creates a [derived table](#derived-tables) through Basin Catalog, with no stream, sink or pipeline, and creates it again when a run was cut short before the catalog had it.
 
 A `basin-catalog` sink always partitions `day(__ingest_ts)` and accepts no partition spec or sort order: custom partitioning is Private Preview. Never change a sink-created table's partition spec. The pipeline fails, and Basin SQL then refuses every query on the table with 40004 `Query spans multiple partition specifications`. The catalog client refuses such a commit, and `sync()` refuses a table that has one.
 
 ## Reads
 
-`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then. A latest-wins or deduped read pushes less, as [Latest wins and dedupe keys](#latest-wins-and-dedupe-keys) says.
+`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then. A manifest that lists one table twice still reads it once. A latest-wins or deduped read pushes less, as [Latest wins and dedupe keys](#latest-wins-and-dedupe-keys) says.
 
 Rows come back in the shape the Zod object holds: a `timestamp` is a `Date`, inside a list or a struct too, a struct's keys are camelCase, and a `json` value Basin returns as a string is parsed, its keys as written.
 
@@ -446,6 +465,115 @@ describe("page views", () => {
 });
 ```
 
+### I. A daily rollup, from a Cron Trigger
+
+A dashboard over raw events scans them on every view, and Basin bills on bytes scanned. Roll them up once per tenant, page and day, and read the rollup instead. Basin SQL runs no `INSERT` and a pipeline only appends, so `materialize()` runs the query for one window, writes its rows as Parquet and commits one `overwrite` snapshot through Basin Catalog that replaces what that window held. A rerun leaves one result.
+
+Define the rollup beside the tables. The window is a parameter: a Zod object every run is validated against. Basin SQL takes no bind parameters, so each value goes in through Kysely, which writes it as an escaped literal, and the tenant guard sees the bound tenant and time range.
+
+```ts
+// tables.ts
+import { dateTrunc } from "kysely-basin/src/portability";
+import { defineMaterialization } from "@pithy-sh/basin/src/materialize/materialize";
+
+export const dailyPageRollup = defineMaterialization({
+  name: "dailyPageRollup",
+  tables: [pageViews],
+  params: z
+    .object({
+      tenantId: z.string().min(1).describe("The site to roll up."),
+      from: z.date().describe("The first day, at midnight UTC."),
+      to: z.date().describe("The day after the last, at midnight UTC."),
+    })
+    .describe("One tenant's window of days."),
+  window: ({ tenantId, from, to }) => ({ from, to, tenant: tenantId }),
+  query: (db, { tenantId, from, to }) =>
+    db
+      .selectFrom("pageViews")
+      .select((eb) => [
+        "tenantId",
+        "page",
+        dateTrunc("day", eb.ref("occurredAt")).as("day"),
+        eb.fn.countAll<number>().as("views"),
+        eb.fn.count<number>("sessionId").distinct().as("sessions"),
+      ])
+      .where("tenantId", "=", tenantId)
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
+});
+```
+
+Then run it on a schedule. This Worker needs no Pithy package beyond `@pithy-sh/basin`. Each hour it rolls up yesterday and today so far for every tenant, so a run that fails is redone by the next, and a late row is counted once it lands.
+
+```jsonc
+// wrangler.jsonc
+{
+  "triggers": { "crons": ["15 * * * *"] },
+  "alias": { "hysnappy": "@pithy-sh/basin/src/iceberg/snappyWorker" }
+}
+```
+
+```ts
+// rollup.ts
+import { createBasin } from "@pithy-sh/basin/src/basin";
+import { BasinError } from "@pithy-sh/basin/src/error";
+import { createCatalogWriter } from "@pithy-sh/basin/src/materialize/catalog";
+import { DAY } from "@pithy-sh/basin/src/table/define";
+import { parseManifest } from "@pithy-sh/basin/src/versions/manifest";
+import versions from "./basin.versions.json";
+import { dailyPageRollup, pageViews, pageViewsDaily } from "./tables";
+
+interface Env {
+  CLOUDFLARE_ACCOUNT_ID: string;
+  BASIN_SQL_TOKEN: string;
+  BASIN_WRITE_TOKEN: string;
+}
+
+export default {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const basin = createBasin({
+      tables: [pageViews, pageViewsDaily],
+      versions: parseManifest(versions),
+      sql: { accountId: env.CLOUDFLARE_ACCOUNT_ID, bucket: "analytics", token: env.BASIN_SQL_TOKEN },
+      writer: createCatalogWriter({ accountId: env.CLOUDFLARE_ACCOUNT_ID, bucket: "analytics", token: env.BASIN_WRITE_TOKEN }),
+    });
+    const today = new Date(Math.floor(controller.scheduledTime / DAY) * DAY);
+    const from = new Date(today.getTime() - DAY);
+    const to = new Date(today.getTime() + DAY);
+    for (const tenantId of await tenants(env)) {
+      try {
+        const { rowsWritten, bytesScanned, durationMs } = await basin.materialize(dailyPageRollup, {
+          into: pageViewsDaily,
+          params: { tenantId, from, to },
+        });
+        console.log({ tenantId, rowsWritten, bytesScanned, durationMs });
+      } catch (error) {
+        if (error instanceof BasinError && error.retryable) console.warn(error.message); // the next run redoes it
+        else throw error;
+      }
+    }
+  },
+};
+
+async function tenants(env: Env): Promise<string[]> {
+  return ["acme"]; // D1, KV, your own list
+}
+```
+
+Any scheduler works the same way: a Workflow, a queue consumer, or a job outside Cloudflare. Scheduling is yours.
+
+- **A rerun is harmless.** The commit replaces the target's rows in `[from, to)` for that tenant, every page and day of it, in one snapshot. Run one window twice and reads see one row per tenant, page and day. A window the query now finds empty is cleared. After the target's schema changes, a run also empties the window in its older versions, since reads union every version. That takes a commit per version after the newest one's, so it is not one snapshot: a failure partway leaves the window counted twice, never empty, and the failure says so. Run the window again to settle it.
+- **The window names its tenant.** A target with a `tenantField` refuses a window without `tenant`, since that run would replace every tenant's rows in `[from, to)` and write back only the ones its query returned. A run that reads every tenant returns `allTenants: true` from `window()` instead.
+- **Rows are validated first.** Each row is held to the target's Zod object and to the window before anything is written. One that fails, or one outside `[from, to)` or the tenant, which a rerun could never replace, fails the run with nothing written.
+- **It never writes through a pipeline.** A sink cannot target an existing table and ingest only appends, a minute or two later. The Parquet goes to R2 with the credentials the catalog vends, and the commit asserts the snapshot it was built on, staging again on a fresh one when another run lands first.
+- **The result** is `{ rowsWritten, rowsReplaced, bytesScanned, durationMs }`. `bytesScanned` is what the query cost.
+- **A failure says whether to retry.** `BasinError.retryable` is true, and the message says `retryable`, for Basin's `80001` or a 5xx after the SQL client's own retries, for no answer, and for a commit refused on every attempt. A query Basin or the guard refused, a row the target refuses and bad parameters are `final`: running the window again fails the same way.
+
+The write token needs Basin Catalog Edit and R2 Storage Edit; the query token, Basin SQL Read. In a Worker, the hysnappy alias above is what lets icebird load, as for a [delete](#in-a-worker). A Worker that only queries and inserts never loads icebird: `createBasin` does not import it, and only `createCatalogWriter` does.
+
+Locally, pass `writer: emulator.writer` instead: [the local Basin](#a-local-basin) creates derived tables at `sync()` and replaces a window in one transaction.
+
 ## A local Basin
 
 `@pithy-sh/basin` ships a local Basin on DuckDB, so Basin code is tested without the real service: no account, no bill, no two-minute wait for a row to land. It speaks Basin SQL's REST contract, and an ingest route stands in for a stream's HTTP endpoint. The client is the same one production runs, pointed at it.
@@ -507,7 +635,7 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 
 ### What it does
 
-- `sync(tables)` versions tables as `sync()` does on Basin: the schema hash names the table, a change mints a version and the old one keeps its table, and an old version that never received a row is dropped. Reads union every version.
+- `sync(tables)` versions tables as `sync()` does on Basin: the schema hash names the table, a change mints a version and the old one keeps its table, an old version that never received a row is dropped, and a schema changed back moves its version to newest. Reads union every version. It restores a version that was retired with rows, where `sync()` on Basin refuses one, since no sink can write its table again.
 - `sync(tables)` creates each table's namespace. A version's table appears with its first rows, as a sink creates it, with the hidden `__ingest_ts` column. Until then a query on it answers Basin's 404 `iceberg table not found`, and the client leaves that version out, as it does on Basin.
 - Rows are queryable the moment they are committed. On Basin, at the 60-second roll `sync()` sets by default, that took 95 to 130 seconds when measured.
 - A row the stream schema refuses is accepted and dropped, as Basin drops it. `insert()` validates first, so this reaches only raw ingest.
@@ -517,6 +645,7 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 - Every request must carry the emulator's bearer token, and it listens on `127.0.0.1` only.
 - `stream(table)` is a stand-in for a Worker's stream binding, for tests that run in Node: pass it as `ingest: { bindings: { pageViews: emulator.stream("pageViews") } }`.
 - `deleter` makes each deletion example D makes on Basin: pass it as `createDeletes({ deleter: emulator.deleter })`. Rows go at once.
+- `sync(tables)` creates a derived table at once, with no stream, as Basin Catalog does, and `writer` replaces a window of it in one transaction: pass it as `createBasin({ writer: emulator.writer })` and `materialize()` runs as example I runs on Basin.
 - `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
 
 It is not Iceberg. There are no data files, no snapshots and no partitions, so a delete removes rows at once and leaves nothing to expire. `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
@@ -528,8 +657,9 @@ Each is plain `fetch`, injectable for tests, with every response parsed by Zod. 
 - `createSqlClient()` (`src/sql/client`): Basin SQL. It sends `{ warehouse, query }` and nothing else. Every result carries `bytesScanned` and `durationMs`, which `createBasin({ onQuery })` reports per query. Error `80001`, a 5xx and a request with no answer are retried with doubling backoff. `concurrency` (default 8) holds a dashboard's parallel queries to a set number. `cache`, when given, is consulted with the compiled SQL, values inlined, so a window wholly in the past can be served from it. Basin has no response cap and no cursor, so every query is bounded by the byte guard, `maxResponseBytes` (default 16 MB): add a `LIMIT` to stay under it.
 - `createCatalogClient()` (`src/catalog/client`): Basin Catalog's settings and maintenance, and its Iceberg REST namespaces and tables. A table loaded to write and a commit keep a 64-bit snapshot id exact.
 - `createPipelinesClient()` (`src/pipelines/client`): streams, `basin-catalog` sinks and pipelines.
+- `createCatalogWriter()` (`src/materialize/catalog`): the writer `materialize()` commits through.
 
-The Iceberg write path is `src/iceberg/`, on icebird, pinned to an exact version since its writes are marked experimental. `commitWithRetry()` (`src/iceberg/commit`) loads a table, has a `stage` function write its Parquet and manifests against the current snapshot, and commits through Basin Catalog asserting that snapshot, staging again on the fresh one when the table moved. `createR2Storage()` (`src/iceberg/storage`) reads and writes the table's files with the vended credentials, and `stageRowDelete()` (`src/iceberg/rowDelete`) is the stage a delete runs.
+The Iceberg write path is `src/iceberg/`, on icebird, pinned to an exact version since its writes are marked experimental. `commitWithRetry()` (`src/iceberg/commit`) loads a table, has a `stage` function write its Parquet and manifests against the current snapshot, and commits through Basin Catalog asserting that snapshot, staging again on the fresh one when the table moved. `createR2Storage()` (`src/iceberg/storage`) reads and writes the table's files with the vended credentials. `stageRowDelete()` (`src/iceberg/rowDelete`) is the stage a delete runs and `stageOverwrite()` (`src/iceberg/overwrite`) the one `materialize()` runs, both copy-on-write over one snapshot builder (`src/iceberg/stage`).
 
 A query result is `{ request_id, schema, rows, metrics }` and nothing more. A column is described by an object, or by the bare string `"Utf8"` `EXPLAIN` returns. Both parse.
 
@@ -543,7 +673,7 @@ A query result is `{ request_id, schema, rows, metrics }` and nothing more. A co
 | `query` | The message starts `invalid query:`, the parser or planner. |
 | `not_found` | HTTP 404: a table, namespace or resource that is not there. |
 | `auth` | HTTP 401 or 403. |
-| `edge` | Error `80001` or a 5xx. The SQL client retries it, and `BasinError.retryable` is true for it alone. |
+| `edge` | Error `80001` or a 5xx. The SQL client retries it, and `BasinError.retryable` is true for it, and for a failed `materialize()` run that no answer or a moving table stopped. |
 | `rejected` | Any other 4xx. |
 | `invalid_response` | A body that failed validation. |
 | `too_large` | A result past the byte guard. |
@@ -558,6 +688,8 @@ A query `kysely-basin` refuses before sending throws its `BasinSqlError`.
 ## Tests against a real account
 
 `bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, retires the old write path, runs a row delete and a partition drop on the sink-fed table and checks the pipeline still writes after them, then deletes everything it made.
+
+`src/materialize/materialize.integration.test.ts` needs only R2 Storage Edit, Basin Catalog Edit and Basin SQL Read. It syncs two derived tables, writes three days of rows into one through Basin Catalog, materializes their daily rollup into the other, runs one window twice and reads one row per grain, checks Basin SQL reads the catalog-created table and that a one-day query reads one day's file of three, then deletes the bucket.
 
 The pruning check needs one more variable: `BASIN_LIVE_PYTHON`, the path to a Python with `pyiceberg` and `pyarrow`. It writes a table holding three ingest days, each file spanning all three days of `occurred_at`, and checks that a one-day query reads one file where the same window without the ingest bound reads three. Without it, that check is skipped.
 
