@@ -1161,6 +1161,10 @@ describe("the gate on the gate", () => {
    * manager that shares a store.
    */
   const FOLLOWS_ON_PURPOSE: Record<string, { probes: string; why: string }> = {
+    "basin/src/bin/main.ts": {
+      probes: "existsSync",
+      why: "`basin sync` asks whether the version manifest the person named is there yet, and reads it when it is. Following is right: a manifest reached through a link is still theirs. The write that follows goes to a `.tmp` beside it and is renamed over the path, so it replaces a link rather than writing through one.",
+    },
     "cli/src/project/config.ts": {
       probes: "access",
       why: "Asks whether a pithy.config.ts is there, and then only imports it — following is right, since a config reached through a linked checkout is still that project's config. It writes to one other path: a `.pithy.reload.<uuid>.ts` copy beside it, carrying a name nothing can already hold and that no probe here answered about. The sweep that deletes those copies again asks with `lstat` and unlinks a regular file only, so a link wearing the name is neither aged on its target's clock nor removed.",

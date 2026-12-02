@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { STANDALONE_PACKAGES } from "./cleanRoom";
 import { CAPABILITY_MANIFEST } from "./packing";
 import { publishedPackages } from "./workspace";
 
@@ -109,6 +110,8 @@ describe("published manifests", () => {
   // The defect was the range, not the code. `^4.0.0` promised versions the code cannot run on, and a
   // range is a promise about every version in it — which is why this is a floor and not a pin, and why
   // it is asserted here rather than left to whoever edits a manifest next.
+  //
+  // A standalone package states the floor its own code runs on, which CI's `Peer ranges` job proves.
   it("each declares a zod floor that supports what the code assumes of it", () => {
     for (const { dir, manifest } of manifests) {
       const range = manifest.dependencies?.zod ?? manifest.devDependencies?.zod ?? manifest.peerDependencies?.zod;
@@ -118,6 +121,7 @@ describe("published manifests", () => {
         .split(".")
         .map(Number);
       expect(major, `${dir} zod major`).toBe(4);
+      if (STANDALONE_PACKAGES.has(manifest.name)) continue;
       expect(minor, `${dir} zod minor floor — see #475`).toBeGreaterThanOrEqual(4);
     }
   });

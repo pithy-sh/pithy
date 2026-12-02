@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { z } from "zod";
+import type { StreamField } from "../pipelines/client";
+import { defineTable, HOUR, MINUTE } from "../table/define";
+import type { TableVersion, VersionManifest } from "../versions/manifest";
+
+/** Example A: multi-tenant page views, guarded on tenant and time. */
+export const PageView = z
+  .object({
+    tenantId: z.string().describe("The site the view belongs to."),
+    sessionId: z.string().describe("The visit."),
+    page: z.string().describe("The path viewed."),
+    pageType: z.string().describe("The kind of page."),
+    referrerHost: z.string().nullable().describe("The referring host, or null for a direct visit."),
+    utmSource: z.string().nullable().describe("utm_source, when the link carried one."),
+    occurredAt: z.date().describe("When the page was viewed."),
+  })
+  .describe("One page view.");
+
+export const pageViews = defineTable({
+  name: "pageViews",
+  namespace: "analytics",
+  schema: PageView,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+});
+
+const common = {
+  tenantId: z.string().describe("The site."),
+  sessionId: z.string().describe("The visit."),
+  occurredAt: z.date().describe("When it happened."),
+};
+
+/** Example B: one union table of interaction events, three variants. */
+export const Interaction = z.discriminatedUnion("eventType", [
+  z.object({
+    ...common,
+    eventType: z.literal("pageView").describe("A page view."),
+    page: z.string().describe("The path."),
+    pageType: z.string().describe("The kind of page."),
+  }),
+  z.object({
+    ...common,
+    eventType: z.literal("click").describe("A click."),
+    element: z.string().describe("The element clicked."),
+    page: z.string().describe("The path."),
+  }),
+  z.object({
+    ...common,
+    eventType: z.literal("fileDownload").describe("A download."),
+    file: z.string().describe("The file."),
+    bytes: z.int().describe("Its size."),
+  }),
+]);
+
+export const interactions = defineTable({
+  name: "interactions",
+  namespace: "analytics",
+  schema: Interaction,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+  maxLateness: 6 * HOUR,
+  clockSkew: MINUTE,
+});
+
+/** Example F: a table whose second version added `mode`. */
+export const GameEvent = z
+  .object({
+    playerId: z.string().describe("The player."),
+    score: z.int().nullable().describe("The score, when the event has one."),
+    mode: z.string().nullable().describe("The game mode. Added in the second version."),
+    occurredAt: z.date().describe("When it happened."),
+  })
+  .describe("One game event.");
+
+export const gameEvents = defineTable({
+  name: "gameEvents",
+  namespace: "analytics",
+  schema: GameEvent,
+  timeField: "occurredAt",
+});
+
+/** A manifest version for tests, with a stand-in hash. */
+export function version(tableName: string, fields: readonly StreamField[], live = true): TableVersion {
+  return {
+    schemaHash: tableName.slice(-8).padEnd(64, "0"),
+    tableName,
+    fields: [...fields],
+    streamName: live ? `${tableName}_stream` : null,
+    streamId: live ? `${tableName}-stream-id` : null,
+    endpoint: live ? `https://${tableName}-stream-id.ingest.cloudflare.com` : null,
+    sinkId: live ? `${tableName}-sink-id` : null,
+    pipelineId: live ? `${tableName}-pipeline-id` : null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  };
+}
+
+/** A manifest: page views and interactions at one version, game events at two. */
+export const manifest: VersionManifest = {
+  format: 1,
+  tables: {
+    pageViews: { namespace: "analytics", versions: [version("page_views__11111111", pageViews.fields)] },
+    interactions: { namespace: "analytics", versions: [version("interactions__22222222", interactions.fields)] },
+    gameEvents: {
+      namespace: "analytics",
+      versions: [
+        version(
+          "game_events__a3f1aaaa",
+          gameEvents.fields.filter((field) => field.name !== "mode"),
+          false,
+        ),
+        version("game_events__9c2d9999", gameEvents.fields),
+      ],
+    },
+  },
+};

@@ -883,6 +883,9 @@
       "passThroughEnv": [
         "CLOUDFLARE_ACCOUNT_ID",
         "CLOUDFLARE_API_TOKEN",
+        "BASIN_LIVE_ACCOUNT_ID",
+        "BASIN_LIVE_TOKEN",
+        "BASIN_LIVE_PYTHON",
         "SECRETS_STORE_ID",
         "R2_CREDENTIALS",
         "CUSTOM_HOSTNAME_ZONE_ID",

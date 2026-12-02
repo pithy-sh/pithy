@@ -1,0 +1,196 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { type FakeFetch, fakeFetch, type RecordedRequest } from "./fakeFetch";
+import {
+  ACCOUNT,
+  BUCKET,
+  catalogGet,
+  deleted,
+  icebergConfig,
+  listed,
+  loadTableSinkCreated,
+  pipelineCreated,
+  sinkCreated,
+  streamCreated,
+} from "./probe";
+
+const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}`;
+const REST = `https://catalog.cloudflarestorage.com/${ACCOUNT}/${BUCKET}/v1`;
+
+interface Resource {
+  readonly id: string;
+  readonly name: string;
+  readonly body: unknown;
+}
+
+/** An in-memory Basin account answering the Pipelines and Catalog APIs with the bodies the probe recorded. */
+export interface FakeAccount extends FakeFetch {
+  readonly streams: Map<string, Resource>;
+  readonly sinks: Map<string, Resource & { readonly namespace: string; readonly table: string }>;
+  readonly pipelines: Map<string, Resource>;
+  /** Tables that exist, as `namespace.table`. A sink's table appears only when {@link FakeAccount.land} says rows arrived. */
+  readonly tables: Set<string>;
+  /** Per-table maintenance, as `namespace.table`. */
+  readonly maintenance: Map<string, Record<string, unknown>>;
+  /** Whether the catalog's own snapshot expiration is on. */
+  catalogExpiry: boolean;
+  /** Rows landed: every sink's table now exists. */
+  land(): void;
+  /** Requests that changed something. */
+  writes(): RecordedRequest[];
+}
+
+export function fakeAccount(): FakeAccount {
+  const fake = fakeFetch();
+  let next = 0;
+  const id = () => {
+    next += 1;
+    return `id${next.toString(16).padStart(30, "0")}`;
+  };
+  const account: FakeAccount = {
+    ...fake,
+    streams: new Map(),
+    sinks: new Map(),
+    pipelines: new Map(),
+    tables: new Set(),
+    maintenance: new Map(),
+    catalogExpiry: false,
+    land() {
+      for (const sink of account.sinks.values()) account.tables.add(`${sink.namespace}.${sink.table}`);
+    },
+    writes: () => fake.requests.filter((request) => request.method !== "GET"),
+  };
+
+  const listOf = (map: Map<string, Resource>) => ({
+    json: listed([...map.values()].map((resource) => (resource.body as { result: unknown }).result)),
+  });
+  const tableKey = (url: string) => {
+    const match = /namespaces\/([^/]+)\/tables\/([^/?]+)/.exec(url);
+    return match === null ? "" : `${decodeURIComponent(match[1] as string)}.${decodeURIComponent(match[2] as string)}`;
+  };
+
+  fake.on(
+    { method: "GET", url: /\/pipelines\/v1\/streams\?/, reply: () => listOf(account.streams) },
+    { method: "GET", url: /\/pipelines\/v1\/sinks\?/, reply: () => listOf(account.sinks) },
+    { method: "GET", url: /\/pipelines\/v1\/pipelines\?/, reply: () => listOf(account.pipelines) },
+    {
+      method: "POST",
+      url: `${API}/pipelines/v1/streams`,
+      reply: (request) => {
+        const body = request.body as { name: string; schema: { fields: unknown[] } };
+        const streamId = id();
+        const created = streamCreated(streamId, body.name, body.schema.fields);
+        account.streams.set(streamId, { id: streamId, name: body.name, body: created });
+        return { json: created };
+      },
+    },
+    {
+      method: "POST",
+      url: `${API}/pipelines/v1/sinks`,
+      reply: (request) => {
+        const body = request.body as { name: string; config: { namespace: string; table_name: string } };
+        const key = `${body.config.namespace}.${body.config.table_name}`;
+        if (account.tables.has(key)) {
+          return {
+            status: 422,
+            json: {
+              success: false,
+              errors: [{ code: 1012, message: "writing to existing Catalog tables is not yet supported" }],
+              result: null,
+            },
+          };
+        }
+        const sinkId = id();
+        const created = sinkCreated(sinkId, body.name, body.config.namespace, body.config.table_name);
+        account.sinks.set(sinkId, {
+          id: sinkId,
+          name: body.name,
+          body: created,
+          namespace: body.config.namespace,
+          table: body.config.table_name,
+        });
+        return { json: created };
+      },
+    },
+    {
+      method: "POST",
+      url: `${API}/pipelines/v1/pipelines`,
+      reply: (request) => {
+        const body = request.body as { name: string; sql: string };
+        const pipelineId = id();
+        const created = pipelineCreated(pipelineId, body.name, body.sql);
+        account.pipelines.set(pipelineId, { id: pipelineId, name: body.name, body: created });
+        return { json: created };
+      },
+    },
+    ...(["streams", "sinks", "pipelines"] as const).map((kind) => ({
+      method: "DELETE",
+      url: new RegExp(`/pipelines/v1/${kind}/`),
+      reply: (request: RecordedRequest) => {
+        const map = account[kind] as Map<string, Resource>;
+        const key = request.url.split("/").at(-1) as string;
+        if (!map.delete(key))
+          return {
+            status: 404,
+            json: { success: false, errors: [{ code: 1000, message: "not found" }], result: null },
+          };
+        return { json: deleted };
+      },
+    })),
+    {
+      method: "GET",
+      url: `${API}/r2-catalog/${BUCKET}`,
+      reply: () => ({
+        json: {
+          ...catalogGet,
+          result: {
+            ...catalogGet.result,
+            maintenance_config: {
+              ...catalogGet.result.maintenance_config,
+              snapshot_expiration: {
+                ...catalogGet.result.maintenance_config.snapshot_expiration,
+                state: account.catalogExpiry ? "enabled" : "disabled",
+              },
+            },
+          },
+        },
+      }),
+    },
+    { method: "GET", url: `${REST}/config?warehouse=${ACCOUNT}_${BUCKET}`, reply: { json: icebergConfig } },
+    {
+      method: "GET",
+      url: new RegExp(`^${REST}/[^/]+/namespaces/[^/]+/tables/[^/]+$`),
+      reply: (request) =>
+        account.tables.has(tableKey(request.url))
+          ? { json: loadTableSinkCreated }
+          : {
+              status: 404,
+              json: { error: { message: "Table does not exist", type: "NoSuchTableException", code: 404 } },
+            },
+    },
+    {
+      method: "GET",
+      url: /\/r2-catalog\/[^/]+\/namespaces\/[^/]+\/tables\/[^/]+\/maintenance-configs$/,
+      reply: (request) => ({
+        json: {
+          result: { maintenance_config: { interval: "1h", ...(account.maintenance.get(tableKey(request.url)) ?? {}) } },
+          success: true,
+          errors: [],
+          messages: [],
+        },
+      }),
+    },
+    {
+      method: "POST",
+      url: /\/r2-catalog\/[^/]+\/namespaces\/[^/]+\/tables\/[^/]+\/maintenance-configs$/,
+      reply: (request) => {
+        const key = tableKey(request.url);
+        const merged = { ...(account.maintenance.get(key) ?? {}), ...(request.body as Record<string, unknown>) };
+        account.maintenance.set(key, merged);
+        return { json: { result: { interval: "1h", ...merged }, success: true, errors: [], messages: [] } };
+      },
+    },
+  );
+  return account;
+}

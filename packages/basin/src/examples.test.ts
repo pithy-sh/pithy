@@ -1,0 +1,128 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { describe, expect, it } from "vitest";
+import { createBasin } from "./basin";
+import { gameEvents, interactions, manifest, pageViews } from "./testing/exampleTables";
+import { fakeFetch } from "./testing/fakeFetch";
+import { ACCOUNT, BUCKET, querySuccess } from "./testing/probe";
+
+/** The README's examples, compiled and run against a fake Basin. */
+
+const URL = `https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/${BUCKET}`;
+const from = new Date("2026-11-01T00:00:00.000Z");
+const to = new Date("2026-11-02T00:00:00.000Z");
+const count = (text: string, part: string) => text.split(part).length - 1;
+
+function setup(rows: Record<string, unknown>[] = []) {
+  const fake = fakeFetch({
+    method: "POST",
+    url: URL,
+    reply: { json: { ...querySuccess, result: { ...querySuccess.result, schema: [], rows } } },
+  });
+  const basin = createBasin({
+    tables: [pageViews, interactions, gameEvents],
+    versions: manifest,
+    sql: { accountId: ACCOUNT, bucket: BUCKET, token: "read-token", fetch: fake.fetch },
+  });
+  const sent = () => (fake.requests.at(-1)?.body as { query: string } | undefined)?.query ?? "";
+  return { basin, sent };
+}
+
+describe("README examples", () => {
+  it("A: page views for one tenant and one day, guarded and pruned by ingest day", async () => {
+    const { basin, sent } = setup([{ page: "/", views: 3 }]);
+    const top = await basin.db
+      .selectFrom("pageViews")
+      .select(["page", (eb) => eb.fn.countAll<number>().as("views")])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .groupBy("page")
+      .orderBy("views", "desc")
+      .limit(10)
+      .execute();
+    expect(top).toEqual([{ page: "/", views: 3 }]);
+    expect(sent()).toContain(`"page_views"."__ingest_ts" >= TIMESTAMP '2026-10-31T23:55:00.000Z'`);
+    expect(sent()).toContain(`"page_views"."__ingest_ts" < TIMESTAMP '2026-11-02T01:00:00.000Z'`);
+    await expect(
+      basin.db
+        .selectFrom("pageViews")
+        .select("page")
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .execute(),
+    ).rejects.toMatchObject({
+      missing: ["tenant"],
+    });
+  });
+
+  it("B: a funnel across variants through a correlated EXISTS, guarded on both sides, with no GROUP BY in the subquery", async () => {
+    const { basin, sent } = setup([{ sessions: 4 }]);
+    const tenant = "acme";
+    const [funnel] = await basin.db
+      .selectFrom("pageViewInteractions as view")
+      .select((eb) => eb.fn.count<number>("view.sessionId").distinct().as("sessions"))
+      .where("view.tenantId", "=", tenant)
+      .where("view.occurredAt", ">=", from)
+      .where("view.occurredAt", "<", to)
+      .where("view.pageType", "=", "pricing")
+      .where((eb) =>
+        eb.exists(
+          eb
+            .selectFrom("clickInteractions as click")
+            .select("click.sessionId")
+            .whereRef("click.sessionId", "=", "view.sessionId")
+            .where("click.tenantId", "=", tenant)
+            .where("click.occurredAt", ">=", from)
+            .where("click.occurredAt", "<", to)
+            .where("click.element", "=", "#signup"),
+        ),
+      )
+      .execute();
+    expect(funnel?.sessions).toBe(4);
+    expect(sent()).toContain(`"view"."event_type" = 'pageView'`);
+    expect(sent()).toContain(`"click"."event_type" = 'click'`);
+    expect(sent()).not.toMatch(/group by|having/);
+  });
+
+  it("F: schema evolution reads both versions, NULL for the added column, every predicate in each branch", async () => {
+    const { basin, sent } = setup();
+    await basin.db
+      .selectFrom("gameEvents")
+      .select(["playerId", "score", "mode"])
+      .where("playerId", "=", "p1")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .execute();
+    expect(count(sent(), " union all ")).toBe(1);
+    expect(sent()).toContain(`cast(null as string) as "mode"`);
+    expect(count(sent(), `"player_id" = 'p1'`)).toBe(2);
+    expect(count(sent(), `"game_events"."__ingest_ts" >= TIMESTAMP '2026-10-31T23:55:00.000Z'`)).toBe(2);
+  });
+
+  it("G: aggregate in Basin, then hydrate from another store", async () => {
+    const { basin } = setup([
+      { page: "/pricing", sessions: 9 },
+      { page: "/", sessions: 5 },
+    ]);
+    const top = await basin.db
+      .selectFrom("pageViews")
+      .select(["page", (eb) => eb.fn.count<number>("sessionId").distinct().as("sessions")])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .groupBy("page")
+      .orderBy("sessions", "desc")
+      .limit(10)
+      .execute();
+    const titles = new Map([
+      ["/pricing", "Pricing"],
+      ["/", "Home"],
+    ]);
+    expect(top.map((row) => ({ ...row, title: titles.get(row.page) ?? row.page }))).toEqual([
+      { page: "/pricing", sessions: 9, title: "Pricing" },
+      { page: "/", sessions: 5, title: "Home" },
+    ]);
+  });
+});

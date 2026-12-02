@@ -41,8 +41,9 @@
   // `no-process-io.grit` is the same gate for `process.stdout`/`process.stderr`, and it needs its own
   // entry rather than two more patterns in the one above, because it needs the opposite scope: the CLI
   // is the one package where writing to stdout is correct, since that is how a CLI emits and `--json`
-  // on stdout is a contract every command owes. There is nothing to fix outside it — the gate is free
-  // while the count is zero, which is the cheapest moment to add it.
+  // on stdout is a contract every command owes. `@pithy-sh/basin`'s `basin` bin is the other CLI, so its
+  // `src/bin/` is outside the gate for the same reason. There is nothing to fix outside those — the gate
+  // is free while the count is zero, which is the cheapest moment to add it.
   "plugins": [
     {
       "path": "templates/starter/plugins/no-raw-request-input.grit",
@@ -61,7 +62,13 @@
     },
     {
       "path": "templates/starter/plugins/no-process-io.grit",
-      "includes": ["**/packages/*/src/**", "!**/packages/cli/**", "!**/*.test.ts", "!**/test-utils/**"]
+      "includes": [
+        "**/packages/*/src/**",
+        "!**/packages/cli/**",
+        "!**/packages/basin/src/bin/**",
+        "!**/*.test.ts",
+        "!**/test-utils/**"
+      ]
     },
     // `no-z-config.grit` refuses Zod's global error map. It takes no exclusion at all — not even for
     // tests — because the failure it prevents is a Worker isolate outliving one request and carrying that

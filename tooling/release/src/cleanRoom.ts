@@ -192,15 +192,24 @@ export function kitOverrides(packed: ReadonlyMap<string, string>): Record<string
 }
 
 /**
+ * The packages that stand alone: they import no `@pithy-sh/*` package, and a Basin user installs them
+ * without the kit. Each declares the widest peer ranges its own code runs on, and CI's `Peer ranges` job
+ * proves each range at its lowest and highest version. The floors run leaves their ranges out, because
+ * the whole kit is installed at one floor per dependency and the kit's floor is not theirs.
+ */
+export const STANDALONE_PACKAGES: ReadonlySet<string> = new Set(["@pithy-sh/basin", "kysely-basin"]);
+
+/**
  * Every third-party dependency pinned to the floor its range declares.
  *
- * Kit packages are excluded — {@link kitOverrides} is already rewriting those to tarballs, and two
+ * {@link STANDALONE_PACKAGES} are skipped. Kit packages are excluded — {@link kitOverrides} is already rewriting those to tarballs, and two
  * overrides for one name is a fight rather than a policy. `devDependencies` are excluded because a
  * consumer never installs one.
  */
 export function thirdPartyFloors(manifests: readonly CleanRoomManifest[]): Record<string, string> {
   const floors = new Map<string, string>();
   for (const manifest of manifests) {
+    if (STANDALONE_PACKAGES.has(manifest.name)) continue;
     for (const field of ["dependencies", "peerDependencies"] as const) {
       for (const [name, range] of Object.entries(manifest[field] ?? {})) {
         if (name.startsWith("@pithy-sh/")) continue;
