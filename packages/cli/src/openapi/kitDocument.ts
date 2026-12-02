@@ -20,7 +20,8 @@ import { type OpenApiDocument, openApiDocument, type RouteGroup } from "@pithy-s
 import { routeGroupsOf } from "@pithy-sh/core/src/openapi/routeGroups";
 import { email } from "@pithy-sh/email/src/index";
 import { i18n } from "@pithy-sh/i18n/src/index";
-import { lakehouse } from "@pithy-sh/lakehouse/src/index";
+import { defineLakehouse, lakehouse } from "@pithy-sh/lakehouse/src/index";
+import { queryRuns } from "@pithy-sh/lakehouse/src/queries/runLog";
 import { leaderboard } from "@pithy-sh/leaderboard/src/index";
 import { ledger } from "@pithy-sh/ledger/src/index";
 import { matchmaking } from "@pithy-sh/matchmaking/src/index";
@@ -79,8 +80,9 @@ const ORIGIN = "https://app.example.com";
  * the catalog is the smallest one that has an owner to transfer.
  */
 export const ORGANIZATION_ROLES = defineRoles({
-  // The power the artifacts capability is configured to gate an organization's repositories on.
-  powers: ["repos:manage"],
+  // The power the artifacts capability is configured to gate an organization's repositories on, and the two the
+  // lakehouse's saved queries are authored and run under.
+  powers: ["repos:manage", "analytics:author", "analytics:read"],
   roles: {
     member: ["organization:read"],
     admin: ["organization:read", "organization:manage"],
@@ -93,6 +95,8 @@ export const ORGANIZATION_ROLES = defineRoles({
       "media:manage",
       "storage:manage",
       "repos:manage",
+      "analytics:author",
+      "analytics:read",
     ],
   },
   administrativePower: "organization:manage",
@@ -127,8 +131,12 @@ export const KIT_COMPOSITION: Readonly<Record<string, () => Capability>> = {
   i18n: () => i18n(),
   // Contributes a gate on other capabilities' routes, and no route of its own.
   turnstile: () => turnstile(),
-  // Serves c.var.lakehouse, and no route.
-  lakehouse: () => lakehouse(),
+  // Serves c.var.lakehouse, and the saved-query routes once `queries` names a lakehouse holding the run log.
+  lakehouse: () =>
+    lakehouse({
+      lakehouses: [defineLakehouse({ name: "analytics", tables: [queryRuns] })],
+      queries: { lakehouse: "analytics", authorPower: "analytics:author" },
+    }),
   audit: () => audit(),
   consent: () => consent(),
   // The share-link route mounts at its own path (`/s` by default) beside the object routes.

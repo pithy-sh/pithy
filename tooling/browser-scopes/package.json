@@ -19,6 +19,7 @@
     "@pithy-sh/consent": "workspace:*",
     "@pithy-sh/core": "workspace:*",
     "@pithy-sh/email": "workspace:*",
+    "@pithy-sh/lakehouse": "workspace:*",
     "@pithy-sh/leaderboard": "workspace:*",
     "@pithy-sh/ledger": "workspace:*",
     "@pithy-sh/matchmaking": "workspace:*",

@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import type { BindingSpecInput } from "@pithy-sh/core/src/capability/bindings";
 import { type Capability, defineCapability } from "@pithy-sh/core/src/capability/capability";
 import type { LakehouseFactory } from "@pithy-sh/core/src/capability/lakehouse";
-import { LakehouseConfig } from "./config/config";
+import { LakehouseConfig, type SavedQueriesConfig } from "./config/config";
+import { lakehouseTables } from "./data/tables";
 import { type LakehouseDefinition, streamBindingName } from "./define/lakehouse";
-import { LakehouseInvalidConfigError } from "./error/errors";
+import { LAKEHOUSE_SYNC, LakehouseInvalidConfigError } from "./error/errors";
+import { savedQueryRouteTable } from "./http/routeTable";
 import { EMPTY_LOCKFILE, type Lockfile, parseLockfile } from "./lock/lockfile";
+import { lakehouse_0001_init } from "./migrations/0001_init";
+import { QUERY_RUNS_NAMESPACE, QUERY_RUNS_TABLE } from "./queries/names";
 import { createLakehouse, type Lakehouse } from "./runtime/createLakehouse";
 import {
   LAKEHOUSE_CI_PERMISSIONS,
@@ -18,6 +23,12 @@ import { PACKAGE_NAME, PACKAGE_VERSION } from "./version.generated";
 
 /** The capability's name, and the domain of its error codes. */
 export const LAKEHOUSE_CAPABILITY = "lakehouse";
+
+/**
+ * Where this capability's migrations sort in the app database. Allocated in
+ * `packages/cli/src/migrations/orders.test.ts`, the one place an order is handed out.
+ */
+export const LAKEHOUSE_MIGRATION_ORDER = 1800;
 
 /** Each lakehouse's factory, keyed by its name: what `c.var.lakehouse` is typed from. */
 export type LakehouseFactoriesOf<L extends readonly LakehouseDefinition[]> = {
@@ -37,6 +48,46 @@ export interface LakehouseOptions<L extends readonly LakehouseDefinition[]> {
   readonly lakehouses?: L;
   /** The committed `lakehouse.lock.json`. `pithy lakehouse sync` writes it. */
   readonly lock?: unknown;
+  /**
+   * Turn on saved queries: a registry of named, typed queries in D1, run by name over REST and gated per record on a
+   * power, and an ad-hoc path beside it. Names the lakehouse they read, whose tables must include `queryRuns`, and
+   * the power that authors them. Needs `organization`, whose role catalog declares the powers.
+   */
+  readonly queries?: {
+    readonly lakehouse: string;
+    readonly authorPower: string;
+    readonly maxAdHocBytes?: number;
+    readonly basePath?: string;
+  };
+}
+
+/** A composed capability's declared powers, read by shape: the organization capability's catalog. */
+function declaredPowers(capability: Capability): readonly string[] | undefined {
+  const roles = (capability as { organizationRoles?: { powers?: unknown } }).organizationRoles;
+  const powers = roles?.powers;
+  return Array.isArray(powers) && powers.every((power) => typeof power === "string") ? powers : undefined;
+}
+
+/** The lakehouse saved queries read, refused unless it is one of this Worker's and holds the run log. */
+function queriesLakehouse(
+  definitions: readonly LakehouseDefinition[],
+  queries: SavedQueriesConfig,
+): LakehouseDefinition {
+  const definition = definitions.find((candidate) => candidate.name === queries.lakehouse);
+  if (definition === undefined) {
+    throw new LakehouseInvalidConfigError({
+      message: `queries names the lakehouse ${queries.lakehouse}, which this Worker does not declare.`,
+      action: "Name one of the lakehouses passed to lakehouse({ lakehouses }).",
+    });
+  }
+  const log = definition.tables.find((table) => table.name === QUERY_RUNS_TABLE);
+  if (log === undefined || log.namespace !== QUERY_RUNS_NAMESPACE) {
+    throw new LakehouseInvalidConfigError({
+      message: `The ${definition.name} lakehouse has no run log, so saved queries cannot record a run.`,
+      action: `Add queryRuns from @pithy-sh/lakehouse/src/queries/runLog to defineLakehouse({ name: "${definition.name}", tables }), then run \`${LAKEHOUSE_SYNC}\`.`,
+    });
+  }
+  return definition;
 }
 
 /**
@@ -78,6 +129,14 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
       createLakehouse(env, definition, { lock, token: () => readRuntimeToken(env) });
   }
 
+  const queries = config.queries;
+  const queried = queries === undefined ? undefined : queriesLakehouse(definitions, queries);
+  /** Filled by `compose`, which runs before any route mounts. */
+  const wiring: { powers: readonly string[] } = { powers: [] };
+  const requiredBindings: BindingSpecInput[] = [];
+  // The app database the saved-query records live in. Only saved queries use D1.
+  if (queries !== undefined) requiredBindings.push({ type: "d1", name: "DB" });
+
   const capability = defineCapability({
     name: LAKEHOUSE_CAPABILITY,
     version: PACKAGE_VERSION,
@@ -88,7 +147,49 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
     runtimePermissions: LAKEHOUSE_RUNTIME_PERMISSIONS,
     ciPermissions: LAKEHOUSE_CI_PERMISSIONS,
     lakehouses: factories,
-    requiredBindings: [],
+    requiredBindings,
+    ...(queries === undefined || queried === undefined
+      ? {}
+      : {
+          // The power that authors queries, declared so tenancy refuses a catalog that places it on no role.
+          powers: [queries.authorPower],
+          compose: ({ capabilities }: { capabilities: readonly Capability[] }) => {
+            const tenancy = capabilities.find((candidate) => candidate.name === "organization");
+            if (tenancy === undefined) {
+              throw new LakehouseInvalidConfigError({
+                message: "Saved queries are gated on powers, and organization is not composed.",
+                action:
+                  "Add organization() with a role catalog that declares queries.authorPower and each power a saved query names.",
+              });
+            }
+            const powers = declaredPowers(tenancy) ?? [];
+            if (!powers.includes(queries.authorPower)) {
+              throw new LakehouseInvalidConfigError({
+                message: `queries.authorPower \`${queries.authorPower}\` is not declared by your role catalog.`,
+                action: "Declare it in defineRoles({ powers }) and give it to the role meant to author queries.",
+                detail: `declared powers: ${powers.join(", ")}`,
+              });
+            }
+            wiring.powers = powers;
+          },
+          databases: {
+            app: {
+              binding: "DB",
+              tables: lakehouseTables(),
+              migrationOrder: LAKEHOUSE_MIGRATION_ORDER,
+              migrations: { "0001_init": lakehouse_0001_init },
+            },
+          },
+          routes: {
+            declared: savedQueryRouteTable(queries.basePath),
+            load: async () =>
+              (await import("./http/routes")).registerSavedQueryRoutes({
+                config: queries,
+                tables: queried.tables,
+                declaredPowers: () => wiring.powers,
+              }),
+          },
+        }),
   });
   return Object.assign(capability, {
     lakehouses: factories as LakehouseFactoriesOf<L>,

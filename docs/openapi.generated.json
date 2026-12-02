@@ -25,6 +25,9 @@
       "name": "turnstile"
     },
     {
+      "name": "lakehouse"
+    },
+    {
       "name": "audit"
     },
     {
@@ -11481,6 +11484,3159 @@
         "x-pithy-verification": [
           "public"
         ]
+      }
+    },
+    "/lakehouse/queries": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseQueries",
+        "summary": "Save a query under a name.",
+        "description": "The required power must be one the role catalog declares. The query is held to the lakehouse and to the guard before it is saved, and is callable at once.",
+        "requestBody": {
+          "required": true,
+          "description": "A query to save under a new name.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+                    "description": "The name to save it under: its address, unique."
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "What the query is for, in a sentence. An agent reads it to choose the query.",
+                    "freeText": true
+                  },
+                  "power": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The power a caller's role must hold to run it. Refused unless the role catalog declares it."
+                  },
+                  "query": {
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The table read, by its name in the lakehouse."
+                      },
+                      "select": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "column",
+                                  "description": "Select a column."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column, by its camelCase name."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name it is returned under. Defaults to the column's own."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "column"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One column of the table."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "aggregate",
+                                  "description": "Select an aggregate."
+                                },
+                                "fn": {
+                                  "type": "string",
+                                  "enum": [
+                                    "count",
+                                    "countDistinct",
+                                    "sum",
+                                    "avg",
+                                    "min",
+                                    "max"
+                                  ],
+                                  "description": "The aggregate."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the aggregate is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "fn",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One aggregate."
+                            }
+                          ],
+                          "description": "One column or aggregate a query returns."
+                        },
+                        "description": "What the query returns, in order."
+                      },
+                      "where": {
+                        "default": [],
+                        "description": "Filters, joined with AND.",
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "column": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "The column compared."
+                            },
+                            "op": {
+                              "type": "string",
+                              "enum": [
+                                "=",
+                                "<>",
+                                "<",
+                                "<=",
+                                ">",
+                                ">="
+                              ],
+                              "description": "The comparison."
+                            },
+                            "value": {
+                              "type": "object",
+                              "properties": {
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is compared against."
+                                }
+                              },
+                              "required": [
+                                "param"
+                              ],
+                              "additionalProperties": false,
+                              "description": "The parameter compared against."
+                            }
+                          },
+                          "required": [
+                            "column",
+                            "op",
+                            "value"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One filter. Filters are joined with AND."
+                        }
+                      },
+                      "groupBy": {
+                        "default": [],
+                        "description": "The columns rows are grouped on.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "A column grouped on."
+                        }
+                      },
+                      "orderBy": {
+                        "default": [],
+                        "description": "How the rows are ordered.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "by": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "A selected name: a column or an aggregate's `as`."
+                            },
+                            "direction": {
+                              "default": "asc",
+                              "description": "Ascending or descending. Ascending by default.",
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "by"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One ordering key."
+                        }
+                      },
+                      "limit": {
+                        "description": "The most rows returned, up to 10000.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "select"
+                    ],
+                    "additionalProperties": false,
+                    "description": "The query as data."
+                  },
+                  "parameters": {
+                    "default": {},
+                    "description": "The parameters it takes, by name.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                      "description": "The parameter's name: one camelCase word."
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean",
+                            "timestamp"
+                          ],
+                          "description": "The kind of value the parameter takes."
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500,
+                          "description": "What the value means, in a sentence. An agent reads it to choose one."
+                        },
+                        "bind": {
+                          "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                          "type": "string",
+                          "enum": [
+                            "organization",
+                            "caller"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "description"
+                      ],
+                      "additionalProperties": false,
+                      "description": "One parameter a saved query takes."
+                    }
+                  },
+                  "maxBytesScanned": {
+                    "description": "A ceiling on the bytes one run may scan, checked against an estimate before it runs. Absent or null for none.",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "agent": {
+                    "description": "The agent that authored it, when one did.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "purpose",
+                  "power",
+                  "query"
+                ],
+                "additionalProperties": false,
+                "description": "A query to save under a new name."
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "One saved query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The query's name: the address it is run by."
+                    },
+                    "purpose": {
+                      "type": "string",
+                      "description": "What the query is for."
+                    },
+                    "power": {
+                      "type": "string",
+                      "description": "The power a caller's role must hold to run it."
+                    },
+                    "query": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "The table read, by its name in the lakehouse."
+                        },
+                        "select": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "column",
+                                    "description": "Select a column."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column, by its camelCase name."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name it is returned under. Defaults to the column's own."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "column"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One column of the table."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "aggregate",
+                                    "description": "Select an aggregate."
+                                  },
+                                  "fn": {
+                                    "type": "string",
+                                    "enum": [
+                                      "count",
+                                      "countDistinct",
+                                      "sum",
+                                      "avg",
+                                      "min",
+                                      "max"
+                                    ],
+                                    "description": "The aggregate."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the aggregate is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "fn",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One aggregate."
+                              }
+                            ],
+                            "description": "One column or aggregate a query returns."
+                          },
+                          "description": "What the query returns, in order."
+                        },
+                        "where": {
+                          "default": [],
+                          "description": "Filters, joined with AND.",
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "column": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "The column compared."
+                              },
+                              "op": {
+                                "type": "string",
+                                "enum": [
+                                  "=",
+                                  "<>",
+                                  "<",
+                                  "<=",
+                                  ">",
+                                  ">="
+                                ],
+                                "description": "The comparison."
+                              },
+                              "value": {
+                                "type": "object",
+                                "properties": {
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is compared against."
+                                  }
+                                },
+                                "required": [
+                                  "param"
+                                ],
+                                "additionalProperties": false,
+                                "description": "The parameter compared against."
+                              }
+                            },
+                            "required": [
+                              "column",
+                              "op",
+                              "value"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One filter. Filters are joined with AND."
+                          }
+                        },
+                        "groupBy": {
+                          "default": [],
+                          "description": "The columns rows are grouped on.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-zA-Z0-9]*$",
+                            "description": "A column grouped on."
+                          }
+                        },
+                        "orderBy": {
+                          "default": [],
+                          "description": "How the rows are ordered.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "by": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "A selected name: a column or an aggregate's `as`."
+                              },
+                              "direction": {
+                                "default": "asc",
+                                "description": "Ascending or descending. Ascending by default.",
+                                "type": "string",
+                                "enum": [
+                                  "asc",
+                                  "desc"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "by"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One ordering key."
+                          }
+                        },
+                        "limit": {
+                          "description": "The most rows returned, up to 10000.",
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 10000
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "select"
+                      ],
+                      "additionalProperties": false,
+                      "description": "The query as data."
+                    },
+                    "parameters": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The parameter's name: one camelCase word."
+                      },
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean",
+                              "timestamp"
+                            ],
+                            "description": "The kind of value the parameter takes."
+                          },
+                          "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                            "description": "What the value means, in a sentence. An agent reads it to choose one."
+                          },
+                          "bind": {
+                            "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                            "type": "string",
+                            "enum": [
+                              "organization",
+                              "caller"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "description"
+                        ],
+                        "additionalProperties": false,
+                        "description": "One parameter a saved query takes."
+                      },
+                      "description": "The parameters it takes. A caller-bound one is filled by the caller."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The ceiling on bytes one run may scan, or null for none."
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who saved it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was first saved, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "purpose",
+                    "power",
+                    "query",
+                    "parameters",
+                    "maxBytesScanned",
+                    "createdBy",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One saved query."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-power": "analytics:author",
+        "x-pithy-operation": "queries.save",
+        "x-pithy-tool": {
+          "effect": "writes"
+        }
+      },
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseQueries",
+        "summary": "List the saved queries you may run or author.",
+        "responses": {
+          "200": {
+            "description": "The saved queries a caller may see.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "queries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "description": "The query's name: the address it is run by."
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "description": "What the query is for."
+                          },
+                          "power": {
+                            "type": "string",
+                            "description": "The power a caller's role must hold to run it."
+                          },
+                          "query": {
+                            "type": "object",
+                            "properties": {
+                              "from": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "The table read, by its name in the lakehouse."
+                              },
+                              "select": {
+                                "minItems": 1,
+                                "maxItems": 64,
+                                "type": "array",
+                                "items": {
+                                  "oneOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "column",
+                                          "description": "Select a column."
+                                        },
+                                        "column": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The column, by its camelCase name."
+                                        },
+                                        "as": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The name it is returned under. Defaults to the column's own."
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "column"
+                                      ],
+                                      "additionalProperties": false,
+                                      "description": "One column of the table."
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "aggregate",
+                                          "description": "Select an aggregate."
+                                        },
+                                        "fn": {
+                                          "type": "string",
+                                          "enum": [
+                                            "count",
+                                            "countDistinct",
+                                            "sum",
+                                            "avg",
+                                            "min",
+                                            "max"
+                                          ],
+                                          "description": "The aggregate."
+                                        },
+                                        "column": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                        },
+                                        "as": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The name the aggregate is returned under."
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "fn",
+                                        "as"
+                                      ],
+                                      "additionalProperties": false,
+                                      "description": "One aggregate."
+                                    }
+                                  ],
+                                  "description": "One column or aggregate a query returns."
+                                },
+                                "description": "What the query returns, in order."
+                              },
+                              "where": {
+                                "default": [],
+                                "description": "Filters, joined with AND.",
+                                "maxItems": 64,
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "column": {
+                                      "type": "string",
+                                      "maxLength": 64,
+                                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                      "description": "The column compared."
+                                    },
+                                    "op": {
+                                      "type": "string",
+                                      "enum": [
+                                        "=",
+                                        "<>",
+                                        "<",
+                                        "<=",
+                                        ">",
+                                        ">="
+                                      ],
+                                      "description": "The comparison."
+                                    },
+                                    "value": {
+                                      "type": "object",
+                                      "properties": {
+                                        "param": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The declared parameter whose value is compared against."
+                                        }
+                                      },
+                                      "required": [
+                                        "param"
+                                      ],
+                                      "additionalProperties": false,
+                                      "description": "The parameter compared against."
+                                    }
+                                  },
+                                  "required": [
+                                    "column",
+                                    "op",
+                                    "value"
+                                  ],
+                                  "additionalProperties": false,
+                                  "description": "One filter. Filters are joined with AND."
+                                }
+                              },
+                              "groupBy": {
+                                "default": [],
+                                "description": "The columns rows are grouped on.",
+                                "maxItems": 16,
+                                "type": "array",
+                                "items": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "A column grouped on."
+                                }
+                              },
+                              "orderBy": {
+                                "default": [],
+                                "description": "How the rows are ordered.",
+                                "maxItems": 16,
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "by": {
+                                      "type": "string",
+                                      "maxLength": 64,
+                                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                      "description": "A selected name: a column or an aggregate's `as`."
+                                    },
+                                    "direction": {
+                                      "default": "asc",
+                                      "description": "Ascending or descending. Ascending by default.",
+                                      "type": "string",
+                                      "enum": [
+                                        "asc",
+                                        "desc"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "by"
+                                  ],
+                                  "additionalProperties": false,
+                                  "description": "One ordering key."
+                                }
+                              },
+                              "limit": {
+                                "description": "The most rows returned, up to 10000.",
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 10000
+                              }
+                            },
+                            "required": [
+                              "from",
+                              "select"
+                            ],
+                            "additionalProperties": false,
+                            "description": "The query as data."
+                          },
+                          "parameters": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "The parameter's name: one camelCase word."
+                            },
+                            "additionalProperties": {
+                              "type": "object",
+                              "properties": {
+                                "type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "string",
+                                    "integer",
+                                    "number",
+                                    "boolean",
+                                    "timestamp"
+                                  ],
+                                  "description": "The kind of value the parameter takes."
+                                },
+                                "description": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 500,
+                                  "description": "What the value means, in a sentence. An agent reads it to choose one."
+                                },
+                                "bind": {
+                                  "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                                  "type": "string",
+                                  "enum": [
+                                    "organization",
+                                    "caller"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "type",
+                                "description"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One parameter a saved query takes."
+                            },
+                            "description": "The parameters it takes. A caller-bound one is filled by the caller."
+                          },
+                          "maxBytesScanned": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": -9007199254740991,
+                                "maximum": 9007199254740991
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The ceiling on bytes one run may scan, or null for none."
+                          },
+                          "createdBy": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "person",
+                                  "agent"
+                                ],
+                                "description": "A person or an agent."
+                              },
+                              "id": {
+                                "type": "string",
+                                "description": "A person's user id, or an agent's id."
+                              },
+                              "onBehalfOf": {
+                                "description": "For an agent, the person it acted for, or null.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "id",
+                              "onBehalfOf"
+                            ],
+                            "description": "Who saved it."
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "description": "When it was first saved, ISO 8601."
+                          },
+                          "updatedAt": {
+                            "type": "string",
+                            "description": "When it last changed, ISO 8601."
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "purpose",
+                          "power",
+                          "query",
+                          "parameters",
+                          "maxBytesScanned",
+                          "createdBy",
+                          "createdAt",
+                          "updatedAt"
+                        ],
+                        "description": "One saved query."
+                      },
+                      "description": "Every saved query the caller may run or author, by name. An agent reads it as its tool list."
+                    }
+                  },
+                  "required": [
+                    "queries"
+                  ],
+                  "description": "The saved queries a caller may see."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "queries.list",
+        "x-pithy-tool": {
+          "effect": null
+        }
+      }
+    },
+    "/lakehouse/queries/{name}": {
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseQueriesByName",
+        "summary": "Read one saved query.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The saved query's name.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One saved query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The query's name: the address it is run by."
+                    },
+                    "purpose": {
+                      "type": "string",
+                      "description": "What the query is for."
+                    },
+                    "power": {
+                      "type": "string",
+                      "description": "The power a caller's role must hold to run it."
+                    },
+                    "query": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "The table read, by its name in the lakehouse."
+                        },
+                        "select": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "column",
+                                    "description": "Select a column."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column, by its camelCase name."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name it is returned under. Defaults to the column's own."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "column"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One column of the table."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "aggregate",
+                                    "description": "Select an aggregate."
+                                  },
+                                  "fn": {
+                                    "type": "string",
+                                    "enum": [
+                                      "count",
+                                      "countDistinct",
+                                      "sum",
+                                      "avg",
+                                      "min",
+                                      "max"
+                                    ],
+                                    "description": "The aggregate."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the aggregate is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "fn",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One aggregate."
+                              }
+                            ],
+                            "description": "One column or aggregate a query returns."
+                          },
+                          "description": "What the query returns, in order."
+                        },
+                        "where": {
+                          "default": [],
+                          "description": "Filters, joined with AND.",
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "column": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "The column compared."
+                              },
+                              "op": {
+                                "type": "string",
+                                "enum": [
+                                  "=",
+                                  "<>",
+                                  "<",
+                                  "<=",
+                                  ">",
+                                  ">="
+                                ],
+                                "description": "The comparison."
+                              },
+                              "value": {
+                                "type": "object",
+                                "properties": {
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is compared against."
+                                  }
+                                },
+                                "required": [
+                                  "param"
+                                ],
+                                "additionalProperties": false,
+                                "description": "The parameter compared against."
+                              }
+                            },
+                            "required": [
+                              "column",
+                              "op",
+                              "value"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One filter. Filters are joined with AND."
+                          }
+                        },
+                        "groupBy": {
+                          "default": [],
+                          "description": "The columns rows are grouped on.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-zA-Z0-9]*$",
+                            "description": "A column grouped on."
+                          }
+                        },
+                        "orderBy": {
+                          "default": [],
+                          "description": "How the rows are ordered.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "by": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "A selected name: a column or an aggregate's `as`."
+                              },
+                              "direction": {
+                                "default": "asc",
+                                "description": "Ascending or descending. Ascending by default.",
+                                "type": "string",
+                                "enum": [
+                                  "asc",
+                                  "desc"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "by"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One ordering key."
+                          }
+                        },
+                        "limit": {
+                          "description": "The most rows returned, up to 10000.",
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 10000
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "select"
+                      ],
+                      "additionalProperties": false,
+                      "description": "The query as data."
+                    },
+                    "parameters": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The parameter's name: one camelCase word."
+                      },
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean",
+                              "timestamp"
+                            ],
+                            "description": "The kind of value the parameter takes."
+                          },
+                          "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                            "description": "What the value means, in a sentence. An agent reads it to choose one."
+                          },
+                          "bind": {
+                            "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                            "type": "string",
+                            "enum": [
+                              "organization",
+                              "caller"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "description"
+                        ],
+                        "additionalProperties": false,
+                        "description": "One parameter a saved query takes."
+                      },
+                      "description": "The parameters it takes. A caller-bound one is filled by the caller."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The ceiling on bytes one run may scan, or null for none."
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who saved it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was first saved, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "purpose",
+                    "power",
+                    "query",
+                    "parameters",
+                    "maxBytesScanned",
+                    "createdBy",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One saved query."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "queries.get",
+        "x-pithy-tool": {
+          "effect": null
+        }
+      },
+      "put": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "putLakehouseQueriesByName",
+        "summary": "Change a saved query.",
+        "description": "Its name and creator stay. The new power and query are checked as a save checks them.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The saved query's name.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "A saved query's new purpose, power, query, parameters and ceiling. Its name and creator stay.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "purpose": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "What the query is for, in a sentence. An agent reads it to choose the query.",
+                    "freeText": true
+                  },
+                  "power": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "The power a caller's role must hold to run it. Refused unless the role catalog declares it."
+                  },
+                  "query": {
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The table read, by its name in the lakehouse."
+                      },
+                      "select": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "column",
+                                  "description": "Select a column."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column, by its camelCase name."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name it is returned under. Defaults to the column's own."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "column"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One column of the table."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "aggregate",
+                                  "description": "Select an aggregate."
+                                },
+                                "fn": {
+                                  "type": "string",
+                                  "enum": [
+                                    "count",
+                                    "countDistinct",
+                                    "sum",
+                                    "avg",
+                                    "min",
+                                    "max"
+                                  ],
+                                  "description": "The aggregate."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the aggregate is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "fn",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One aggregate."
+                            }
+                          ],
+                          "description": "One column or aggregate a query returns."
+                        },
+                        "description": "What the query returns, in order."
+                      },
+                      "where": {
+                        "default": [],
+                        "description": "Filters, joined with AND.",
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "column": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "The column compared."
+                            },
+                            "op": {
+                              "type": "string",
+                              "enum": [
+                                "=",
+                                "<>",
+                                "<",
+                                "<=",
+                                ">",
+                                ">="
+                              ],
+                              "description": "The comparison."
+                            },
+                            "value": {
+                              "type": "object",
+                              "properties": {
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is compared against."
+                                }
+                              },
+                              "required": [
+                                "param"
+                              ],
+                              "additionalProperties": false,
+                              "description": "The parameter compared against."
+                            }
+                          },
+                          "required": [
+                            "column",
+                            "op",
+                            "value"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One filter. Filters are joined with AND."
+                        }
+                      },
+                      "groupBy": {
+                        "default": [],
+                        "description": "The columns rows are grouped on.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "A column grouped on."
+                        }
+                      },
+                      "orderBy": {
+                        "default": [],
+                        "description": "How the rows are ordered.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "by": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "A selected name: a column or an aggregate's `as`."
+                            },
+                            "direction": {
+                              "default": "asc",
+                              "description": "Ascending or descending. Ascending by default.",
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "by"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One ordering key."
+                        }
+                      },
+                      "limit": {
+                        "description": "The most rows returned, up to 10000.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "select"
+                    ],
+                    "additionalProperties": false,
+                    "description": "The query as data."
+                  },
+                  "parameters": {
+                    "default": {},
+                    "description": "The parameters it takes, by name.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                      "description": "The parameter's name: one camelCase word."
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean",
+                            "timestamp"
+                          ],
+                          "description": "The kind of value the parameter takes."
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500,
+                          "description": "What the value means, in a sentence. An agent reads it to choose one."
+                        },
+                        "bind": {
+                          "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                          "type": "string",
+                          "enum": [
+                            "organization",
+                            "caller"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "description"
+                      ],
+                      "additionalProperties": false,
+                      "description": "One parameter a saved query takes."
+                    }
+                  },
+                  "maxBytesScanned": {
+                    "description": "A ceiling on the bytes one run may scan, checked against an estimate before it runs. Absent or null for none.",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "agent": {
+                    "description": "The agent that authored it, when one did.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "purpose",
+                  "power",
+                  "query"
+                ],
+                "additionalProperties": false,
+                "description": "A saved query's new purpose, power, query, parameters and ceiling. Its name and creator stay."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One saved query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The query's name: the address it is run by."
+                    },
+                    "purpose": {
+                      "type": "string",
+                      "description": "What the query is for."
+                    },
+                    "power": {
+                      "type": "string",
+                      "description": "The power a caller's role must hold to run it."
+                    },
+                    "query": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "The table read, by its name in the lakehouse."
+                        },
+                        "select": {
+                          "minItems": 1,
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "column",
+                                    "description": "Select a column."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column, by its camelCase name."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name it is returned under. Defaults to the column's own."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "column"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One column of the table."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "aggregate",
+                                    "description": "Select an aggregate."
+                                  },
+                                  "fn": {
+                                    "type": "string",
+                                    "enum": [
+                                      "count",
+                                      "countDistinct",
+                                      "sum",
+                                      "avg",
+                                      "min",
+                                      "max"
+                                    ],
+                                    "description": "The aggregate."
+                                  },
+                                  "column": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the aggregate is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "fn",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "One aggregate."
+                              }
+                            ],
+                            "description": "One column or aggregate a query returns."
+                          },
+                          "description": "What the query returns, in order."
+                        },
+                        "where": {
+                          "default": [],
+                          "description": "Filters, joined with AND.",
+                          "maxItems": 64,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "column": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "The column compared."
+                              },
+                              "op": {
+                                "type": "string",
+                                "enum": [
+                                  "=",
+                                  "<>",
+                                  "<",
+                                  "<=",
+                                  ">",
+                                  ">="
+                                ],
+                                "description": "The comparison."
+                              },
+                              "value": {
+                                "type": "object",
+                                "properties": {
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is compared against."
+                                  }
+                                },
+                                "required": [
+                                  "param"
+                                ],
+                                "additionalProperties": false,
+                                "description": "The parameter compared against."
+                              }
+                            },
+                            "required": [
+                              "column",
+                              "op",
+                              "value"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One filter. Filters are joined with AND."
+                          }
+                        },
+                        "groupBy": {
+                          "default": [],
+                          "description": "The columns rows are grouped on.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 64,
+                            "pattern": "^[a-z][a-zA-Z0-9]*$",
+                            "description": "A column grouped on."
+                          }
+                        },
+                        "orderBy": {
+                          "default": [],
+                          "description": "How the rows are ordered.",
+                          "maxItems": 16,
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "by": {
+                                "type": "string",
+                                "maxLength": 64,
+                                "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                "description": "A selected name: a column or an aggregate's `as`."
+                              },
+                              "direction": {
+                                "default": "asc",
+                                "description": "Ascending or descending. Ascending by default.",
+                                "type": "string",
+                                "enum": [
+                                  "asc",
+                                  "desc"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "by"
+                            ],
+                            "additionalProperties": false,
+                            "description": "One ordering key."
+                          }
+                        },
+                        "limit": {
+                          "description": "The most rows returned, up to 10000.",
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 10000
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "select"
+                      ],
+                      "additionalProperties": false,
+                      "description": "The query as data."
+                    },
+                    "parameters": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The parameter's name: one camelCase word."
+                      },
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "string",
+                              "integer",
+                              "number",
+                              "boolean",
+                              "timestamp"
+                            ],
+                            "description": "The kind of value the parameter takes."
+                          },
+                          "description": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                            "description": "What the value means, in a sentence. An agent reads it to choose one."
+                          },
+                          "bind": {
+                            "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                            "type": "string",
+                            "enum": [
+                              "organization",
+                              "caller"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "description"
+                        ],
+                        "additionalProperties": false,
+                        "description": "One parameter a saved query takes."
+                      },
+                      "description": "The parameters it takes. A caller-bound one is filled by the caller."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The ceiling on bytes one run may scan, or null for none."
+                    },
+                    "createdBy": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who saved it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was first saved, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "purpose",
+                    "power",
+                    "query",
+                    "parameters",
+                    "maxBytesScanned",
+                    "createdBy",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One saved query."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-power": "analytics:author",
+        "x-pithy-operation": "queries.update"
+      },
+      "delete": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "deleteLakehouseQueriesByName",
+        "summary": "Delete a saved query.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The saved query's name.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A deleted saved query.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The query deleted."
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "const": true,
+                      "description": "Always true."
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "deleted"
+                  ],
+                  "description": "A deleted saved query."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-power": "analytics:author",
+        "x-pithy-operation": "queries.delete"
+      }
+    },
+    "/lakehouse/queries/{name}/run": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseQueriesByNameRun",
+        "summary": "Run a saved query by name.",
+        "description": "Takes the record's power. Arguments travel in the body and are validated against the declared parameters; a caller-bound one is filled from the caller, and a body that sets it is refused. Each run appends one row to the run log.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The saved query's name.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The arguments a saved query runs with.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "arguments": {
+                    "default": {},
+                    "description": "The arguments, by parameter name. A caller-bound parameter is left out: the caller fills it.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "description": "A declared parameter's name."
+                    },
+                    "additionalProperties": {
+                      "description": "The value."
+                    }
+                  },
+                  "agent": {
+                    "description": "The agent running it, when one is.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "The arguments a saved query runs with."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A query's rows, with what the run cost.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string",
+                          "description": "A returned name."
+                        },
+                        "additionalProperties": {
+                          "description": "Its value."
+                        },
+                        "description": "One row."
+                      },
+                      "description": "The rows, keyed by the names the query returns."
+                    },
+                    "bytesScanned": {
+                      "type": "number",
+                      "description": "Bytes Basin read to answer, which is what it bills on."
+                    },
+                    "durationMs": {
+                      "type": "number",
+                      "description": "Wall time for the query, in milliseconds."
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "description": "Basin's id for the query."
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "bytesScanned",
+                    "durationMs",
+                    "requestId"
+                  ],
+                  "description": "A query's rows, with what the run cost."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "queries.run",
+        "x-pithy-tool": {
+          "effect": "writes"
+        }
+      }
+    },
+    "/lakehouse/queries/{name}/stats": {
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseQueriesByNameStats",
+        "summary": "Read how often a saved query ran and what it scanned.",
+        "description": "Read from the run log, one Basin query. Nothing about a run is kept in D1.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "The saved query's name.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Count runs that started at or after this instant.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Count runs that started before this instant.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What a saved query has cost, read from the run log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "description": "The saved query."
+                    },
+                    "runs": {
+                      "type": "number",
+                      "description": "Runs in the window, failures included."
+                    },
+                    "failures": {
+                      "type": "number",
+                      "description": "Runs that failed after they were sent."
+                    },
+                    "bytesScanned": {
+                      "type": "number",
+                      "description": "Bytes every run scanned, summed."
+                    },
+                    "durationMs": {
+                      "type": "number",
+                      "description": "Wall time every run took, summed, in milliseconds."
+                    },
+                    "lastRanAt": {
+                      "description": "When the latest run started, ISO 8601, or null when it never ran.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "runs",
+                    "failures",
+                    "bytesScanned",
+                    "durationMs",
+                    "lastRanAt"
+                  ],
+                  "description": "What a saved query has cost, read from the run log."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "queries.stats"
+      }
+    },
+    "/lakehouse/adhoc/estimate": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseAdhocEstimate",
+        "summary": "Estimate what an unsaved query would scan.",
+        "description": "Reads EXPLAIN FORMAT JSON, which scans nothing.",
+        "requestBody": {
+          "required": true,
+          "description": "An ad-hoc query, its parameters and the arguments to run it with.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The table read, by its name in the lakehouse."
+                      },
+                      "select": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "column",
+                                  "description": "Select a column."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column, by its camelCase name."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name it is returned under. Defaults to the column's own."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "column"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One column of the table."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "aggregate",
+                                  "description": "Select an aggregate."
+                                },
+                                "fn": {
+                                  "type": "string",
+                                  "enum": [
+                                    "count",
+                                    "countDistinct",
+                                    "sum",
+                                    "avg",
+                                    "min",
+                                    "max"
+                                  ],
+                                  "description": "The aggregate."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the aggregate is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "fn",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One aggregate."
+                            }
+                          ],
+                          "description": "One column or aggregate a query returns."
+                        },
+                        "description": "What the query returns, in order."
+                      },
+                      "where": {
+                        "default": [],
+                        "description": "Filters, joined with AND.",
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "column": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "The column compared."
+                            },
+                            "op": {
+                              "type": "string",
+                              "enum": [
+                                "=",
+                                "<>",
+                                "<",
+                                "<=",
+                                ">",
+                                ">="
+                              ],
+                              "description": "The comparison."
+                            },
+                            "value": {
+                              "type": "object",
+                              "properties": {
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is compared against."
+                                }
+                              },
+                              "required": [
+                                "param"
+                              ],
+                              "additionalProperties": false,
+                              "description": "The parameter compared against."
+                            }
+                          },
+                          "required": [
+                            "column",
+                            "op",
+                            "value"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One filter. Filters are joined with AND."
+                        }
+                      },
+                      "groupBy": {
+                        "default": [],
+                        "description": "The columns rows are grouped on.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "A column grouped on."
+                        }
+                      },
+                      "orderBy": {
+                        "default": [],
+                        "description": "How the rows are ordered.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "by": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "A selected name: a column or an aggregate's `as`."
+                            },
+                            "direction": {
+                              "default": "asc",
+                              "description": "Ascending or descending. Ascending by default.",
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "by"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One ordering key."
+                        }
+                      },
+                      "limit": {
+                        "description": "The most rows returned, up to 10000.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "select"
+                    ],
+                    "additionalProperties": false,
+                    "description": "The query as data, in the shape a saved query holds."
+                  },
+                  "parameters": {
+                    "default": {},
+                    "description": "The parameters it takes, by name.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                      "description": "The parameter's name: one camelCase word."
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean",
+                            "timestamp"
+                          ],
+                          "description": "The kind of value the parameter takes."
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500,
+                          "description": "What the value means, in a sentence. An agent reads it to choose one."
+                        },
+                        "bind": {
+                          "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                          "type": "string",
+                          "enum": [
+                            "organization",
+                            "caller"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "description"
+                      ],
+                      "additionalProperties": false,
+                      "description": "One parameter a saved query takes."
+                    }
+                  },
+                  "arguments": {
+                    "default": {},
+                    "description": "The arguments, by parameter name. A caller-bound parameter is left out: the caller fills it.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "description": "A declared parameter's name."
+                    },
+                    "additionalProperties": {
+                      "description": "The value."
+                    }
+                  },
+                  "agent": {
+                    "description": "The agent running it, when one is.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false,
+                "description": "An ad-hoc query, its parameters and the arguments to run it with."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What an ad-hoc query would scan, estimated before anything runs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "bytes": {
+                      "type": "number",
+                      "description": "Bytes the plan would scan, from EXPLAIN FORMAT JSON. Basin bills on bytes scanned."
+                    },
+                    "rowsEstimate": {
+                      "type": "number",
+                      "description": "Rows the plan estimates it would read."
+                    },
+                    "cap": {
+                      "type": "number",
+                      "description": "The most bytes an ad-hoc query may scan in this Worker."
+                    }
+                  },
+                  "required": [
+                    "bytes",
+                    "rowsEstimate",
+                    "cap"
+                  ],
+                  "description": "What an ad-hoc query would scan, estimated before anything runs."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-power": "analytics:author",
+        "x-pithy-operation": "adhoc.estimate"
+      }
+    },
+    "/lakehouse/adhoc/run": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseAdhocRun",
+        "summary": "Run an unsaved query under the ad-hoc cap.",
+        "description": "Estimated from EXPLAIN FORMAT JSON first, and refused above the cap with nothing run. Audited with its statement. Save what worked to make it a named query.",
+        "requestBody": {
+          "required": true,
+          "description": "An ad-hoc query, its parameters and the arguments to run it with.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The table read, by its name in the lakehouse."
+                      },
+                      "select": {
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "column",
+                                  "description": "Select a column."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column, by its camelCase name."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name it is returned under. Defaults to the column's own."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "column"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One column of the table."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "aggregate",
+                                  "description": "Select an aggregate."
+                                },
+                                "fn": {
+                                  "type": "string",
+                                  "enum": [
+                                    "count",
+                                    "countDistinct",
+                                    "sum",
+                                    "avg",
+                                    "min",
+                                    "max"
+                                  ],
+                                  "description": "The aggregate."
+                                },
+                                "column": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The column it aggregates. Only `count` may leave it out, to count rows."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the aggregate is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "fn",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "One aggregate."
+                            }
+                          ],
+                          "description": "One column or aggregate a query returns."
+                        },
+                        "description": "What the query returns, in order."
+                      },
+                      "where": {
+                        "default": [],
+                        "description": "Filters, joined with AND.",
+                        "maxItems": 64,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "column": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "The column compared."
+                            },
+                            "op": {
+                              "type": "string",
+                              "enum": [
+                                "=",
+                                "<>",
+                                "<",
+                                "<=",
+                                ">",
+                                ">="
+                              ],
+                              "description": "The comparison."
+                            },
+                            "value": {
+                              "type": "object",
+                              "properties": {
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is compared against."
+                                }
+                              },
+                              "required": [
+                                "param"
+                              ],
+                              "additionalProperties": false,
+                              "description": "The parameter compared against."
+                            }
+                          },
+                          "required": [
+                            "column",
+                            "op",
+                            "value"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One filter. Filters are joined with AND."
+                        }
+                      },
+                      "groupBy": {
+                        "default": [],
+                        "description": "The columns rows are grouped on.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                          "description": "A column grouped on."
+                        }
+                      },
+                      "orderBy": {
+                        "default": [],
+                        "description": "How the rows are ordered.",
+                        "maxItems": 16,
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "by": {
+                              "type": "string",
+                              "maxLength": 64,
+                              "pattern": "^[a-z][a-zA-Z0-9]*$",
+                              "description": "A selected name: a column or an aggregate's `as`."
+                            },
+                            "direction": {
+                              "default": "asc",
+                              "description": "Ascending or descending. Ascending by default.",
+                              "type": "string",
+                              "enum": [
+                                "asc",
+                                "desc"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "by"
+                          ],
+                          "additionalProperties": false,
+                          "description": "One ordering key."
+                        }
+                      },
+                      "limit": {
+                        "description": "The most rows returned, up to 10000.",
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "select"
+                    ],
+                    "additionalProperties": false,
+                    "description": "The query as data, in the shape a saved query holds."
+                  },
+                  "parameters": {
+                    "default": {},
+                    "description": "The parameters it takes, by name.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                      "description": "The parameter's name: one camelCase word."
+                    },
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "string",
+                            "integer",
+                            "number",
+                            "boolean",
+                            "timestamp"
+                          ],
+                          "description": "The kind of value the parameter takes."
+                        },
+                        "description": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 500,
+                          "description": "What the value means, in a sentence. An agent reads it to choose one."
+                        },
+                        "bind": {
+                          "description": "Bind the value from the caller rather than the request body. Absent, the caller supplies it.",
+                          "type": "string",
+                          "enum": [
+                            "organization",
+                            "caller"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "type",
+                        "description"
+                      ],
+                      "additionalProperties": false,
+                      "description": "One parameter a saved query takes."
+                    }
+                  },
+                  "arguments": {
+                    "default": {},
+                    "description": "The arguments, by parameter name. A caller-bound parameter is left out: the caller fills it.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "description": "A declared parameter's name."
+                    },
+                    "additionalProperties": {
+                      "description": "The value."
+                    }
+                  },
+                  "agent": {
+                    "description": "The agent running it, when one is.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "additionalProperties": false,
+                "description": "An ad-hoc query, its parameters and the arguments to run it with."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "An ad-hoc query's rows, what the run cost, and the estimate it ran on.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "propertyNames": {
+                          "type": "string",
+                          "description": "A returned name."
+                        },
+                        "additionalProperties": {
+                          "description": "Its value."
+                        },
+                        "description": "One row."
+                      },
+                      "description": "The rows, keyed by the names the query returns."
+                    },
+                    "bytesScanned": {
+                      "type": "number",
+                      "description": "Bytes Basin read to answer, which is what it bills on."
+                    },
+                    "durationMs": {
+                      "type": "number",
+                      "description": "Wall time for the query, in milliseconds."
+                    },
+                    "requestId": {
+                      "type": "string",
+                      "description": "Basin's id for the query."
+                    },
+                    "estimate": {
+                      "type": "object",
+                      "properties": {
+                        "bytes": {
+                          "type": "number",
+                          "description": "Bytes the plan would scan, from EXPLAIN FORMAT JSON. Basin bills on bytes scanned."
+                        },
+                        "rowsEstimate": {
+                          "type": "number",
+                          "description": "Rows the plan estimates it would read."
+                        },
+                        "cap": {
+                          "type": "number",
+                          "description": "The most bytes an ad-hoc query may scan in this Worker."
+                        }
+                      },
+                      "required": [
+                        "bytes",
+                        "rowsEstimate",
+                        "cap"
+                      ],
+                      "description": "The estimate the query was let through on."
+                    }
+                  },
+                  "required": [
+                    "rows",
+                    "bytesScanned",
+                    "durationMs",
+                    "requestId",
+                    "estimate"
+                  ],
+                  "description": "An ad-hoc query's rows, what the run cost, and the estimate it ran on."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-power": "analytics:author",
+        "x-pithy-operation": "adhoc.run",
+        "x-pithy-tool": {
+          "effect": "writes"
+        }
       }
     },
     "/audit/events": {

@@ -100,7 +100,7 @@ A query Basin would refuse is refused before it is sent, and a table with a `ten
 | `lakehouse/invalid_row` | 400 | A row its Zod object refuses. Nothing was sent |
 | `lakehouse/query_refused` | 500 | A query the guard or Basin refuses, or one whose result passed the byte guard |
 | `lakehouse/not_synced` | 503 | An environment or table `pithy lakehouse sync` has not reached, or a write to a table whose Zod object changed after the last sync. Nothing was sent |
-| `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, or two tables whose stream bindings share one name |
+| `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, or two tables whose stream bindings share one name. With saved queries on: `queries` names a lakehouse the Worker does not declare or one without `queryRuns`, `organization` is not composed, or its role catalog does not declare `authorPower` |
 | `core/upstream_failed` | 502 | Basin failed, or refused the token: rotate `runtime` once lakehouse is composed |
 
 ## The versioning model
@@ -110,6 +110,78 @@ A Basin stream's schema cannot change, and a sink cannot write to a table it did
 Reads union every version, each projected to the current shape. A column an older version lacks reads as `NULL` there, and a predicate is applied inside every version's branch, so each one prunes. Nothing is backfilled, nothing is lost, and there is no downtime. The lockfile records every version per environment, so the Worker knows the union with no lookup: commit it, and redeploy after each sync that changes it.
 
 A Worker writes to the stream its binding names until it is redeployed. After a schema change, `pithy lakehouse sync --keep-superseded`, deploy, then `pithy lakehouse sync` again, and no row is sent to a stream already deleted. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the rest of the command.
+
+## Saved queries
+
+Name a query once, and call it again by that name: from your app, your dashboard, or an agent. A record holds the name, what the query is for, who saved it, the power a caller's role must hold to run it, the parameters it takes, and an optional ceiling on what one run may scan. The records live in D1, so saving one needs no deploy, and it is callable the moment it is saved.
+
+Turn it on by adding the run log to the lakehouse the queries read, and naming the power that authors them:
+
+```ts
+// apps/api/src/lakehouse.ts
+import { queryRuns } from "@pithy-sh/lakehouse/src/queries/runLog";
+
+export const analytics = defineLakehouse({ name: "analytics", tables: [pageViews, queryRuns] });
+```
+
+```ts
+// apps/api/pithy.config.ts
+// capabilities: [secrets(...), organization({ roles }), lakehouse({ lakehouses: [analytics], lock, queries: { lakehouse: "analytics", authorPower: "analytics:author" } }), …]
+```
+
+Bind `DB`, run `pithy lakehouse sync` for the run log and `pithy migrate` for `pithy_lakehouse_saved_queries`. Saved queries need `organization`: its role catalog must declare `authorPower` and every power a record names.
+
+A query is data, not SQL: one table, the columns and aggregates it returns, filters that compare a column with a declared parameter, and its grouping, order and limit.
+
+```sh
+curl -X POST https://api.example.com/lakehouse/queries -H 'content-type: application/json' -d '{
+  "name": "top-pages",
+  "purpose": "The ten most viewed pages of a site in a window.",
+  "power": "analytics:read",
+  "parameters": {
+    "tenantId": { "type": "string", "description": "The site.", "bind": "organization" },
+    "from": { "type": "timestamp", "description": "The window'"'"'s first instant." },
+    "to": { "type": "timestamp", "description": "The instant after the window." }
+  },
+  "query": {
+    "from": "pageViews",
+    "select": [{ "kind": "column", "column": "page" }, { "kind": "aggregate", "fn": "count", "as": "views" }],
+    "where": [
+      { "column": "tenantId", "op": "=", "value": { "param": "tenantId" } },
+      { "column": "occurredAt", "op": ">=", "value": { "param": "from" } },
+      { "column": "occurredAt", "op": "<", "value": { "param": "to" } }
+    ],
+    "groupBy": ["page"],
+    "orderBy": [{ "by": "views", "direction": "desc" }],
+    "limit": 10
+  }
+}'
+```
+
+Run it with the arguments in a `POST` body, never a URL:
+
+```sh
+curl -X POST https://api.example.com/lakehouse/queries/top-pages/run -H 'content-type: application/json' \
+  -d '{ "arguments": { "from": "2026-11-01T00:00:00Z", "to": "2026-11-02T00:00:00Z" } }'
+```
+
+- **A record names a power, never a role.** A power the role catalog does not declare is refused at save with `lakehouse/undeclared_power`. Running takes the record's power; saving, changing, deleting and the ad-hoc path take `authorPower`. A caller who could neither run nor author a query gets the 404 a missing one gets.
+- **Arguments are validated, then inlined as escaped literals** by kysely-basin's literal encoder. Basin SQL takes no bind parameters, so a value is written into the query, quotes doubled, and never interpolated.
+- **A caller-bound parameter is filled from the caller**: `bind: "organization"` with the organization the request acts for, `bind: "caller"` with the signed-in person, even when the request names an agent acting for them. Only an agent principal that acts for no one, from code in the Worker, binds its own id. A body that sets one is refused with `lakehouse/invalid_arguments`. The guard proves a tenant filter exists; the binding proves it is the caller's.
+- **A guarded table is guarded here too.** A query on a table with a `tenantField` is refused at save unless it filters the tenant with `=` and bounds the time from both sides, each on a parameter.
+- **Every run appends one row to the run log**, `queryRuns`, through the lakehouse's own insert path: the query, the caller, bytes scanned, duration and outcome. A run writes nothing to D1. A row the log refuses is written to the Worker's log instead, and the run's answer still goes back. `GET /lakehouse/queries/:name/stats` reads a record's run count and bytes from the log, which, like any table, shows a run about two minutes after it.
+- **The ad-hoc path estimates before it runs.** `POST /lakehouse/adhoc/run` takes an unsaved query, reads `EXPLAIN FORMAT JSON`'s scan nodes for `bytes` and `rows_estimate`, which scans nothing, and refuses above `maxAdHocBytes` (one GiB by default) with `lakehouse/over_cap`. `POST /lakehouse/adhoc/estimate` returns the estimate alone. A record's `maxBytesScanned` holds its runs to a ceiling the same way.
+- **Authoring and running are distinct audit actions**, written when `audit` is composed: `lakehouse/query_saved`, `query_updated` and `query_deleted`, then `lakehouse/query_run` and `lakehouse/adhoc_run`, the ad-hoc row carrying its statement.
+- **A creator may be an agent.** A signed-in person's request may name the agent acting for them as `agent: { id }`, recorded as the principal with the person beside it. It is the person's claim: it names who acted and grants nothing the person's role does not. Code in the Worker calls `createSavedQueries` from `@pithy-sh/lakehouse/src/queries/registry` with an agent principal of its own, and is held to the same checks.
+
+| Code | Status | When |
+|---|---|---|
+| `lakehouse/query_not_found` | 404 | No saved query has the name, or the caller may neither run nor author it |
+| `lakehouse/query_name_taken` | 409 | A saved query already has the name |
+| `lakehouse/undeclared_power` | 400 | A record names a power the role catalog does not declare |
+| `lakehouse/invalid_query` | 400 | A query names a table, column or parameter the lakehouse does not have, or the guard refuses it |
+| `lakehouse/invalid_arguments` | 400 | Arguments the parameters refuse, or a value for a caller-bound one |
+| `lakehouse/over_cap` | 400 | The estimate is above the ad-hoc cap or the record's ceiling. Nothing ran |
 
 ## Tokens
 

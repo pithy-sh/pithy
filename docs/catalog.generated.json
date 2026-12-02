@@ -1920,12 +1920,28 @@
       "remedy": "Fix the call"
     },
     {
+      "code": "lakehouse/invalid_arguments",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
       "code": "lakehouse/invalid_config",
       "status": 500,
       "exitClass": "failed",
       "exit": 1,
       "retryable": false,
       "remedy": "Read the error"
+    },
+    {
+      "code": "lakehouse/invalid_query",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
     },
     {
       "code": "lakehouse/invalid_row",
@@ -1944,12 +1960,44 @@
       "remedy": "Run the `fix` command"
     },
     {
+      "code": "lakehouse/over_cap",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
+      "code": "lakehouse/query_name_taken",
+      "status": 409,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
+      "code": "lakehouse/query_not_found",
+      "status": 404,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
       "code": "lakehouse/query_refused",
       "status": 500,
       "exitClass": "failed",
       "exit": 1,
       "retryable": false,
       "remedy": "Read the error"
+    },
+    {
+      "code": "lakehouse/undeclared_power",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
     },
     {
       "code": "leaderboard/board_immutable",

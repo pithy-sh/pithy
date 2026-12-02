@@ -94,3 +94,105 @@ export class LakehouseInvalidConfigError extends PithyError {
     );
   }
 }
+
+/** No saved query has this name. */
+export class LakehouseQueryNotFoundError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/query_not_found",
+        status: 404,
+        message: args.message ?? "No saved query has that name.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** A saved query already holds this name. A name is the query's address, so it is never shared. */
+export class LakehouseQueryNameTakenError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/query_name_taken",
+        status: 409,
+        message: args.message ?? "A saved query already has that name.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** A saved query names a power the role catalog does not declare, so no role could ever hold it. */
+export class LakehouseUndeclaredPowerError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/undeclared_power",
+        status: 400,
+        message: args.message ?? "That power is not declared.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** A query that names a table, column or parameter the lakehouse does not have, or that the guard refuses. */
+export class LakehouseInvalidQueryError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/invalid_query",
+        status: 400,
+        message: args.message ?? "That query cannot run on this lakehouse.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** Arguments a query's declared parameters refuse, or a value for a parameter the caller binds. */
+export class LakehouseInvalidArgumentsError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/invalid_arguments",
+        status: 400,
+        message: args.message ?? "Those arguments do not fit the query's parameters.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** A query whose estimated scan is above its cap. Nothing ran and nothing was billed. */
+export class LakehouseOverCapError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/over_cap",
+        status: 400,
+        message: args.message ?? "That query would scan more than its cap allows. Nothing ran.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}

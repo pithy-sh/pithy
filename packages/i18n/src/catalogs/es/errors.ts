@@ -255,6 +255,12 @@ export const esErrors: MessageCatalog = {
   "lakehouse/query_refused": "Esa consulta no se puede ejecutar.",
   "lakehouse/not_synced": "Los datos analíticos aún no están disponibles.",
   "lakehouse/invalid_config": "La configuración de datos analíticos no es válida.",
+  "lakehouse/query_not_found": "No hay ninguna consulta guardada con ese nombre.",
+  "lakehouse/query_name_taken": "Ya hay una consulta guardada con ese nombre.",
+  "lakehouse/undeclared_power": "Ese permiso no está declarado.",
+  "lakehouse/invalid_query": "Esa consulta no se puede ejecutar en estos datos.",
+  "lakehouse/invalid_arguments": "Esos argumentos no encajan con los parámetros de la consulta.",
+  "lakehouse/over_cap": "Esa consulta leería más de lo que permite su límite. No se ejecutó nada.",
 
   // Testers.
   "testers/cohort_not_found": "Ese grupo de pruebas no existe.",
