@@ -64,12 +64,15 @@ const SWEEP = `import.meta.${"glob("}`;
  *
  * The rest are core's own. `worker-safety` pins its module count; `retryClassification` (#338) pins its
  * entrypoints in both directions; `wire` pins the closure walk's map; `boundary` pins its three
- * surfaces exactly and proves its pattern can match.
+ * surfaces exactly and proves its pattern can match. `basin`'s `workerSafety` is modeled on core's: it
+ * pins its module counts on both sides of the Node-only line and proves it finds the DuckDB imports it
+ * guards against.
  */
 const GUARDED = [
   "artifacts/src/schema-descriptions.test.ts",
   "audit/src/schema-descriptions.test.ts",
   "auth/src/schema-descriptions.test.ts",
+  "basin/src/workerSafety.test.ts",
   "cloudflare/src/schema-descriptions.test.ts",
   "consent/src/schema-descriptions.test.ts",
   "core/src/controlPlane/wire.test.ts",

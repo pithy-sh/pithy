@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import {
+  type DuckDBConnection,
+  DuckDBInstance,
+  type DuckDBPreparedStatement,
+  DuckDBTimestampValue,
+  type DuckDBType,
+  type DuckDBValue,
+  StatementType,
+} from "@duckdb/node-api";
+import { tokenize } from "kysely-basin/src/guard/tokens";
+import type { StreamField } from "../pipelines/client";
+import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, timestampLiteral } from "./columns";
+import { engineFailure, QueryRefused } from "./failure";
+
+/** A version's table: where its rows go, and the stream schema they are held to. */
+export interface StoredTable {
+  readonly namespace: string;
+  readonly table: string;
+  readonly fields: readonly StreamField[];
+}
+
+/** One result column, as DuckDB typed it. */
+export interface StoreColumn {
+  readonly name: string;
+  readonly type: DuckDBType;
+}
+
+/** What a read returned, with DuckDB's own values. */
+export interface StoreRead {
+  readonly columns: readonly StoreColumn[];
+  readonly rows: readonly Readonly<Record<string, DuckDBValue>>[];
+}
+
+/** What an append did. */
+export interface StoreAppend {
+  readonly appended: number;
+  /** Rows the stream schema refused. Basin accepts them at ingest and drops them later, as this does. */
+  readonly dropped: number;
+}
+
+const READS = new Set<StatementType>([StatementType.SELECT, StatementType.EXPLAIN]);
+
+/** Words a read starts with. Anything else is refused before DuckDB binds it to a table. */
+const READ_STARTS = new Set(["SELECT", "WITH", "EXPLAIN", "FROM", "VALUES", "TABLE", "SHOW", "DESCRIBE", "("]);
+
+function refuse(message: string): never {
+  throw new QueryRefused({ status: 400, code: 40003, message: `invalid SQL: ${message}` });
+}
+
+function startsAsRead(sql: string): boolean {
+  return READ_STARTS.has(tokenize(sql)[0]?.upper ?? "");
+}
+
+function bindAll(statement: DuckDBPreparedStatement, parameters: readonly unknown[]): void {
+  parameters.forEach((value, at) => {
+    const index = at + 1;
+    if (value === null || value === undefined) statement.bindNull(index);
+    else if (value instanceof Date)
+      statement.bindTimestamp(index, new DuckDBTimestampValue(BigInt(value.getTime()) * 1000n));
+    else if (typeof value === "bigint") statement.bindBigInt(index, value);
+    else if (typeof value === "number" && Number.isSafeInteger(value)) statement.bindBigInt(index, BigInt(value));
+    else if (typeof value === "number") statement.bindDouble(index, value);
+    else if (typeof value === "string") statement.bindVarchar(index, value);
+    else if (typeof value === "boolean") statement.bindBoolean(index, value);
+    else if (value instanceof Uint8Array) statement.bindBlob(index, value);
+    else
+      throw new QueryRefused({
+        status: 400,
+        code: 40004,
+        message: `invalid query: parameter ${index} is a ${typeof value}, which has no SQL type here.`,
+      });
+  });
+}
+
+/**
+ * Basin's tables, held in one DuckDB file.
+ *
+ * Each table is `namespace.table`, created with its first rows as a sink creates it, with the hidden
+ * `__ingest_ts` column every sink-created table carries. Reads are one statement and read-only, as Basin
+ * SQL takes them. Writes run one at a time.
+ */
+export class BasinStore {
+  readonly #instance: DuckDBInstance;
+  #writes: Promise<unknown> = Promise.resolve();
+
+  private constructor(instance: DuckDBInstance) {
+    this.#instance = instance;
+  }
+
+  /**
+   * Open the store at `file`, creating it when it is not there. Nothing is written beside it but DuckDB's
+   * own WAL, and nothing is read but its tables: a path in `FROM` is refused, as Basin reads tables only.
+   */
+  static async open(file: string): Promise<BasinStore> {
+    const instance = await DuckDBInstance.create(file, {
+      autoinstall_known_extensions: "false",
+      enable_external_access: "false",
+    });
+    return new BasinStore(instance);
+  }
+
+  async #with<T>(work: (connection: DuckDBConnection) => Promise<T>): Promise<T> {
+    const connection = await this.#instance.connect();
+    try {
+      return await work(connection);
+    } finally {
+      connection.closeSync();
+    }
+  }
+
+  #write<T>(work: (connection: DuckDBConnection) => Promise<T>): Promise<T> {
+    const next = this.#writes.then(() => this.#with(work));
+    this.#writes = next.catch(() => undefined);
+    return next;
+  }
+
+  /**
+   * Run one read-only statement, refusing anything else as Basin does: a second statement, or a statement
+   * that is not a query. A table or namespace that is not there is refused as Basin's 404.
+   */
+  async read(sql: string, parameters: readonly unknown[] = []): Promise<StoreRead> {
+    return this.#with(async (connection) => {
+      try {
+        const extracted = await connection.extractStatements(sql);
+        if (extracted.count !== 1) refuse(`expected a single SQL statement, got ${extracted.count} instead`);
+        if (!startsAsRead(sql)) refuse("only read-only queries are allowed");
+        const statement = await extracted.prepare(0);
+        if (!READS.has(statement.statementType)) refuse("only read-only queries are allowed");
+        bindAll(statement, parameters);
+        const reader = await statement.runAndReadAll();
+        const types = reader.columnTypes();
+        return {
+          columns: reader.columnNames().map((name, index) => ({ name, type: types[index] as DuckDBType })),
+          rows: reader.getRowObjects(),
+        };
+      } catch (error) {
+        throw new QueryRefused(engineFailure(error, sql));
+      }
+    });
+  }
+
+  /**
+   * Append records to a version's table, creating it with the first rows that fit. A record the stream
+   * schema refuses is dropped, as Basin drops it after ingest.
+   */
+  async append(target: StoredTable, records: readonly unknown[], ingestedAt: Date): Promise<StoreAppend> {
+    const ingest = timestampLiteral(ingestedAt.getTime()) as string;
+    const rows: string[] = [];
+    for (const record of records) {
+      const literals = rowLiterals(target.fields, record);
+      if (literals !== undefined) rows.push(`(${[ingest, ...literals].join(", ")})`);
+    }
+    const dropped = records.length - rows.length;
+    if (rows.length === 0) return { appended: 0, dropped };
+    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name)].map(quoteIdentifier).join(", ");
+    const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
+    await this.#write(async (connection) => {
+      for (const statement of createTableSql(target.namespace, target.table, target.fields))
+        await connection.run(statement);
+      await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
+    });
+    return { appended: rows.length, dropped };
+  }
+
+  /** Create a namespace with no table in it yet, as `sync()` leaves one on Basin before the first rows land. */
+  async createNamespace(namespace: string): Promise<void> {
+    await this.#write((connection) => connection.run(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(namespace)}`));
+  }
+
+  /** Whether a version's table exists, which it does once rows have landed in it. */
+  async hasTable(namespace: string, table: string): Promise<boolean> {
+    return this.#with(async (connection) => {
+      const reader = await connection.runAndReadAll(
+        "SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2",
+        [namespace, table],
+      );
+      return Number(reader.getRowObjects()[0]?.n ?? 0) > 0;
+    });
+  }
+
+  /** Close the file. The store answers nothing after. */
+  close(): void {
+    this.#instance.closeSync();
+  }
+}

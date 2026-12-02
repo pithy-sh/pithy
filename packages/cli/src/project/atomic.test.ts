@@ -756,6 +756,10 @@ describe("the gate on the gate", () => {
       "packages/basin/src/bin/main.ts",
       "`basin sync` writes the version manifest through a temp file and a rename. The package stands alone, so it cannot import writeFileAtomic.",
     ],
+    [
+      "packages/basin/src/emulator/emulator.ts",
+      "The local Basin writes its version manifest through a `.pending` file and a rename. The package stands alone, so it cannot import writeFileAtomic.",
+    ],
     ["packages/cli/src/project/atomic.ts", "This module. It is the one that is allowed to."],
     ["packages/cli/src/project/scaffold.ts", "Moves scaffolded template files into place after the copy."],
     ["packages/cli/src/project/workerCommand.ts", "`worker rename` moves a directory. Not a file write."],

@@ -41,7 +41,8 @@
     "build": "tsdown && tsc -p tsconfig.build.json && bun ../../tooling/build/src/stampDeclarations.ts",
     "typecheck": "bun check -p tsconfig.json",
     "test": "vitest run",
-    "test:node": "vitest run",
+    "test:node": "vitest run --project=node",
+    "test:workers": "vitest run --project=workers",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "clean": "rm -rf dist .turbo",
     "reset": "bun run clean && rm -rf node_modules"
@@ -50,14 +51,27 @@
     "kysely-basin": "^0.1.0"
   },
   "peerDependencies": {
+    "@duckdb/node-api": "^1.5.6-r.2",
     "kysely": "^0.29.0",
+    "kysely-duckdb": "^0.4.0",
     "zod": "^4.0.16"
   },
+  "peerDependenciesMeta": {
+    "@duckdb/node-api": {
+      "optional": true
+    },
+    "kysely-duckdb": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.4.2",
+    "@duckdb/node-api": "1.5.6-r.2",
     "@pithy-sh/tsconfig": "workspace:*",
     "@types/node": "^22.15.0",
     "@vitest/coverage-v8": "^4.1.0",
     "kysely": "^0.29.0",
+    "kysely-duckdb": "^0.4.0",
     "tsdown": "^0.23.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.0",

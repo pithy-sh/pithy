@@ -78,12 +78,15 @@ describe("@pithy-sh/basin stands alone", () => {
     expect([...graph].filter((name) => name.startsWith("@pithy-sh/"))).toEqual([]);
   });
 
-  it("imports only kysely, kysely-basin, zod, its own modules, and node built-ins in the bin", () => {
+  it("imports only kysely, kysely-basin, zod and its own modules, plus node built-ins and DuckDB in the bin and the emulator", () => {
     const offenders = shipped.flatMap((file) =>
       specifiers(readFileSync(file, "utf8"))
         .filter((specifier) => {
           if (specifier.startsWith(".")) return false;
-          if (specifier.startsWith("node:")) return !relative(SRC, file).startsWith("bin");
+          const nodeOnly = ["bin", "emulator"].some((dir) => relative(SRC, file).startsWith(dir));
+          if (specifier.startsWith("node:")) return !nodeOnly;
+          if (["@duckdb/node-api", "kysely-duckdb"].includes(specifier))
+            return !relative(SRC, file).startsWith("emulator");
           return !["kysely", "kysely-basin", "zod"].includes(packageName(specifier));
         })
         .map((specifier) => `${relative(PACKAGE, file)} imports ${specifier}`),
@@ -94,8 +97,28 @@ describe("@pithy-sh/basin stands alone", () => {
   it("declares zod and kysely as peers, never as dependencies, and kysely-basin as its one dependency", () => {
     const manifest = manifestOf(PACKAGE) as Manifest & { devDependencies?: Record<string, string> };
     expect(Object.keys(manifest.dependencies ?? {})).toEqual(["kysely-basin"]);
-    expect(Object.keys(manifest.peerDependencies ?? {}).sort()).toEqual(["kysely", "zod"]);
+    expect(Object.keys(manifest.peerDependencies ?? {}).sort()).toEqual([
+      "@duckdb/node-api",
+      "kysely",
+      "kysely-duckdb",
+      "zod",
+    ]);
     expect(manifest.devDependencies?.zod).toBeDefined();
     expect(manifest.devDependencies?.kysely).toBeDefined();
+  });
+
+  it("declares DuckDB as optional peers, so a Worker install never downloads the native engine", () => {
+    const manifest = manifestOf(PACKAGE) as Manifest & {
+      peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+      devDependencies?: Record<string, string>;
+    };
+    for (const name of ["@duckdb/node-api", "kysely-duckdb"]) {
+      expect(manifest.peerDependenciesMeta?.[name]?.optional).toBe(true);
+      expect(manifest.devDependencies?.[name]).toBeDefined();
+    }
+    const required = Object.keys(manifest.peerDependencies ?? {}).filter(
+      (name) => manifest.peerDependenciesMeta?.[name]?.optional !== true,
+    );
+    expect(required.sort()).toEqual(["kysely", "zod"]);
   });
 });
