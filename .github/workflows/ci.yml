@@ -601,7 +601,9 @@ jobs:
   # it, and the `Tests` job only ever runs the one `bun.lock` holds. So this job runs both packages' typecheck
   # and suites twice: with every peer at the floor its range declares, and with every peer at the top of its
   # range. Both packages take the same `kysely` in each leg, since `@pithy-sh/basin` runs `kysely-basin` on
-  # its own copy. Nothing is committed from here.
+  # its own copy. `@pithy-sh/basin`'s suite holds its local Basin too: the DuckDB emulator, its guard and
+  # helper parity tests, and the vitest workers example, so the emulator is proven at both ends as well.
+  # Nothing is committed from here.
   peer-ranges:
     name: Peer ranges (${{ matrix.bound }})
     needs: plan

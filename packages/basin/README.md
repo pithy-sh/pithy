@@ -273,6 +273,113 @@ const titles = await loadTitles(top.map((row) => row.page)); // D1, KV, your CMS
 const report = top.map((row) => ({ ...row, title: titles.get(row.page) ?? row.page }));
 ```
 
+### H. The emulator under vitest workers
+
+Insert, then query, from inside workerd, against a local Basin the run starts. The whole setup is below, under [A local Basin](#a-local-basin). The test:
+
+```ts
+// src/pageViews.workers.test.ts
+import { describe, expect, inject, it } from "vitest";
+import { createBasin } from "@pithy-sh/basin/src/basin";
+import { pageViews } from "./tables";
+
+describe("page views", () => {
+  it("counts views per page", async () => {
+    const { sql, versions } = inject("basin");
+    const basin = createBasin({ tables: [pageViews], versions, sql, ingest: { token: sql.token } });
+    const now = new Date();
+    const row = { tenantId: "acme", sessionId: "s1", pageType: "docs", referrerHost: null, utmSource: null, occurredAt: now };
+
+    await basin.insert("pageViews", [{ ...row, page: "/pricing" }, { ...row, page: "/pricing" }, { ...row, page: "/docs" }]);
+
+    const rows = await basin.db
+      .selectFrom("pageViews")
+      .select(["page", (eb) => eb.fn.countAll<number>().as("views")])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", new Date(now.getTime() - 60_000))
+      .where("occurredAt", "<", new Date(now.getTime() + 60_000))
+      .groupBy("page")
+      .orderBy("views", "desc")
+      .execute();
+    expect(rows).toEqual([{ page: "/pricing", views: 2 }, { page: "/docs", views: 1 }]);
+  });
+});
+```
+
+## A local Basin
+
+`@pithy-sh/basin` ships a local Basin on DuckDB, so Basin code is tested without the real service: no account, no bill, no two-minute wait for a row to land. It speaks Basin SQL's REST contract, and an ingest route stands in for a stream's HTTP endpoint. The client is the same one production runs, pointed at it.
+
+DuckDB is a native module and workerd loads none, so the emulator runs in Node, beside the Worker, never inside it. No module a Worker imports reaches DuckDB. It needs Node 22.12 or later and two more packages, both optional peers, so a Worker that never runs it never downloads the engine:
+
+```sh
+npm install -D @duckdb/node-api@1.5.6-r.2 kysely-duckdb @cloudflare/vitest-plugin
+```
+
+### Under vitest workers
+
+Start it in a `globalSetup`, which runs in Node, and hand the Worker tests its address. No Pithy package beyond `@pithy-sh/basin` is needed.
+
+```ts
+// test/basinSetup.ts
+import type { TestProject } from "vitest/node";
+import { type EmulatorSqlOptions, startBasinEmulator } from "@pithy-sh/basin/src/emulator/emulator";
+import type { VersionManifest } from "@pithy-sh/basin/src/versions/manifest";
+import { pageViews } from "../src/tables";
+
+declare module "vitest" {
+  export interface ProvidedContext {
+    basin: { sql: EmulatorSqlOptions; versions: VersionManifest };
+  }
+}
+
+export default async function setup(project: TestProject) {
+  const emulator = await startBasinEmulator({ ephemeral: true });
+  const versions = await emulator.sync([pageViews]);
+  project.provide("basin", { sql: emulator.sql, versions });
+  return () => emulator.close();
+}
+```
+
+```ts
+// vitest.config.ts
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [cloudflareTest({ miniflare: { compatibilityDate: "2026-06-01", compatibilityFlags: ["nodejs_compat"] } })],
+  test: { globalSetup: ["./test/basinSetup.ts"] },
+});
+```
+
+The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accountId, bucket, token, endpoint }`, which `createBasin({ sql })` takes as it is, and `token` is also the ingest token. `insert()` posts to the newest version's endpoint in `versions`, which is the emulator.
+
+### Where it keeps its state
+
+| Given | Files go in |
+|---|---|
+| nothing | `<projectRoot>/.wrangler/state/v3/basin/`, beside wrangler's `v3/d1` |
+| `persistTo` | `<persistTo>/v3/basin/`: pass the directory you pass wrangler's `--persist-to` |
+| `path` | that directory, over both |
+| `ephemeral: true` | a fresh temporary directory, removed by `close()` |
+
+`projectRoot` defaults to the working directory, and a relative `persistTo` or `path` is read from it. A project's local Basin then sits with its local D1, ignored, cleared and kept by the same rules. Each bucket is one DuckDB file, `<bucket>.duckdb`, with its version manifest beside it in `<bucket>.versions.json`, so versions and rows survive a restart. Nothing is written anywhere else.
+
+### What it does
+
+- `sync(tables)` versions tables as `sync()` does on Basin: the schema hash names the table, a change mints a version and the old one keeps its table, and an old version that never received a row is dropped. Reads union every version.
+- `sync(tables)` creates each table's namespace. A version's table appears with its first rows, as a sink creates it, with the hidden `__ingest_ts` column. Until then a query on it answers Basin's 404 `iceberg table not found`, and the client leaves that version out, as it does on Basin.
+- Rows are queryable the moment they are committed. On Basin, at the 60-second roll `sync()` sets by default, that took 95 to 130 seconds when measured.
+- A row the stream schema refuses is accepted and dropped, as Basin drops it. `insert()` validates first, so this reaches only raw ingest.
+- Tables carry the same `namespace.table_name` as on Basin.
+- The SQL route runs `kysely-basin`'s syntax guard on every query and runs one read-only statement, refusing the rest with Basin's status, code and `invalid SQL:` or `invalid query:` prefix. `TABLESAMPLE`, which Basin accepts and ignores, is refused here as the guard refuses it. `NOT IN (subquery)` runs against a column some synced table requires, as `createBasin` declares those columns non-nullable.
+- It reads its own tables and nothing else: a file path in `FROM`, quoted either way, is refused, as Basin reads tables only.
+- Every request must carry the emulator's bearer token, and it listens on `127.0.0.1` only.
+- `stream(table)` is a stand-in for a Worker's stream binding, for tests that run in Node: pass it as `ingest: { bindings: { pageViews: emulator.stream("pageViews") } }`.
+- `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
+
+It is not Iceberg. There are no data files, no snapshots and no partitions, `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
+
 ## The clients
 
 Each is plain `fetch`, injectable for tests, with every response parsed by Zod. Every failure is a `BasinError`, except a request you abort through its `signal`, which rethrows the abort.

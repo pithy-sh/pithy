@@ -1165,6 +1165,10 @@ describe("the gate on the gate", () => {
       probes: "existsSync",
       why: "`basin sync` asks whether the version manifest the person named is there yet, and reads it when it is. Following is right: a manifest reached through a link is still theirs. The write that follows goes to a `.tmp` beside it and is renamed over the path, so it replaces a link rather than writing through one.",
     },
+    "basin/src/emulator/emulator.ts": {
+      probes: "existsSync",
+      why: "The local Basin asks whether its version manifest is in its state directory yet, and reads it when it is. Following is right: a state directory reached through a link is still the project's. The write that follows goes to a `.pending` file beside it and is renamed over the path, so it replaces a link rather than writing through one.",
+    },
     "cli/src/project/config.ts": {
       probes: "access",
       why: "Asks whether a pithy.config.ts is there, and then only imports it — following is right, since a config reached through a linked checkout is still that project's config. It writes to one other path: a `.pithy.reload.<uuid>.ts` copy beside it, carrying a name nothing can already hold and that no probe here answered about. The sweep that deletes those copies again asks with `lstat` and unlinks a regular file only, so a link wearing the name is neither aged on its target's clock nor removed.",
@@ -1318,6 +1322,8 @@ describe("the gate on the gate", () => {
    * of a name. That is the shape the next producer will take unless this is here.
    */
   const REMOVES_ON_PURPOSE: Record<string, string> = {
+    "basin/src/emulator/emulator.ts":
+      "`close()` removes the throwaway directory an ephemeral local Basin ran in, on the path `mkdtemp` under `os.tmpdir()` handed back at start — never a path anyone named and never one inside a project. The directory is the emulator's own and must leave nothing behind.",
     "cli/src/ci/distTypes.ts":
       "Clears the scratch program it is about to write, under `os.tmpdir()` on a path derived from a hash of the checkout root — never a path an adopter named and never one inside a project. `writeProgram` recreates the directory on the next line, so the delete is the first half of one write.",
     "cli/src/project/deploy.ts":
