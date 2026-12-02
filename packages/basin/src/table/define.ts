@@ -56,6 +56,42 @@ export type VariantTables<Name extends string, S extends TableSchema> = S extend
     }
   : Record<never, never>;
 
+/** The deduped virtual tables of a table with a dedupe key: `<table>Deduped`, and `<variant><Table>Deduped` per variant. */
+export type DedupedTables<Name extends string, S extends TableSchema, Deduped extends boolean> = Deduped extends true
+  ? Record<`${Name}Deduped`, RowOf<S>> & {
+      [K in keyof VariantTables<Name, S> as K extends string ? `${K}Deduped` : never]: VariantTables<Name, S>[K];
+    }
+  : Record<never, never>;
+
+type FieldName<S extends TableSchema> = KeysOfUnion<z.output<S>> & string;
+
+/**
+ * Reads keep the newest row per key. A row that changes, such as a session aggregate re-closed by a late
+ * event, is written again in full, and every read sees only its latest copy.
+ */
+export interface LatestWinsOptions<S extends TableSchema> {
+  /** The field, or fields, that name one logical row. Non-nullable. A table's tenant field is part of it, leading it when not named. */
+  readonly key: FieldName<S> | readonly FieldName<S>[];
+  /** The field that orders a key's copies: the highest wins. Non-nullable. */
+  readonly orderBy: FieldName<S>;
+  /**
+   * A non-nullable `z.date()` field every copy of a key holds the same value in, such as a session's
+   * start. Only a bound on it is pushed into each version's branch. Without one, a read scans every version.
+   */
+  readonly fixedPerKey?: FieldName<S>;
+}
+
+/**
+ * A deterministic event id, or a tuple, on an append table. Reads of `<table>Deduped` keep one row per
+ * key, so a retried write counts once.
+ */
+export interface DedupeOptions<S extends TableSchema> {
+  /** The field, or fields, a retry repeats exactly. Non-nullable. A table's tenant field is part of it, leading it when not named. */
+  readonly key: FieldName<S> | readonly FieldName<S>[];
+  /** A non-nullable `z.date()` field every copy of a key holds the same value in. As for latest wins. */
+  readonly fixedPerKey?: FieldName<S>;
+}
+
 /** How {@link defineTable} is called. */
 export interface TableOptions<Name extends string, S extends TableSchema> {
   /** The table's camelCase name in queries. `pageViews` is the table `page_views`. */
@@ -73,6 +109,23 @@ export interface TableOptions<Name extends string, S extends TableSchema> {
   /** A field every query must filter with `=`, such as a tenant id. Refused before sending when missing. */
   readonly tenantField?: KeysOfUnion<z.output<S>> & string;
   readonly maintenance?: TableMaintenance;
+  /** Reads keep the newest row per key. Not with `dedupe`. */
+  readonly latestWins?: LatestWinsOptions<S>;
+  /** Reads of `<table>Deduped` keep one row per key. Not with `latestWins`. */
+  readonly dedupe?: DedupeOptions<S>;
+}
+
+/** A latest-wins table's window, by column. */
+export interface LatestWins {
+  readonly key: readonly string[];
+  readonly orderColumn: string;
+  readonly fixedColumn: string | undefined;
+}
+
+/** A dedupe key, by column. */
+export interface Dedupe {
+  readonly key: readonly string[];
+  readonly fixedColumn: string | undefined;
 }
 
 /** One column of a table's current shape. */
@@ -96,7 +149,11 @@ export interface Variant {
 }
 
 /** A defined table. Pass it to `sync()` and `createBasin()`. */
-export interface Table<Name extends string = string, S extends TableSchema = TableSchema> {
+export interface Table<
+  Name extends string = string,
+  S extends TableSchema = TableSchema,
+  Deduped extends boolean = boolean,
+> {
   readonly kind: "basin-table";
   readonly name: Name;
   /** The snake_case logical name, before the version hash. */
@@ -111,6 +168,10 @@ export interface Table<Name extends string = string, S extends TableSchema = Tab
   readonly maxLateness: number;
   readonly clockSkew: number;
   readonly maintenance: TableMaintenance | undefined;
+  /** Reads keep the newest row per key. */
+  readonly latestWins: LatestWins | undefined;
+  /** Reads of the deduped virtual tables keep one row per key. */
+  readonly dedupe: Dedupe | undefined;
   /** The discriminator column and variants of a union table. */
   readonly discriminator:
     | { readonly field: string; readonly column: string; readonly variants: readonly Variant[] }
@@ -119,6 +180,8 @@ export interface Table<Name extends string = string, S extends TableSchema = Tab
   readonly row?: RowOf<S>;
   /** Type-only: the virtual variant tables. */
   readonly variantRows?: VariantTables<Name, S>;
+  /** Type-only: the deduped virtual tables. */
+  readonly dedupedRows?: DedupedTables<Name, S, Deduped>;
 }
 
 const NAMESPACE = /^[a-z][a-z0-9_]*$/;
@@ -180,6 +243,71 @@ function checkMaintenance(name: string, maintenance: TableMaintenance | undefine
 }
 
 /**
+ * The columns a window option names, each a field of every variant, non-nullable and scalar. A
+ * fixed-per-key field must also be a `z.date()`.
+ */
+function windowColumns(
+  name: string,
+  option: string,
+  fields: readonly string[],
+  shapes: readonly Readonly<Record<string, z.ZodType>>[],
+  timestamp = false,
+): string[] {
+  if (fields.length === 0) throw new BasinError("invalid_table", `${name}: ${option} names no field.`);
+  return fields.map((field) => {
+    const schemas = shapes.map((shape) => shape[field]);
+    if (schemas.every((schema) => schema === undefined))
+      throw new BasinError("invalid_table", `${name}: ${option} "${field}" is not a field.`);
+    if (schemas.some((schema) => schema === undefined))
+      throw new BasinError("invalid_table", `${name}: ${option} "${field}" is not a field of every variant.`);
+    for (const schema of schemas as z.ZodType[]) {
+      const mapped = mapField(schema, `${name}.${field}`);
+      if (timestamp && (mapped.type.type !== "timestamp" || mapped.nullable))
+        throw new BasinError("invalid_table", `${name}.${field} must be a non-nullable z.date() to be fixed per key.`);
+      if (mapped.nullable)
+        throw new BasinError("invalid_table", `${name}.${field} is nullable. A key or an ordering field cannot be.`);
+      const kind = mapped.type.type;
+      if (kind === "list" || kind === "struct" || kind === "json" || kind === "binary")
+        throw new BasinError("invalid_table", `${name}.${field} is a ${kind}. A key or an ordering field is a scalar.`);
+    }
+    return toSnakeCase(field);
+  });
+}
+
+function asList(value: string | readonly string[]): readonly string[] {
+  return typeof value === "string" ? [value] : value;
+}
+
+function windowOptions(
+  name: string,
+  options: { readonly latestWins?: LatestWinsOptions<TableSchema>; readonly dedupe?: DedupeOptions<TableSchema> },
+  shapes: readonly Readonly<Record<string, z.ZodType>>[],
+): { latestWins: LatestWins | undefined; dedupe: Dedupe | undefined } {
+  const { latestWins, dedupe } = options;
+  if (latestWins !== undefined && dedupe !== undefined)
+    throw new BasinError("invalid_table", `${name}: a table takes latestWins or dedupe, not both.`);
+  const fixed = (option: string, field: string | undefined) =>
+    field === undefined ? undefined : windowColumns(name, option, [field], shapes, true)[0];
+  return {
+    latestWins:
+      latestWins === undefined
+        ? undefined
+        : {
+            key: windowColumns(name, "latestWins.key", asList(latestWins.key), shapes),
+            orderColumn: windowColumns(name, "latestWins.orderBy", [latestWins.orderBy], shapes)[0] as string,
+            fixedColumn: fixed("latestWins.fixedPerKey", latestWins.fixedPerKey),
+          },
+    dedupe:
+      dedupe === undefined
+        ? undefined
+        : {
+            key: windowColumns(name, "dedupe.key", asList(dedupe.key), shapes),
+            fixedColumn: fixed("dedupe.fixedPerKey", dedupe.fixedPerKey),
+          },
+  };
+}
+
+/**
  * Define a Basin table from one Zod object, or from a discriminated union of them.
  *
  * The Zod object is the table: it maps to the stream schema, the Iceberg table the sink creates, the
@@ -191,10 +319,15 @@ function checkMaintenance(name: string, maintenance: TableMaintenance | undefine
  * A `z.discriminatedUnion` is one physical table holding the union of every variant's fields, each
  * nullable outside its own variant. Queries see the base table and one virtual table per variant,
  * named `<variant><Table>`: `click` in `events` is `clickEvents`.
+ *
+ * `latestWins` makes every read keep the newest row per key. `dedupe` adds `<table>Deduped`, and a
+ * `<variant><Table>Deduped` per variant, whose reads keep one row per key. Both are window reads.
  */
-export function defineTable<const Name extends string, S extends TableSchema>(
-  options: TableOptions<Name, S>,
-): Table<Name, S> {
+export function defineTable<
+  const Name extends string,
+  S extends TableSchema,
+  const D extends DedupeOptions<S> | undefined = undefined,
+>(options: TableOptions<Name, S> & { readonly dedupe?: D }): Table<Name, S, undefined extends D ? false : true> {
   const { name, namespace, schema } = options;
   if (!/^[a-z][a-zA-Z0-9]*$/.test(name))
     throw new BasinError("invalid_table", `"${name}" is not a camelCase table name.`);
@@ -275,6 +408,7 @@ export function defineTable<const Name extends string, S extends TableSchema>(
     throw new BasinError("invalid_table", `${name}: tenantField "${options.tenantField}" is not a field.`);
   }
   checkMaintenance(name, options.maintenance);
+  const windows = windowOptions(name, options as Parameters<typeof windowOptions>[1], shapes);
 
   return {
     kind: "basin-table",
@@ -289,6 +423,8 @@ export function defineTable<const Name extends string, S extends TableSchema>(
     maxLateness: duration(options.maxLateness, DEFAULT_MAX_LATENESS, "maxLateness", name),
     clockSkew: duration(options.clockSkew, DEFAULT_CLOCK_SKEW, "clockSkew", name),
     maintenance: options.maintenance,
+    latestWins: windows.latestWins,
+    dedupe: windows.dedupe,
     discriminator,
   };
 }

@@ -158,7 +158,7 @@ A `basin-catalog` sink always partitions `day(__ingest_ts)` and accepts no parti
 
 ## Reads
 
-`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then.
+`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then. A latest-wins or deduped read pushes less, as [Latest wins and dedupe keys](#latest-wins-and-dedupe-keys) says.
 
 Rows come back in the shape the Zod object holds: a `timestamp` is a `Date`, inside a list or a struct too, a struct's keys are camelCase, and a `json` value Basin returns as a string is parsed, its keys as written.
 
@@ -169,6 +169,21 @@ Values are inlined as escaped literals: Basin SQL refuses bind parameters. Every
 A sink partitions only on `__ingest_ts`, so a bound on a table's own time field prunes nothing by itself. Each table declares `maxLateness` (default one hour) and `clockSkew` (default five minutes). A query bounded on the time field from `from` to `to` also reads `__ingest_ts >= from - clockSkew` and `__ingest_ts < to + maxLateness`, in every version branch. A one-day query then scans that day's files, and the next day's only when `to + maxLateness` crosses midnight.
 
 `insert()` sends a row whose time trails now by more than `maxLateness`, and returns it in `late`. One that leads now by more than `clockSkew` is returned in `early`. Both are stored, and reached only by a query on `ingestTs` or one with no time bound.
+
+### Latest wins and dedupe keys
+
+Iceberg has no primary key, and a pipeline only appends. Two declarations make a table read as if it had one.
+
+- **`latestWins`** names a key, one field or a tuple, and an `orderBy` field. Every read of the table keeps the newest row per key: the highest `orderBy`, then the latest `__ingest_ts`. A row that changes, such as a session re-closed by a late event, is written again in full, and an aggregate counts each key once.
+- **`dedupe`** names a deterministic event id, or a tuple, on an append table. `<table>Deduped`, and `<variant><Table>Deduped` for each variant, read the same rows with one kept per key, the latest ingested. The table itself still reads every copy. Compaction keeps duplicates, so the read is where they go.
+
+A table takes one or the other. Key and `orderBy` fields are non-nullable scalars. On a table with a `tenantField`, the tenant is part of every key, leading it when the key does not name it, so a key is one per tenant: another tenant's row never wins yours and then drops out at your tenant filter.
+
+Both compile to `QUALIFY row_number() OVER (PARTITION BY <key> ORDER BY … DESC) = 1`, emitted once, over the `UNION ALL` of every version. A key can have an older copy in one version and a newer one in the next, and a `QUALIFY` inside each branch would keep both.
+
+So a branch takes only what cannot drop a key's newest copy. `fixedPerKey` names a non-nullable `z.date()` field every copy of a key holds the same value in, such as a session's start. A bound on it that reads no other column goes into each branch widened by `maxLateness` on both sides, with the `__ingest_ts` bound the widened bound implies. Every other filter, the variant's discriminator included, stays outside the `QUALIFY`, so it filters the newest rows. A filter that matches only a key's older copy returns nothing for that key. A table that declares no `fixedPerKey` pushes no bound into any branch, and its reads scan every version.
+
+Latest-wins and dedupe reads are window reads. Basin SQL may refuse a window function under its query budget with HTTP 400, so bound them on `fixedPerKey`.
 
 ## Examples
 
@@ -219,6 +234,71 @@ const [funnel] = await basin.db
 ```
 
 Keep `GROUP BY` and `HAVING` out of the subquery. Basin cannot plan a correlated `EXISTS` whose subquery has both a `GROUP BY`/`HAVING` and a non-equality correlation; either half alone runs.
+
+### C. Sessions where the latest row wins
+
+A session's aggregate is written when the visit closes, and written again when a late event re-closes it. Its start never changes, so it is the fixed-per-key field, and `maxLateness` covers how long after the start the last copy can land.
+
+```ts
+export const sessions = defineTable({
+  name: "sessions",
+  namespace: "analytics",
+  schema: Session, // tenantId, sessionId, startedAt, closedAt, pageViews, exitPage
+  timeField: "startedAt",
+  tenantField: "tenantId",
+  maxLateness: 2 * HOUR,
+  latestWins: { key: ["tenantId", "sessionId"], orderBy: "closedAt", fixedPerKey: "startedAt" },
+});
+
+const [day] = await basin.db
+  .selectFrom("sessions")
+  .select([(eb) => eb.fn.countAll<number>().as("visits"), (eb) => eb.fn.sum<number>("pageViews").as("views")])
+  .where("tenantId", "=", "acme")
+  .where("startedAt", ">=", from)
+  .where("startedAt", "<", to)
+  .execute();
+```
+
+Each visit counts once, at its newest copy.
+
+```sql
+select count(*) as "visits", sum("page_views") as "views" from (
+  select "sessions"."closed_at", … from (
+    select … from "analytics"."sessions__5e55…" as "sessions" where "sessions"."started_at" >= from - 2 hours and "sessions"."started_at" <= to + 2 hours and "sessions"."__ingest_ts" >= … and "sessions"."__ingest_ts" < …
+    union all
+    select … from "analytics"."sessions__7a01…" as "sessions" where …
+  ) as "sessions"
+  qualify row_number() over (partition by "sessions"."tenant_id", "sessions"."session_id" order by "sessions"."closed_at" desc, "sessions"."__ingest_ts" desc) = 1
+) as "sessions"
+where "tenant_id" = 'acme' and "started_at" >= … and "started_at" < …
+```
+
+### E. A retried insert, counted once
+
+The client gives each conversion an id and sends it again on a retry. Both copies are stored. The deduped read counts it once, per tenant: the window partitions by `tenantId`, then `eventId`.
+
+```ts
+export const conversions = defineTable({
+  name: "conversions",
+  namespace: "analytics",
+  schema: Conversion, // eventId, tenantId, sessionId, goal, revenue, occurredAt
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+  dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+});
+
+await basin.insert("conversions", [signup]);
+await basin.insert("conversions", [signup]); // the retry
+
+const [{ signups }] = await basin.db
+  .selectFrom("conversionsDeduped")
+  .select((eb) => eb.fn.countAll<number>().as("signups"))
+  .where("tenantId", "=", "acme")
+  .where("occurredAt", ">=", from)
+  .where("occurredAt", "<", to)
+  .where("goal", "=", "signup")
+  .execute(); // 1
+```
 
 ### F. Schema evolution
 
@@ -413,7 +493,7 @@ A query `kysely-basin` refuses before sending throws its `BasinSqlError`.
 
 ## Tests against a real account
 
-`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions and retires the old write path, then deletes everything it made.
+`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, and retires the old write path, then deletes everything it made.
 
 The pruning check needs one more variable: `BASIN_LIVE_PYTHON`, the path to a Python with `pyiceberg` and `pyarrow`. It writes a table holding three ingest days, each file spanning all three days of `occurred_at`, and checks that a one-day query reads one file where the same window without the ingest bound reads three. Without it, that check is skipped.
 

@@ -21,6 +21,7 @@ import {
   ReferenceNode,
   type RootOperationNode,
   SelectionNode,
+  SelectModifierNode,
   SelectQueryNode,
   SetOperationNode,
   TableNode,
@@ -39,6 +40,16 @@ export interface ReadVersion {
   readonly fields: readonly StreamField[];
 }
 
+/** How a latest-wins or deduped read keeps one row per key. */
+export interface ReadWindow {
+  /** The key columns: one row is kept per distinct tuple. */
+  readonly partition: readonly string[];
+  /** The columns the kept row sorts first by, each descending. */
+  readonly order: readonly string[];
+  /** The column every copy of a key holds the same value in. Only a bound on it is pushed into each branch. */
+  readonly fixedColumn: string | undefined;
+}
+
 /** A name a query reads: a table, or one variant of a union table. */
 export interface ReadTarget {
   /** The snake_case name a compiled query spells, after `CamelCasePlugin`. */
@@ -50,6 +61,8 @@ export interface ReadTarget {
   readonly columns: readonly Column[];
   /** Every version, oldest first. */
   readonly versions: readonly ReadVersion[];
+  /** The window a latest-wins or deduped read keeps one row per key by, run once over every version. */
+  readonly window: ReadWindow | undefined;
 }
 
 /** How a {@link VersionUnionPlugin} is configured. */
@@ -199,6 +212,15 @@ function pushable(term: Node, reference: Reference): boolean {
   return walk(term) && refs > 0;
 }
 
+/** Whether a node may read a column of `reference`: a reference to one, a bare known column, or a subquery. */
+function readsColumnOf(node: Node, reference: Reference): boolean {
+  if (SelectQueryNode.is(node)) return true;
+  if (RawNode.is(node) && !rawIsSafe(node)) return true;
+  if (ReferenceNode.is(node)) return belongs(node, reference);
+  if (ColumnNode.is(node)) return knownColumn(reference, node.column.name);
+  return children(node).some((child) => readsColumnOf(child, reference));
+}
+
 /** Rename references to the ingest column from the name the typed surface gives it to the real one. */
 function renameIngest(node: Node, reference: Reference): Node {
   if (SelectQueryNode.is(node)) return node;
@@ -217,12 +239,12 @@ function qualified(alias: string, column: string): Node {
   return ReferenceNode.create(ColumnNode.create(column), TableNode.create(alias));
 }
 
-/** Whether a node reads the time column of `reference`. */
-function isTimeColumn(node: Node, reference: Reference): boolean {
+/** Whether a node reads `column` of `reference`. */
+function isColumn(node: Node, reference: Reference, column: string): boolean {
   return (
     ReferenceNode.is(node) &&
     ColumnNode.is(node.column) &&
-    node.column.column.name === reference.target.table.timeColumn &&
+    node.column.column.name === column &&
     belongs(node, reference)
   );
 }
@@ -248,6 +270,42 @@ function shifted(bound: Node, ms: number): Node {
 
 const FLIP: Record<string, string> = { ">": "<", ">=": "<=", "<": ">", "<=": ">=", "=": "=" };
 
+/** One side of a range a term sets on a column. */
+interface Bound {
+  readonly side: "lower" | "upper";
+  readonly bound: Node;
+}
+
+/** The lower and upper bounds a set of terms sets on `column` of `reference`, in the order they appear. */
+function boundsOn(candidates: readonly Node[], reference: Reference, column: string): Bound[] {
+  const found: Bound[] = [];
+  for (const term of candidates) {
+    if (!BinaryOperationNode.is(term) || !OperatorNode.is(term.operator)) continue;
+    let operator: string = term.operator.operator;
+    let bound: Node;
+    if (isColumn(term.leftOperand, reference, column)) bound = term.rightOperand;
+    else if (isColumn(term.rightOperand, reference, column) && FLIP[operator] !== undefined) {
+      bound = term.leftOperand;
+      operator = FLIP[operator] as string;
+    } else continue;
+    if (operator === "between" && AndNode.is(bound)) {
+      found.push({ side: "lower", bound: bound.left }, { side: "upper", bound: bound.right });
+    } else if (operator === ">" || operator === ">=") found.push({ side: "lower", bound });
+    else if (operator === "<" || operator === "<=") found.push({ side: "upper", bound });
+    else if (operator === "=") found.push({ side: "lower", bound }, { side: "upper", bound });
+  }
+  return found;
+}
+
+/** `ingest >= bound - clockSkew` for a lower bound, `ingest < bound + maxLateness` for an upper one. */
+function ingestTerm(reference: Reference, { side, bound }: Bound): Node {
+  const { clockSkew, maxLateness } = reference.target.table;
+  const ingest = qualified(reference.alias, INGEST_COLUMN);
+  return side === "lower"
+    ? BinaryOperationNode.create(ingest, OperatorNode.create(">="), shifted(bound, -clockSkew))
+    : BinaryOperationNode.create(ingest, OperatorNode.create("<"), shifted(bound, maxLateness));
+}
+
 /**
  * The ingest-time bounds a set of terms implies for `reference`.
  *
@@ -257,29 +315,32 @@ const FLIP: Record<string, string> = { ">": "<", ">=": "<=", "<": ">", "<=": ">=
  * `__ingest_ts < to + maxLateness`, which prunes to the days the window can reach.
  */
 export function ingestBounds(candidates: readonly Node[], reference: Reference): Node[] {
-  const { clockSkew, maxLateness } = reference.target.table;
-  const ingest = qualified(reference.alias, INGEST_COLUMN);
-  const lower = (bound: Node) =>
-    BinaryOperationNode.create(ingest, OperatorNode.create(">="), shifted(bound, -clockSkew));
-  const upper = (bound: Node) =>
-    BinaryOperationNode.create(ingest, OperatorNode.create("<"), shifted(bound, maxLateness));
-  const found: Node[] = [];
-  for (const term of candidates) {
-    if (!BinaryOperationNode.is(term) || !OperatorNode.is(term.operator)) continue;
-    let operator: string = term.operator.operator;
-    let bound: Node;
-    if (isTimeColumn(term.leftOperand, reference)) bound = term.rightOperand;
-    else if (isTimeColumn(term.rightOperand, reference) && FLIP[operator] !== undefined) {
-      bound = term.leftOperand;
-      operator = FLIP[operator] as string;
-    } else continue;
-    if (operator === "between" && AndNode.is(bound)) {
-      found.push(lower(bound.left), upper(bound.right));
-    } else if (operator === ">" || operator === ">=") found.push(lower(bound));
-    else if (operator === "<" || operator === "<=") found.push(upper(bound));
-    else if (operator === "=") found.push(lower(bound), upper(bound));
-  }
-  return found;
+  return boundsOn(candidates, reference, reference.target.table.timeColumn).map((bound) =>
+    ingestTerm(reference, bound),
+  );
+}
+
+/**
+ * The terms a latest-wins or deduped read pushes into each version's branch: every bound on the column
+ * fixed per key, widened by `maxLateness`, then the ingest bound each widened bound implies.
+ *
+ * Every copy of a key holds the same value in that column, so a constant bound on it keeps all of a key's
+ * copies or none, and cannot leave an older copy to win. A bound on any other column could, and so could a
+ * bound that reads one, such as `started_at >= closed_at`, so neither is ever pushed.
+ */
+export function windowBounds(candidates: readonly Node[], reference: Reference, fixedColumn: string): Node[] {
+  const { maxLateness } = reference.target.table;
+  const fixed = qualified(reference.alias, fixedColumn);
+  const constant = boundsOn(candidates, reference, fixedColumn).filter(({ bound }) => !readsColumnOf(bound, reference));
+  const widened = constant.map(
+    ({ side, bound }): Bound => ({ side, bound: shifted(bound, side === "lower" ? -maxLateness : maxLateness) }),
+  );
+  return [
+    ...widened.map(({ side, bound }) =>
+      BinaryOperationNode.create(fixed, OperatorNode.create(side === "lower" ? ">=" : "<="), bound),
+    ),
+    ...widened.map((bound) => ingestTerm(reference, bound)),
+  ];
 }
 
 function discriminatorTerm(reference: Reference): Node[] {
@@ -378,6 +439,7 @@ function replacement(
   options: VersionUnionOptions,
 ): { item: Node; added: Node[]; unioned: boolean } {
   const { target } = reference;
+  if (target.window !== undefined) return windowed(reference, target.window, placement, options);
   const versions = readable(target, options.isMissing);
   const added = [
     ...discriminatorTerm(reference),
@@ -411,6 +473,92 @@ function replacement(
           rest.map((branch) => SetOperationNode.create("union", branch, true)),
         );
   return { item: AliasNode.create(union, IdentifierNode.create(reference.alias)), added: [], unioned: true };
+}
+
+/** `row_number() over (partition by <key> order by <order> desc, …) = 1`, read through `alias`. */
+function newestPerKey(alias: string, window: ReadWindow): Node {
+  const partition = window.partition.map((column) => qualified(alias, column));
+  const order = window.order.map((column) => qualified(alias, column));
+  const fragments = [
+    "row_number() over (partition by ",
+    ...partition.slice(1).map(() => ", "),
+    " order by ",
+    ...order.slice(1).map(() => " desc, "),
+    " desc) = 1",
+  ];
+  return RawNode.create(fragments, [...partition, ...order]);
+}
+
+/** A select that keeps what `from` holds whose window row number is 1, through kysely-basin's `QUALIFY` slot. */
+function qualifyNewest(select: SelectQueryNode, alias: string, window: ReadWindow): SelectQueryNode {
+  const modifier = SelectModifierNode.createWithExpression(
+    RawNode.create(["qualify ", ""], [newestPerKey(alias, window)]),
+  );
+  return { ...select, endModifiers: [modifier] };
+}
+
+/** Every current column of `reference`, and the ingest column, read through its alias. */
+function passThrough(reference: Reference): SelectionNode[] {
+  return [...reference.target.columns.map((column) => column.column), INGEST_COLUMN].map((column) =>
+    SelectionNode.create(qualified(reference.alias, column) as ReferenceNode),
+  );
+}
+
+/**
+ * The FROM item a latest-wins or deduped reference becomes: every version's branch, unioned, then one
+ * `QUALIFY` over the union that keeps the newest row per key. Each branch takes only {@link windowBounds}.
+ * Every other term stays where the query put it, so it filters the newest rows rather than choosing among
+ * older ones. A variant's discriminator is such a term: it is added beside the query's own, or, when the
+ * reference must keep its rows whole, applied in a select around the window.
+ */
+function windowed(
+  reference: Reference,
+  window: ReadWindow,
+  placement: Placement,
+  options: VersionUnionOptions,
+): { item: Node; added: Node[]; unioned: boolean } {
+  const { target, alias } = reference;
+  const candidates = [...placement.moved, ...placement.bounding];
+  const inside = window.fixedColumn === undefined ? [] : windowBounds(candidates, reference, window.fixedColumn);
+  const branches = readable(target, options.isMissing).map((version) => {
+    const branch = SelectQueryNode.cloneWithSelections(
+      SelectQueryNode.createFrom([
+        AliasNode.create(TableNode.createWithSchema(target.namespace, version.tableName), IdentifierNode.create(alias)),
+      ]),
+      projection(reference, version),
+    );
+    const where = conjunction(inside.map((term) => termFor(term, reference, version)));
+    return where === undefined ? branch : { ...branch, where: WhereNode.create(where) };
+  });
+  const [first, ...rest] = branches as [SelectQueryNode, ...SelectQueryNode[]];
+  const union =
+    rest.length === 0
+      ? first
+      : SelectQueryNode.cloneWithSetOperations(
+          first,
+          rest.map((branch) => SetOperationNode.create("union", branch, true)),
+        );
+  // The window reads the projection, never a version's physical columns, which may lack or retype a key.
+  const kept = qualifyNewest(
+    SelectQueryNode.cloneWithSelections(
+      SelectQueryNode.createFrom([AliasNode.create(union, IdentifierNode.create(alias))]),
+      passThrough(reference),
+    ),
+    alias,
+    window,
+  );
+  const discriminator = discriminatorTerm(reference);
+  const [only] = discriminator;
+  if (!placement.contained || only === undefined)
+    return { item: AliasNode.create(kept, IdentifierNode.create(alias)), added: discriminator, unioned: false };
+  const narrowed = {
+    ...SelectQueryNode.cloneWithSelections(
+      SelectQueryNode.createFrom([AliasNode.create(kept, IdentifierNode.create(alias))]),
+      passThrough(reference),
+    ),
+    where: WhereNode.create(only),
+  };
+  return { item: AliasNode.create(narrowed, IdentifierNode.create(alias)), added: [], unioned: false };
 }
 
 /** In a select list, `ingest_ts` with no alias reads `__ingest_ts AS ingest_ts`, so the row key maps back to `ingestTs`. */
@@ -525,6 +673,9 @@ function rewrite(node: Node, options: VersionUnionOptions): Node {
  * emitted inside each branch, reading that version's columns the same way, and never as an outer `WHERE`
  * around the union, so every branch prunes. A table an outer join can fill with `NULL`s, or keeps whole,
  * takes only the discriminator and the ingest bound: its other terms stay where the query put them.
+ *
+ * A latest-wins or deduped name is read through one `QUALIFY` over the union of every version, and its
+ * branches take only the bound on its fixed-per-key column, widened, with the ingest bound it implies.
  *
  * Install it after `CamelCasePlugin`: it matches the snake_case names that plugin writes.
  */
