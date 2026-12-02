@@ -20,7 +20,7 @@ import { type ResultTypes, ResultTypesPlugin } from "./read/resultTypes";
 import { readTargets } from "./read/targets";
 import { VersionUnionPlugin } from "./read/union";
 import { createSqlClient, type SqlClient, type SqlClientOptions, type SqlResult } from "./sql/client";
-import type { RowOf, Table, TableSchema, VariantTables } from "./table/define";
+import type { DedupedTables, RowOf, Table, TableSchema, VariantTables } from "./table/define";
 import { sameType } from "./table/fields";
 import type { VersionManifest } from "./versions/manifest";
 import { type IngestOptions, type InsertResult, insertRows } from "./write/insert";
@@ -29,10 +29,12 @@ type UnionToIntersection<U> = (U extends unknown ? (value: U) => void : never) e
   ? I
   : never;
 type Entry<T> =
-  T extends Table<infer Name, infer S extends TableSchema> ? Record<Name, RowOf<S>> & VariantTables<Name, S> : never;
+  T extends Table<infer Name, infer S extends TableSchema, infer Deduped>
+    ? Record<Name, RowOf<S>> & VariantTables<Name, S> & DedupedTables<Name, S, Deduped>
+    : never;
 type Simplify<T> = { [K in keyof T]: T[K] };
 
-/** The Kysely database type of a set of tables: each table, and each variant of a union table. */
+/** The Kysely database type of a set of tables: each table, each variant of a union table, and each deduped twin. */
 export type BasinDatabase<T extends readonly Table[]> = Simplify<UnionToIntersection<Entry<T[number]>>>;
 
 type NameOf<T> = T extends Table<infer Name> ? Name : never;
@@ -98,7 +100,8 @@ function isClient(value: SqlClient | SqlClientOptions): value is SqlClient {
  *
  * Reads union every version of a table, projected to its current shape, and push every predicate into
  * each version's branch so each one prunes. A query bounded on a table's time column also reads the
- * ingest days that window can reach. A table with a `tenantField` refuses, before sending, any query
+ * ingest days that window can reach. A latest-wins or deduped read keeps the newest row per key over
+ * every version at once, and pushes only a bound on its fixed-per-key column. A table with a `tenantField` refuses, before sending, any query
  * that does not filter it with `=` and bound the time column on both sides, and every query is checked
  * against the SQL Basin refuses.
  */

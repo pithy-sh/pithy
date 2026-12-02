@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { DatabaseSync } from "node:sqlite";
 import { sql } from "kysely";
 import { BasinSqlError } from "kysely-basin/src/error";
 import { describe, expect, expectTypeOf, it } from "vitest";
@@ -8,9 +9,14 @@ import { z } from "zod";
 import { createBasin } from "./basin";
 import type { QueryEvent } from "./read/driver";
 import { defineTable } from "./table/define";
-import { gameEvents, interactions, manifest, pageViews, version } from "./testing/exampleTables";
+import { conversions, gameEvents, interactions, manifest, pageViews, sessions, version } from "./testing/exampleTables";
 import { fakeFetch } from "./testing/fakeFetch";
 import { ACCOUNT, BUCKET, querySuccess, sqlFailures } from "./testing/probe";
+import { sqliteBasin } from "./testing/sqlite";
+
+const never = (): never => {
+  throw new Error("Not run.");
+};
 
 const URL = `https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/${BUCKET}`;
 const from = new Date("2026-11-01T00:00:00.000Z");
@@ -48,6 +54,21 @@ describe("createBasin", () => {
       element: string | null;
       file: string | null;
     }>();
+  });
+
+  it("types a deduped twin beside a table with a dedupe key, and none beside one without", () => {
+    const db = createBasin({
+      tables: [conversions, sessions],
+      versions: manifest,
+      sql: { query: async () => never() },
+    }).db;
+    const twin = db.selectFrom("conversionsDeduped").select(["eventId", "revenue"]);
+    expectTypeOf<Awaited<ReturnType<typeof twin.execute>>[number]>().toEqualTypeOf<{
+      eventId: string;
+      revenue: number | null;
+    }>();
+    // @ts-expect-error a latest-wins table has no deduped twin
+    db.selectFrom("sessionsDeduped");
   });
 
   it("runs a query with values inlined and no parameters, returning camelCase rows with dates", async () => {
@@ -359,6 +380,56 @@ describe("createBasin", () => {
     expect((fake.requests[2]?.body as { query: string } | undefined)?.query).toBe(second);
   });
 
+  it("reads a latest-wins table through its projection when one older version is all that exists yet", async () => {
+    const Before = z
+      .object({ itemId: z.string().describe("The item."), at: z.date().describe("When it was written.") })
+      .describe("An item.");
+    const After = Before.extend({ rev: z.int().describe("Its revision.") }).describe("An item.");
+    const before = defineTable({ name: "items", namespace: "catalog", schema: Before, timeField: "at" });
+    const items = defineTable({
+      name: "items",
+      namespace: "catalog",
+      schema: After,
+      timeField: "at",
+      latestWins: { key: "itemId", orderBy: "rev", fixedPerKey: "at" },
+    });
+    const older = version("items__00000001", before.fields, false);
+    const versions = {
+      format: 1 as const,
+      tables: { items: { namespace: "catalog", versions: [older, version("items__00000002", items.fields)] } },
+    };
+    const engine = sqliteBasin(
+      { format: 1, tables: { items: { namespace: "catalog", versions: [older] } } },
+      () => new DatabaseSync(":memory:"),
+    );
+    engine.land("items__00000001", [{ item_id: "i1", at: from, __ingest_ts: from }]);
+    const b = createBasin({ tables: [items], versions, sql: engine.client });
+    const read = () => b.db.selectFrom("items").select(["itemId", "rev"]).execute();
+    expect(await read()).toEqual([{ itemId: "i1", rev: null }]);
+    expect(await read()).toEqual([{ itemId: "i1", rev: null }]);
+    expect(engine.queries.at(-1)).not.toContain("items__00000002");
+  });
+
+  it("keeps one tenant's row when another tenant ingests a later row under the same dedupe key", async () => {
+    const engine = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const b = createBasin({ tables: [conversions], versions: manifest, sql: engine.client });
+    const row = { event_id: "e1", session_id: "s1", goal: "signup", revenue: null, occurred_at: from };
+    engine.land("conversions__c0de0002", [
+      { ...row, tenant_id: "acme", __ingest_ts: new Date("2026-11-01T00:00:01.000Z") },
+      { ...row, tenant_id: "globex", __ingest_ts: new Date("2026-11-01T00:00:02.000Z") },
+    ]);
+    const signups = (tenant: string) =>
+      b.db
+        .selectFrom("conversionsDeduped")
+        .select((eb) => eb.fn.countAll<number>().as("n"))
+        .where("tenantId", "=", tenant)
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .execute();
+    expect(await signups("acme")).toEqual([{ n: 1 }]);
+    expect(await signups("globex")).toEqual([{ n: 1 }]);
+  });
+
   it("does not hide a missing table that is not a version", async () => {
     const fake = fakeFetch({ method: "POST", url: URL, reply: { status: 404, json: sqlFailures.tableMissing.body } });
     await expect(basin(fake).db.selectFrom("gameEvents").select("playerId").execute()).rejects.toMatchObject({
@@ -393,5 +464,160 @@ describe("createBasin", () => {
     ]);
     expect(result.committed).toBe(1);
     expect(fake.requests[0]?.url).toBe(endpoint);
+  });
+});
+
+describe("latest wins and dedupe, run on a SQL engine", () => {
+  const at = (time: string) => new Date(`2026-11-01T${time}:00.000Z`);
+  const OLD = "sessions__5e550001";
+  const NEW = "sessions__5e550002";
+
+  function engine() {
+    const stand = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const db = createBasin({ tables: [sessions, conversions], versions: manifest, sql: stand.client });
+    return { ...stand, db: db.db };
+  }
+
+  /** One copy of a session aggregate, closed at `closed` and ingested a minute later. */
+  const copy = (sessionId: string, closed: string, pageViews: number, extra: Record<string, unknown> = {}) => ({
+    tenant_id: "acme",
+    session_id: sessionId,
+    started_at: at("10:00"),
+    closed_at: at(closed),
+    page_views: pageViews,
+    __ingest_ts: new Date(at(closed).getTime() + 60_000),
+    ...extra,
+  });
+
+  const read = (stand: ReturnType<typeof engine>) =>
+    stand.db
+      .selectFrom("sessions")
+      .select(["sessionId", "pageViews", "exitPage"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .orderBy("sessionId")
+      .execute();
+
+  it("three writes of one key, then a read, returns the newest row", async () => {
+    const stand = engine();
+    stand.land(NEW, [copy("s1", "10:10", 1), copy("s1", "10:20", 2), copy("s1", "10:30", 3)]);
+    expect(await read(stand)).toEqual([{ sessionId: "s1", pageViews: 3, exitPage: null }]);
+  });
+
+  it("a late re-close replaces the earlier row in reads", async () => {
+    const stand = engine();
+    stand.land(NEW, [copy("s1", "10:30", 3, { exit_page: "/pricing" })]);
+    expect(await read(stand)).toEqual([{ sessionId: "s1", pageViews: 3, exitPage: "/pricing" }]);
+    stand.land(NEW, [copy("s1", "11:45", 4, { exit_page: "/thanks" })]);
+    expect(await read(stand)).toEqual([{ sessionId: "s1", pageViews: 4, exitPage: "/thanks" }]);
+  });
+
+  it("an aggregate over a latest-wins table counts each key once", async () => {
+    const stand = engine();
+    stand.land(NEW, [
+      copy("s1", "10:10", 1),
+      copy("s1", "10:20", 2),
+      copy("s2", "10:15", 5),
+      copy("s2", "11:30", 6),
+      copy("s3", "10:05", 1),
+    ]);
+    const [totals] = await stand.db
+      .selectFrom("sessions")
+      .select([(eb) => eb.fn.countAll<number>().as("visits"), (eb) => eb.fn.sum<number>("pageViews").as("views")])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .execute();
+    expect(totals).toEqual({ visits: 3, views: 9 });
+  });
+
+  it("counts the same event inserted twice, as a simulated retry, once when the dedupe read is on", async () => {
+    const stand = engine();
+    const event = {
+      event_id: "e1",
+      tenant_id: "acme",
+      session_id: "s1",
+      goal: "signup",
+      revenue: null,
+      occurred_at: at("10:00"),
+    };
+    stand.land("conversions__c0de0002", [
+      { ...event, __ingest_ts: at("10:01") },
+      { ...event, __ingest_ts: at("10:03") },
+    ]);
+    const every = await stand.db
+      .selectFrom("conversions")
+      .select((eb) => eb.fn.countAll<number>().as("n"))
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .executeTakeFirstOrThrow();
+    const once = await stand.db
+      .selectFrom("conversionsDeduped")
+      .select((eb) => eb.fn.countAll<number>().as("n"))
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .executeTakeFirstOrThrow();
+    expect([every, once]).toEqual([{ n: 2 }, { n: 1 }]);
+  });
+
+  it("counts a key with an older copy in v1 and a newer one in v2 once, reading the newer, in the latest-wins read", async () => {
+    const stand = engine();
+    stand.land(OLD, [copy("s1", "10:30", 2)]);
+    stand.land(NEW, [copy("s1", "11:00", 5, { exit_page: "/thanks" })]);
+    expect(await read(stand)).toEqual([{ sessionId: "s1", pageViews: 5, exitPage: "/thanks" }]);
+    expect(stand.queries.at(-1)?.split("qualify ").length).toBe(2);
+  });
+
+  it("counts an event with a copy in v1 and its retry in v2 once, reading the newer, in the dedupe read", async () => {
+    const stand = engine();
+    const event = { event_id: "e1", tenant_id: "acme", session_id: "s1", goal: "purchase", occurred_at: at("10:00") };
+    stand.land("conversions__c0de0001", [{ ...event, __ingest_ts: at("10:01") }]);
+    stand.land("conversions__c0de0002", [{ ...event, revenue: 9.5, __ingest_ts: at("10:04") }]);
+    const found = await stand.db
+      .selectFrom("conversionsDeduped")
+      .select(["eventId", "revenue"])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .execute();
+    expect(found).toEqual([{ eventId: "e1", revenue: 9.5 }]);
+    expect(stand.queries.at(-1)?.split("qualify ").length).toBe(2);
+  });
+
+  it("returns nothing for a key when a filter matches only its older copy, in either version", async () => {
+    const stand = engine();
+    stand.land(OLD, [copy("s1", "10:30", 2)]);
+    stand.land(NEW, [copy("s1", "11:00", 5), copy("s2", "10:10", 2), copy("s2", "10:40", 7)]);
+    const twoViews = await stand.db
+      .selectFrom("sessions")
+      .select("sessionId")
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .where("pageViews", "=", 2)
+      .execute();
+    expect(twoViews).toEqual([]);
+    const conversions = await stand.db
+      .selectFrom("conversionsDeduped")
+      .select("eventId")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .where("revenue", "is", null)
+      .execute();
+    expect(conversions).toEqual([]);
+  });
+
+  it("keeps every copy of a key whose fixed time sits at the window's edge, ingested up to twice maxLateness past it, so the newest still wins", async () => {
+    const stand = engine();
+    const edge = { started_at: new Date("2026-11-01T23:50:00.000Z") };
+    stand.land(NEW, [
+      copy("late", "23:55", 1, { ...edge, __ingest_ts: new Date("2026-11-01T23:56:00.000Z") }),
+      copy("late", "23:59", 4, { ...edge, __ingest_ts: new Date("2026-11-02T03:00:00.000Z") }),
+    ]);
+    expect(await read(stand)).toEqual([{ sessionId: "late", pageViews: 4, exitPage: null }]);
   });
 });

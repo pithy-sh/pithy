@@ -342,6 +342,66 @@ describe.skipIf(!live)("live Basin", () => {
     expect(compiled).toContain(" union all ");
   });
 
+  it("keeps the newest copy of a key across both versions, with one QUALIFY over the union, latest wins and deduped", async () => {
+    const latest = defineTable({
+      name: "pithyGlobalBasinProbeEvents",
+      namespace: NAMESPACE,
+      schema: eventsV2.schema,
+      timeField: "occurredAt",
+      latestWins: { key: "id", orderBy: "occurredAt" },
+    });
+    const deduped = defineTable({
+      name: "pithyGlobalBasinProbeEvents",
+      namespace: NAMESPACE,
+      schema: eventsV2.schema,
+      timeField: "occurredAt",
+      dedupe: { key: "id" },
+    });
+    const writer = basinFor([eventsV2], versions);
+    const inserted = await writer.insert("pithyGlobalBasinProbeEvents", [
+      { id: "v1-3", kind: "again", n: 99, tags: null, mode: "ranked", occurredAt: new Date() },
+    ]);
+    expect(inserted.committed).toBe(1);
+    await until("the second copy of v1-3 to be queryable", async () => {
+      const copies = await writer.db
+        .selectFrom("pithyGlobalBasinProbeEvents")
+        .select("id")
+        .where("id", "=", "v1-3")
+        .execute();
+      return copies.length === 2 ? copies : undefined;
+    });
+
+    const newest = basinFor([latest], versions);
+    const query = newest.db
+      .selectFrom("pithyGlobalBasinProbeEvents")
+      .select(["id", "n", "mode"])
+      .where("id", "=", "v1-3");
+    const text = query.compile().sql;
+    expect(text.split("qualify ").length).toBe(2);
+    expect(text.indexOf("qualify ")).toBeGreaterThan(text.indexOf(" union all "));
+    expect(await query.execute()).toEqual([{ id: "v1-3", n: 99, mode: "ranked" }]);
+    const olderOnly = await newest.db
+      .selectFrom("pithyGlobalBasinProbeEvents")
+      .select("id")
+      .where("id", "=", "v1-3")
+      .where("n", "=", 3)
+      .execute();
+    expect(olderOnly).toEqual([]);
+    const [all] = await newest.db
+      .selectFrom("pithyGlobalBasinProbeEvents")
+      .select((eb) => eb.fn.countAll<number>().as("rows"))
+      .execute();
+    expect(Number(all?.rows)).toBe(sent.v1 + sent.v2);
+
+    const once = basinFor([deduped], versions);
+    const counted = await once.db
+      .selectFrom("pithyGlobalBasinProbeEventsDeduped")
+      .select([(eb) => eb.fn.countAll<number>().as("rows"), (eb) => eb.fn.max("n").as("n")])
+      .where("id", "=", "v1-3")
+      .execute();
+    expect(counted.map((row) => ({ rows: Number(row.rows), n: Number(row.n) }))).toEqual([{ rows: 1, n: 99 }]);
+  });
+
   it("re-syncs: maintenance alone updates settings and mints nothing, and an unchanged run does nothing", async () => {
     const first = await sync({
       tables: [eventsV2],

@@ -82,6 +82,49 @@ export const gameEvents = defineTable({
   timeField: "occurredAt",
 });
 
+/** Example C: a session aggregate, written when the visit closes and again when a late event re-closes it. */
+export const Session = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    sessionId: z.string().describe("The visit."),
+    startedAt: z.date().describe("When the visit began. The same on every copy."),
+    closedAt: z.date().describe("When this copy was written. The newest wins."),
+    pageViews: z.int().describe("Pages viewed in the visit."),
+    exitPage: z.string().nullable().describe("The last page viewed. Added in the second version."),
+  })
+  .describe("One visit's aggregate.");
+
+export const sessions = defineTable({
+  name: "sessions",
+  namespace: "analytics",
+  schema: Session,
+  timeField: "startedAt",
+  tenantField: "tenantId",
+  maxLateness: 2 * HOUR,
+  latestWins: { key: ["tenantId", "sessionId"], orderBy: "closedAt", fixedPerKey: "startedAt" },
+});
+
+/** Example E: conversions, each carrying the client's event id, so a retried insert counts once. */
+export const Conversion = z
+  .object({
+    eventId: z.string().describe("The client's id for the event, the same on every retry."),
+    tenantId: z.string().describe("The site."),
+    sessionId: z.string().describe("The visit."),
+    goal: z.string().describe("The goal reached."),
+    revenue: z.number().nullable().describe("What it was worth, when it had a value. Added in the second version."),
+    occurredAt: z.date().describe("When it happened."),
+  })
+  .describe("One conversion.");
+
+export const conversions = defineTable({
+  name: "conversions",
+  namespace: "analytics",
+  schema: Conversion,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+  dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+});
+
 /** A manifest version for tests, with a stand-in hash. */
 export function version(tableName: string, fields: readonly StreamField[], live = true): TableVersion {
   return {
@@ -97,7 +140,7 @@ export function version(tableName: string, fields: readonly StreamField[], live 
   };
 }
 
-/** A manifest: page views and interactions at one version, game events at two. */
+/** A manifest: page views and interactions at one version, game events, sessions and conversions at two. */
 export const manifest: VersionManifest = {
   format: 1,
   tables: {
@@ -112,6 +155,28 @@ export const manifest: VersionManifest = {
           false,
         ),
         version("game_events__9c2d9999", gameEvents.fields),
+      ],
+    },
+    sessions: {
+      namespace: "analytics",
+      versions: [
+        version(
+          "sessions__5e550001",
+          sessions.fields.filter((field) => field.name !== "exit_page"),
+          false,
+        ),
+        version("sessions__5e550002", sessions.fields),
+      ],
+    },
+    conversions: {
+      namespace: "analytics",
+      versions: [
+        version(
+          "conversions__c0de0001",
+          conversions.fields.filter((field) => field.name !== "revenue"),
+          false,
+        ),
+        version("conversions__c0de0002", conversions.fields),
       ],
     },
   },

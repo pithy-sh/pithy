@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { createBasin } from "./basin";
-import { gameEvents, interactions, manifest, pageViews } from "./testing/exampleTables";
+import { conversions, gameEvents, interactions, manifest, pageViews, sessions } from "./testing/exampleTables";
 import { fakeFetch } from "./testing/fakeFetch";
 import { ACCOUNT, BUCKET, querySuccess } from "./testing/probe";
+import { sqliteBasin } from "./testing/sqlite";
 
 /** The README's examples, compiled and run against a fake Basin. */
 
@@ -84,6 +86,62 @@ describe("README examples", () => {
     expect(sent()).toContain(`"view"."event_type" = 'pageView'`);
     expect(sent()).toContain(`"click"."event_type" = 'click'`);
     expect(sent()).not.toMatch(/group by|having/);
+  });
+
+  it("C: a session table where the latest row wins and late re-closes arrive, each visit counted once", async () => {
+    const engine = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const basin = createBasin({ tables: [sessions], versions: manifest, sql: engine.client });
+    const visit = (sessionId: string, closedAt: string, pageViews: number) => ({
+      tenant_id: "acme",
+      session_id: sessionId,
+      started_at: new Date("2026-11-01T09:00:00.000Z"),
+      closed_at: new Date(closedAt),
+      page_views: pageViews,
+      exit_page: null,
+      __ingest_ts: new Date(closedAt),
+    });
+    engine.land("sessions__5e550002", [
+      visit("s1", "2026-11-01T09:20:00.000Z", 4),
+      visit("s2", "2026-11-01T09:30:00.000Z", 2),
+      visit("s1", "2026-11-01T10:40:00.000Z", 5),
+    ]);
+    const [visits] = await basin.db
+      .selectFrom("sessions")
+      .select([(eb) => eb.fn.countAll<number>().as("visits"), (eb) => eb.fn.sum<number>("pageViews").as("views")])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .execute();
+    expect(visits).toEqual({ visits: 2, views: 7 });
+    const sent = engine.queries.at(-1) ?? "";
+    expect(count(sent, "qualify row_number() over (")).toBe(1);
+    expect(count(sent, `"sessions"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z'`)).toBe(2);
+  });
+
+  it("E: a retried insert absorbed by the dedupe key", async () => {
+    const engine = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const basin = createBasin({ tables: [conversions], versions: manifest, sql: engine.client });
+    const signup = {
+      event_id: "01JD7Q",
+      tenant_id: "acme",
+      session_id: "s1",
+      goal: "signup",
+      revenue: null,
+      occurred_at: new Date("2026-11-01T09:05:00.000Z"),
+    };
+    engine.land("conversions__c0de0002", [
+      { ...signup, __ingest_ts: new Date("2026-11-01T09:05:01.000Z") },
+      { ...signup, __ingest_ts: new Date("2026-11-01T09:05:09.000Z") },
+    ]);
+    const [signups] = await basin.db
+      .selectFrom("conversionsDeduped")
+      .select((eb) => eb.fn.countAll<number>().as("signups"))
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .where("goal", "=", "signup")
+      .execute();
+    expect(signups).toEqual({ signups: 1 });
   });
 
   it("F: schema evolution reads both versions, NULL for the added column, every predicate in each branch", async () => {

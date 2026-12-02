@@ -7,6 +7,7 @@ import { BasinError } from "../error";
 import {
   DEFAULT_CLOCK_SKEW,
   DEFAULT_MAX_LATENESS,
+  type DedupedTables,
   defineTable,
   HOUR,
   MINUTE,
@@ -156,5 +157,179 @@ describe("defineTable", () => {
     expect(() =>
       defineTable({ name: "page_views", namespace: "analytics", schema: PageView, timeField: "occurredAt" }),
     ).toThrow(BasinError);
+  });
+});
+
+const Session = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    sessionId: z.string().describe("The visit."),
+    startedAt: z.date().describe("When the visit began."),
+    closedAt: z.date().describe("When this aggregate was written."),
+    pageViews: z.int().describe("Pages viewed so far."),
+    exitPage: z.string().nullable().describe("The last page, once known."),
+  })
+  .describe("One visit's aggregate.");
+
+describe("latest wins", () => {
+  it("records the key, the ordering column and the fixed-per-key column, as columns", () => {
+    const table = defineTable({
+      name: "sessions",
+      namespace: "analytics",
+      schema: Session,
+      timeField: "startedAt",
+      latestWins: { key: ["tenantId", "sessionId"], orderBy: "closedAt", fixedPerKey: "startedAt" },
+    });
+    expect(table.latestWins).toEqual({
+      key: ["tenant_id", "session_id"],
+      orderColumn: "closed_at",
+      fixedColumn: "started_at",
+    });
+    expect(table.dedupe).toBeUndefined();
+  });
+
+  it("takes one key field as well as a tuple, and no fixed-per-key column", () => {
+    const table = defineTable({
+      name: "sessions",
+      namespace: "analytics",
+      schema: Session,
+      timeField: "startedAt",
+      latestWins: { key: "sessionId", orderBy: "closedAt" },
+    });
+    expect(table.latestWins).toEqual({ key: ["session_id"], orderColumn: "closed_at", fixedColumn: undefined });
+  });
+
+  it("refuses a key, an ordering or a fixed-per-key field that is not a field, naming it", () => {
+    const define = (latestWins: { key: string | string[]; orderBy: string; fixedPerKey?: string }) =>
+      defineTable({
+        name: "sessions",
+        namespace: "analytics",
+        schema: Session,
+        timeField: "startedAt",
+        latestWins: latestWins as never,
+      });
+    expect(() => define({ key: "visitId", orderBy: "closedAt" })).toThrow(
+      /sessions: latestWins\.key "visitId" is not a field/,
+    );
+    expect(() => define({ key: "sessionId", orderBy: "seenAt" })).toThrow(
+      /latestWins\.orderBy "seenAt" is not a field/,
+    );
+    expect(() => define({ key: "sessionId", orderBy: "closedAt", fixedPerKey: "endedAt" })).toThrow(
+      /latestWins\.fixedPerKey "endedAt" is not a field/,
+    );
+    expect(() => define({ key: [], orderBy: "closedAt" })).toThrow(/latestWins\.key names no field/);
+  });
+
+  it("refuses a nullable key or ordering field, and a fixed-per-key field that is not a non-nullable date", () => {
+    const define = (latestWins: { key: string; orderBy: string; fixedPerKey?: string }) =>
+      defineTable({
+        name: "sessions",
+        namespace: "analytics",
+        schema: Session,
+        timeField: "startedAt",
+        latestWins: latestWins as never,
+      });
+    expect(() => define({ key: "exitPage", orderBy: "closedAt" })).toThrow(/sessions\.exitPage is nullable/);
+    expect(() => define({ key: "sessionId", orderBy: "exitPage" })).toThrow(/sessions\.exitPage is nullable/);
+    expect(() => define({ key: "sessionId", orderBy: "closedAt", fixedPerKey: "pageViews" })).toThrow(
+      /sessions\.pageViews must be a non-nullable z\.date\(\) to be fixed per key/,
+    );
+  });
+
+  it("refuses a key that is a list, a struct or json, which cannot partition a window", () => {
+    const Tagged = z
+      .object({
+        tags: z.array(z.string()).describe("Tags."),
+        at: z.date().describe("When."),
+      })
+      .describe("A tagged row.");
+    expect(() =>
+      defineTable({
+        name: "tagged",
+        namespace: "app",
+        schema: Tagged,
+        timeField: "at",
+        latestWins: { key: "tags", orderBy: "at" },
+      }),
+    ).toThrow(/tagged\.tags is a list/);
+  });
+
+  it("refuses latest wins and a dedupe key on one table", () => {
+    expect(() =>
+      defineTable({
+        name: "sessions",
+        namespace: "analytics",
+        schema: Session,
+        timeField: "startedAt",
+        latestWins: { key: "sessionId", orderBy: "closedAt" },
+        dedupe: { key: "sessionId" },
+      }),
+    ).toThrow(/sessions: a table takes latestWins or dedupe, not both/);
+  });
+
+  it("needs the key in every variant of a union table", () => {
+    expect(() =>
+      defineTable({
+        name: "events",
+        namespace: "analytics",
+        schema: Event,
+        timeField: "occurredAt",
+        latestWins: { key: "page", orderBy: "occurredAt" },
+      }),
+    ).toThrow(/events: latestWins\.key "page" is not a field of every variant/);
+  });
+});
+
+describe("a dedupe key", () => {
+  const Click = z
+    .object({
+      eventId: z.string().describe("The client's id for the event, the same on every retry."),
+      tenantId: z.string().describe("The site."),
+      element: z.string().describe("The element clicked."),
+      occurredAt: z.date().describe("When it happened."),
+    })
+    .describe("One click.");
+
+  it("records the key and the fixed-per-key column, and types a deduped virtual table", () => {
+    const table = defineTable({
+      name: "clicks",
+      namespace: "analytics",
+      schema: Click,
+      timeField: "occurredAt",
+      dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+    });
+    expect(table.dedupe).toEqual({ key: ["event_id"], fixedColumn: "occurred_at" });
+    expect(table.latestWins).toBeUndefined();
+    expectTypeOf<keyof DedupedTables<"clicks", typeof Click, true>>().toEqualTypeOf<"clicksDeduped">();
+    expectTypeOf<DedupedTables<"clicks", typeof Click, true>["clicksDeduped"]["eventId"]>().toEqualTypeOf<string>();
+    expectTypeOf<keyof DedupedTables<"clicks", typeof Click, false>>().toEqualTypeOf<never>();
+  });
+
+  it("names a deduped virtual table for each variant of a union table too", () => {
+    type Names = keyof DedupedTables<"events", typeof Event, true>;
+    expectTypeOf<Names>().toEqualTypeOf<
+      "eventsDeduped" | "pageViewEventsDeduped" | "clickEventsDeduped" | "fileDownloadEventsDeduped"
+    >();
+    const table = defineTable({
+      name: "events",
+      namespace: "analytics",
+      schema: Event,
+      timeField: "occurredAt",
+      dedupe: { key: ["sessionId", "occurredAt"] },
+    });
+    expect(table.dedupe?.key).toEqual(["session_id", "occurred_at"]);
+    expect(table.dedupe?.fixedColumn).toBeUndefined();
+  });
+
+  it("refuses a dedupe key that is not a field", () => {
+    expect(() =>
+      defineTable({
+        name: "clicks",
+        namespace: "analytics",
+        schema: Click,
+        timeField: "occurredAt",
+        dedupe: { key: "clickId" as never },
+      }),
+    ).toThrow(/clicks: dedupe\.key "clickId" is not a field/);
   });
 });

@@ -1,20 +1,43 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { CamelCasePlugin, Kysely, sql } from "kysely";
+import {
+  BinaryOperationNode,
+  CamelCasePlugin,
+  ColumnNode,
+  createQueryId,
+  Kysely,
+  type OperationNode,
+  OperatorNode,
+  ReferenceNode,
+  SelectQueryNode,
+  sql,
+  TableNode,
+  ValueNode,
+  WhereNode,
+} from "kysely";
 import { BasinDialect } from "kysely-basin";
+import { BasinQueryCompiler } from "kysely-basin/src/compiler";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { defineTable } from "../table/define";
-import { gameEvents, interactions, manifest, pageViews, version } from "../testing/exampleTables";
+import { defineTable, type Table } from "../table/define";
+import {
+  conversions,
+  gameEvents,
+  interactions,
+  manifest,
+  pageViews,
+  sessions,
+  version,
+} from "../testing/exampleTables";
 import type { VersionManifest } from "../versions/manifest";
 import { readTargets } from "./targets";
-import { VersionUnionPlugin } from "./union";
+import { type ReadTarget, VersionUnionPlugin, windowBounds } from "./union";
 
 type Loose = Record<string, Record<string, unknown>>;
 
 function db(
-  tables = [pageViews, interactions, gameEvents],
+  tables: readonly Table[] = [pageViews, interactions, gameEvents],
   versions: VersionManifest = manifest,
   missing: string[] = [],
 ) {
@@ -388,5 +411,255 @@ describe("a discriminated-union table", () => {
     expect(text).toContain(`cast(null as string) as "referrer"`);
     expect(text).not.toContain(`"file"`);
     expect(text).not.toContain(`"bytes"`);
+  });
+});
+
+describe("a latest-wins table", () => {
+  const latest = (
+    tables: readonly Table[] = [sessions],
+    versions: VersionManifest = manifest,
+    missing: string[] = [],
+  ) => db(tables, versions, missing);
+  const QUALIFY = `qualify row_number() over (partition by "sessions"."tenant_id", "sessions"."session_id" order by "sessions"."closed_at" desc, "sessions"."__ingest_ts" desc) = 1`;
+
+  it("runs the QUALIFY once, over the union of every version, and leaves every filter outside it", () => {
+    const text = latest()
+      .selectFrom("sessions")
+      .select(["sessionId", "pageViews"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .compile().sql;
+    expect(count(text, "qualify ")).toBe(1);
+    expect(count(text, " union all ")).toBe(1);
+    expect(text).toContain(`) as "sessions" ${QUALIFY}) as "sessions" where `);
+    expect(text.indexOf("qualify ")).toBeGreaterThan(text.indexOf(" union all "));
+    expect(text).toMatch(
+      / where "tenant_id" = 'acme' and "started_at" >= TIMESTAMP '2026-11-01T00:00:00\.000Z' and "started_at" < TIMESTAMP '2026-11-02T00:00:00\.000Z'$/,
+    );
+    for (const outside of [`"tenant_id" = 'acme'`, `"started_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z'`]) {
+      expect(count(text, outside), outside).toBe(1);
+    }
+  });
+
+  it("pushes into each branch only the fixed-per-key bound widened by maxLateness, with the __ingest_ts bound it implies", () => {
+    const text = latest()
+      .selectFrom("sessions")
+      .select(["sessionId"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .compile().sql;
+    const union = text.slice(0, text.indexOf(`) as "sessions" qualify `));
+    for (const branch of union.split(" union all ")) {
+      expect(branch).toContain(
+        `where "sessions"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z' and "sessions"."started_at" <= TIMESTAMP '2026-11-02T02:00:00.000Z' and "sessions"."__ingest_ts" >= TIMESTAMP '2026-10-31T21:55:00.000Z' and "sessions"."__ingest_ts" < TIMESTAMP '2026-11-02T04:00:00.000Z'`,
+      );
+      expect(branch).not.toContain(`"tenant_id" = 'acme'`);
+    }
+    expect(count(text, `"sessions"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z'`)).toBe(2);
+  });
+
+  it("keeps a comparison of the fixed column with another column outside the QUALIFY, never in a branch", () => {
+    const text = latest()
+      .selectFrom("sessions")
+      .select("sessionId")
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .whereRef("startedAt", ">=", "closedAt")
+      .compile().sql;
+    const union = text.slice(0, text.indexOf(`) as "sessions" qualify `));
+    expect(union).not.toContain('closed_at") -');
+    expect(union).not.toContain(`>= ("closed_at")`);
+    expect(count(text, `"started_at" >= "closed_at"`)).toBe(1);
+    expect(text.indexOf(`"started_at" >= "closed_at"`)).toBeGreaterThan(text.indexOf("qualify "));
+  });
+
+  it("applies a filter on any other column outside the QUALIFY, never in a branch", () => {
+    const text = latest()
+      .selectFrom("sessions")
+      .select(["sessionId"])
+      .where("pageViews", ">", 3)
+      .where("closedAt", ">=", from)
+      .where("exitPage", "=", "/checkout")
+      .compile().sql;
+    for (const term of [`"page_views" > 3`, `"closed_at" >= TIMESTAMP`, `"exit_page" = '/checkout'`]) {
+      expect(count(text, term), term).toBe(1);
+      expect(text.indexOf(term), term).toBeGreaterThan(text.indexOf("qualify "));
+    }
+    expect(text).not.toContain('__ingest_ts" >=');
+  });
+
+  it("reads a table with one version through the same window over its projection, with the bounds in its one branch", () => {
+    const one: VersionManifest = {
+      format: 1,
+      tables: { sessions: { namespace: "analytics", versions: [version("sessions__5e550002", sessions.fields)] } },
+    };
+    const text = latest([sessions], one)
+      .selectFrom("sessions")
+      .select(["sessionId"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", "=", from)
+      .compile().sql;
+    expect(text).toBe(
+      `select "session_id" from (select "sessions"."closed_at", "sessions"."exit_page", "sessions"."page_views", "sessions"."session_id", "sessions"."started_at", "sessions"."tenant_id", "sessions"."__ingest_ts" from (select "sessions"."closed_at", "sessions"."exit_page", "sessions"."page_views", "sessions"."session_id", "sessions"."started_at", "sessions"."tenant_id", "sessions"."__ingest_ts" from "analytics"."sessions__5e550002" as "sessions" where "sessions"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z' and "sessions"."started_at" <= TIMESTAMP '2026-11-01T02:00:00.000Z' and "sessions"."__ingest_ts" >= TIMESTAMP '2026-10-31T21:55:00.000Z' and "sessions"."__ingest_ts" < TIMESTAMP '2026-11-01T04:00:00.000Z') as "sessions" ${QUALIFY}) as "sessions" where "tenant_id" = 'acme' and "started_at" = TIMESTAMP '2026-11-01T00:00:00.000Z'`,
+    );
+  });
+
+  it("pushes no bound into any branch of a table that declares no fixed-per-key column", () => {
+    const Snapshot = z
+      .object({
+        productId: z.string().describe("The product."),
+        price: z.number().describe("Its price."),
+        updatedAt: z.date().describe("When this copy was written."),
+      })
+      .describe("A product's current price.");
+    const prices = defineTable({
+      name: "prices",
+      namespace: "catalog",
+      schema: Snapshot,
+      timeField: "updatedAt",
+      latestWins: { key: "productId", orderBy: "updatedAt" },
+    });
+    const versions: VersionManifest = {
+      format: 1,
+      tables: {
+        prices: {
+          namespace: "catalog",
+          versions: [version("prices__00000001", prices.fields, false), version("prices__00000002", prices.fields)],
+        },
+      },
+    };
+    const text = db([prices], versions)
+      .selectFrom("prices")
+      .select(["productId", "price"])
+      .where("updatedAt", ">=", from)
+      .where("updatedAt", "<", to)
+      .compile().sql;
+    expect(text).toBe(
+      `select "product_id", "price" from (select "prices"."price", "prices"."product_id", "prices"."updated_at", "prices"."__ingest_ts" from (select "prices"."price", "prices"."product_id", "prices"."updated_at", "prices"."__ingest_ts" from "catalog"."prices__00000001" as "prices" union all select "prices"."price", "prices"."product_id", "prices"."updated_at", "prices"."__ingest_ts" from "catalog"."prices__00000002" as "prices") as "prices" qualify row_number() over (partition by "prices"."product_id" order by "prices"."updated_at" desc, "prices"."__ingest_ts" desc) = 1) as "prices" where "updated_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z' and "updated_at" < TIMESTAMP '2026-11-02T00:00:00.000Z'`,
+    );
+  });
+
+  it("keeps a left-joined latest-wins table's ON terms in the ON, and pushes only its fixed bound", () => {
+    const text = latest([pageViews, sessions])
+      .selectFrom("pageViews as p")
+      .leftJoin("sessions as s", (join) =>
+        join.onRef("s.sessionId", "=", "p.sessionId").on("s.pageViews", ">", 1).on("s.startedAt", ">=", from),
+      )
+      .select(["p.page", "s.exitPage"])
+      .compile().sql;
+    expect(count(text, `"s"."page_views" > 1`)).toBe(1);
+    expect(text).toMatch(
+      /\) as "s" on "s"\."session_id" = "p"\."session_id" and "s"\."page_views" > 1 and "s"\."started_at" >= TIMESTAMP '2026-11-01T00:00:00\.000Z'$/,
+    );
+    expect(count(text, `"s"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z'`)).toBe(2);
+  });
+
+  it("leaves a version whose table does not exist yet out of the window's union", () => {
+    const text = latest(undefined, undefined, ["sessions__5e550002"])
+      .selectFrom("sessions")
+      .select("sessionId")
+      .compile().sql;
+    expect(text).not.toContain("sessions__5e550002");
+    expect(count(text, "qualify ")).toBe(1);
+  });
+});
+
+describe("a deduped read", () => {
+  it("reads the table itself as an ordinary table, every copy kept", () => {
+    const text = db([conversions]).selectFrom("conversions").select("eventId").compile().sql;
+    expect(text).not.toContain("qualify");
+  });
+
+  it("keeps one row per tenant and key over the union of every version, newest ingest first, with only the fixed bound pushed", () => {
+    const text = db([conversions])
+      .selectFrom("conversionsDeduped")
+      .select(["goal", (eb) => eb.fn.countAll().as("n")])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .where("revenue", ">", 10)
+      .groupBy("goal")
+      .compile().sql;
+    expect(count(text, "qualify ")).toBe(1);
+    expect(count(text, " union all ")).toBe(1);
+    expect(text).toContain(
+      `qualify row_number() over (partition by "conversions_deduped"."tenant_id", "conversions_deduped"."event_id" order by "conversions_deduped"."__ingest_ts" desc) = 1) as "conversions_deduped" where "tenant_id" = 'acme'`,
+    );
+    expect(count(text, `"conversions_deduped"."occurred_at" >= TIMESTAMP '2026-10-31T23:00:00.000Z'`)).toBe(2);
+    expect(count(text, `"conversions_deduped"."__ingest_ts" >= TIMESTAMP '2026-10-31T22:55:00.000Z'`)).toBe(2);
+    expect(count(text, `"revenue" > 10`)).toBe(1);
+    expect(text).toContain(`from "analytics"."conversions__c0de0001" as "conversions_deduped"`);
+  });
+
+  it("filters a variant by its discriminator outside the QUALIFY, so the window spans every variant", () => {
+    const events = defineTable({
+      name: "events",
+      namespace: "analytics",
+      schema: interactions.schema,
+      timeField: "occurredAt",
+      dedupe: { key: ["sessionId", "occurredAt"] },
+    });
+    const versions: VersionManifest = {
+      format: 1,
+      tables: { events: { namespace: "analytics", versions: [version("events__eeee0001", events.fields)] } },
+    };
+    const text = db([events], versions).selectFrom("clickEventsDeduped").select("element").compile().sql;
+    expect(text).toMatch(/ = 1\) as "click_events_deduped" where "click_events_deduped"\."event_type" = 'click'$/);
+    const kept = db([events], versions)
+      .selectFrom("pageViewEvents as p")
+      .rightJoin("clickEventsDeduped as c", "c.sessionId", "p.sessionId")
+      .select(["c.element"])
+      .compile().sql;
+    expect(kept).toContain(
+      `= 1) as "c" where "c"."event_type" = 'click') as "c" on "c"."session_id" = "p"."session_id"`,
+    );
+  });
+});
+
+describe("windowBounds", () => {
+  const reference = { target: readTargets([sessions], manifest).get("sessions") as ReadTarget, alias: "s" };
+  const term = (column: string, operator: string, at: Date) =>
+    BinaryOperationNode.create(
+      ReferenceNode.create(ColumnNode.create(column), TableNode.create("s")),
+      OperatorNode.create(operator as ">="),
+      ValueNode.create(at),
+    );
+  const spelled = (terms: readonly OperationNode[]) =>
+    terms.map(
+      (node) =>
+        new BasinQueryCompiler().compileQuery(
+          { ...SelectQueryNode.createFrom([TableNode.create("t")]), where: WhereNode.create(node) },
+          createQueryId(),
+        ).sql,
+    );
+
+  it("widens a bound on the fixed column by maxLateness, and adds the ingest bound the widened one implies", () => {
+    expect(spelled(windowBounds([term("started_at", ">=", from)], reference, "started_at"))).toEqual([
+      `select from "t" where "s"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z'`,
+      `select from "t" where "s"."__ingest_ts" >= TIMESTAMP '2026-10-31T21:55:00.000Z'`,
+    ]);
+    expect(spelled(windowBounds([term("started_at", "<", to)], reference, "started_at"))).toEqual([
+      `select from "t" where "s"."started_at" <= TIMESTAMP '2026-11-02T02:00:00.000Z'`,
+      `select from "t" where "s"."__ingest_ts" < TIMESTAMP '2026-11-02T04:00:00.000Z'`,
+    ]);
+  });
+
+  it("finds nothing on another column", () => {
+    expect(windowBounds([term("closed_at", ">=", from)], reference, "started_at")).toEqual([]);
+  });
+
+  it("takes no bound that reads a column of the table, which a key's copies need not share", () => {
+    const against = (column: ColumnNode) =>
+      BinaryOperationNode.create(
+        ReferenceNode.create(ColumnNode.create("started_at"), TableNode.create("s")),
+        OperatorNode.create(">="),
+        ReferenceNode.create(column, column === bare ? undefined : TableNode.create("s")),
+      );
+    const bare = ColumnNode.create("closed_at");
+    expect(windowBounds([against(ColumnNode.create("closed_at"))], reference, "started_at")).toEqual([]);
+    expect(windowBounds([against(bare)], reference, "started_at")).toEqual([]);
   });
 });
