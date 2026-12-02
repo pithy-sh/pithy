@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 import { type Generated, Kysely, sql } from "kysely";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BasinDialect } from "./dialect";
+import { BasinSqlError } from "./error";
 import { qualify } from "./qualify";
 
 interface Database {
@@ -145,6 +146,79 @@ describe("BasinQueryCompiler", () => {
   it("quotes an identifier that holds a double quote", () => {
     const query = sql`select ${sql.ref('we"ird')}`.compile(db);
     expect(query.sql).toBe(`select "we""ird"`);
+  });
+});
+
+function refusal(compile: () => unknown): BasinSqlError {
+  try {
+    compile();
+  } catch (error) {
+    if (error instanceof BasinSqlError) return error;
+    throw error;
+  }
+  throw new Error("expected the compiler to refuse the query");
+}
+
+describe("BasinQueryCompiler never emits what Basin refuses", () => {
+  it("refuses fetch(), which Basin answers with FETCH clause is not supported yet, and points to limit()", () => {
+    const error = refusal(() =>
+      db.selectFrom("analytics.page_views").select("page").orderBy("page").fetch(1).compile(),
+    );
+    expect(error.construct).toBe("FETCH");
+    expect(error.message).toContain("FETCH");
+    expect(error.message).toContain("limit()");
+  });
+
+  it("refuses top(), which Basin answers with invalid query: TOP, and points to limit()", () => {
+    const error = refusal(() => db.selectFrom("analytics.page_views").top(1).select("page").compile());
+    expect(error.construct).toBe("TOP");
+    expect(error.message).toContain("TOP");
+    expect(error.message).toContain("limit()");
+  });
+});
+
+describe("explain", () => {
+  function capture() {
+    const execute = vi.fn(async (_sql: string) => ({ rows: [] }));
+    return { execute, db: new Kysely<Database>({ dialect: new BasinDialect({ execute }) }) };
+  }
+
+  const query = (target: Kysely<Database>) => target.selectFrom("analytics.page_views").select("page");
+
+  it("compiles explain() to EXPLAIN", async () => {
+    const { execute, db } = capture();
+    await query(db).explain();
+    expect(execute.mock.calls[0]?.[0]).toBe(`explain select "page" from "analytics"."page_views"`);
+  });
+
+  it('compiles explain("json") to Basin\'s EXPLAIN FORMAT JSON, never the parenthesized form Basin fails on', async () => {
+    const { execute, db } = capture();
+    await query(db).explain("json");
+    expect(execute.mock.calls[0]?.[0]).toBe(`explain format json select "page" from "analytics"."page_views"`);
+  });
+
+  it.each([
+    ["an analyze option", undefined, sql`analyze`, "EXPLAIN ANALYZE"],
+    ["an analyze option beside a format", "json" as const, sql`analyze`, "EXPLAIN ANALYZE"],
+    ["a verbose option", undefined, sql`verbose`, "EXPLAIN VERBOSE"],
+    ["any other option", undefined, sql`costs off`, "EXPLAIN options"],
+  ])("refuses %s, sending nothing", async (_label, format, options, construct) => {
+    const { execute, db } = capture();
+    const failure = await query(db)
+      .explain(format, options)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(BasinSqlError);
+    expect((failure as BasinSqlError).construct).toBe(construct);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("refuses a format other than json", async () => {
+    const { execute, db } = capture();
+    const failure = await query(db)
+      .explain("xml")
+      .catch((error: unknown) => error);
+    expect((failure as BasinSqlError).construct).toBe("EXPLAIN FORMAT XML");
+    expect(execute).not.toHaveBeenCalled();
   });
 });
 
