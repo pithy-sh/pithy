@@ -9,10 +9,12 @@ import {
   CommandFailed,
   exitStatus,
   type GateIo,
+  importedNames,
   median,
   runGate,
   STARTS,
   STARTUP_REGRESSION_THRESHOLD,
+  standIns,
   startupVerdict,
 } from "./budget";
 
@@ -105,6 +107,158 @@ describe("startupVerdict", () => {
   });
 });
 
+describe("importedNames", () => {
+  test("reads each named import from a kit package, by the module it names", () => {
+    const source = [
+      'import { artifacts } from "@pithy-sh/artifacts/src/index";',
+      'import { auth, mcp } from "@pithy-sh/auth/src/index";',
+      'import { z } from "zod";',
+    ].join("\n");
+    expect(importedNames([source])).toEqual(
+      new Map([
+        ["@pithy-sh/artifacts/src/index", new Set(["artifacts"])],
+        ["@pithy-sh/auth/src/index", new Set(["auth", "mcp"])],
+      ]),
+    );
+  });
+
+  test("leaves out type-only imports, which the bundle never loads", () => {
+    const source = [
+      'import type { Capability } from "@pithy-sh/core/src/capability/capability";',
+      'import { type Board, leaderboard } from "@pithy-sh/leaderboard/src/index";',
+    ].join("\n");
+    expect(importedNames([source])).toEqual(new Map([["@pithy-sh/leaderboard/src/index", new Set(["leaderboard"])]]));
+  });
+
+  test("reads an import that spans lines, takes the exported name of an alias, and merges sources", () => {
+    const first = 'import {\n  vector,\n  filterable as indexed,\n} from "@pithy-sh/vector/src/index";';
+    const second =
+      'import { vector } from "@pithy-sh/vector/src/index";\nimport { ledger } from "@pithy-sh/ledger/src/index";';
+    expect(importedNames([first, second])).toEqual(
+      new Map([
+        ["@pithy-sh/vector/src/index", new Set(["vector", "filterable"])],
+        ["@pithy-sh/ledger/src/index", new Set(["ledger"])],
+      ]),
+    );
+  });
+
+  test("ignores an import written in a comment", () => {
+    const source =
+      '// import { lakehouse } from "@pithy-sh/lakehouse/src/index";\n * import { x } from "@pithy-sh/x/src/index";';
+    expect(importedNames([source])).toEqual(new Map());
+  });
+
+  test("refuses a default or namespace import from a kit package, which no stand-in could answer", () => {
+    expect(() => importedNames(['import * as kit from "@pithy-sh/core/src/index";'])).toThrow(/named imports/);
+    expect(() => importedNames(['import kit from "@pithy-sh/core/src/index";'])).toThrow(/named imports/);
+  });
+});
+
+describe("standIns", () => {
+  const imports = new Map([
+    ["@pithy-sh/core/src/index", new Set(["controlplane"])],
+    ["@pithy-sh/lakehouse/src/index", new Set(["lakehouse"])],
+  ]);
+
+  test("writes an empty capability package for a kit package the base does not have", () => {
+    const files = standIns({
+      dependencies: ["@pithy-sh/core", "@pithy-sh/lakehouse"],
+      imports,
+      present: new Map([["@pithy-sh/core", "packages/core"]]),
+    });
+    expect(files.map((file) => file.path)).toEqual([
+      "packages/lakehouse/package.json",
+      "packages/lakehouse/src/index.ts",
+    ]);
+    expect(JSON.parse(files[0]?.text ?? "")).toEqual({
+      name: "@pithy-sh/lakehouse",
+      version: "0.0.0",
+      private: true,
+      type: "module",
+      dependencies: { "@pithy-sh/core": "workspace:*" },
+    });
+    expect(files[1]?.text).toBe(
+      [
+        'import { defineCapability } from "@pithy-sh/core/src/capability/capability";',
+        "",
+        'export const lakehouse = () => defineCapability({ name: "lakehouse", requiredBindings: [] });',
+        "",
+      ].join("\n"),
+    );
+  });
+
+  test("writes nothing when the base has every package", () => {
+    expect(
+      standIns({
+        dependencies: ["@pithy-sh/core", "@pithy-sh/lakehouse"],
+        imports,
+        present: new Map([
+          ["@pithy-sh/core", "packages/core"],
+          ["@pithy-sh/lakehouse", "packages/lakehouse"],
+        ]),
+      }),
+    ).toEqual([]);
+  });
+
+  test("refuses a package name or module path that would write outside its own directory", () => {
+    const present = new Map([["@pithy-sh/core", "packages/core"]]);
+    expect(() => standIns({ dependencies: ["@pithy-sh/../../escape"], imports: new Map(), present })).toThrow(
+      /not a kit package name/,
+    );
+    expect(() =>
+      standIns({
+        dependencies: ["@pithy-sh/sso"],
+        imports: new Map([["@pithy-sh/sso/../../escape", new Set(["sso"])]]),
+        present,
+      }),
+    ).toThrow(/not a module path/);
+  });
+
+  test("exports every name imported from the package, each a capability of its own name", () => {
+    const [, module] = standIns({
+      dependencies: ["@pithy-sh/core", "@pithy-sh/sso"],
+      imports: new Map([["@pithy-sh/sso/src/index", new Set(["sso", "saml"])]]),
+      present: new Map([["@pithy-sh/core", "packages/core"]]),
+    });
+    expect(module?.path).toBe("packages/sso/src/index.ts");
+    expect(module?.text).toContain('export const sso = () => defineCapability({ name: "sso", requiredBindings: [] });');
+    expect(module?.text).toContain(
+      'export const saml = () => defineCapability({ name: "saml", requiredBindings: [] });',
+    );
+  });
+
+  test("writes one module per path imported, and a package for a dependency nothing imports", () => {
+    const files = standIns({
+      dependencies: ["@pithy-sh/sso", "@pithy-sh/quiet"],
+      imports: new Map([
+        ["@pithy-sh/sso/src/index", new Set(["sso"])],
+        ["@pithy-sh/sso/src/saml/capability", new Set(["saml"])],
+      ]),
+      present: new Map([["@pithy-sh/core", "packages/core"]]),
+    });
+    expect(files.map((file) => file.path)).toEqual([
+      "packages/sso/package.json",
+      "packages/sso/src/index.ts",
+      "packages/sso/src/saml/capability.ts",
+      "packages/quiet/package.json",
+    ]);
+  });
+
+  test("ignores a dependency outside the kit, which the base installs from the registry", () => {
+    expect(standIns({ dependencies: ["hono"], imports: new Map(), present: new Map() })).toEqual([]);
+  });
+
+  test("refuses to write over a base directory that holds another package", () => {
+    expect(() =>
+      standIns({
+        dependencies: ["@pithy-sh/lakehouse"],
+        imports,
+        present: new Map([["@pithy-sh/lake", "packages/lakehouse"]]),
+      }),
+    ).toThrow(/packages\/lakehouse/);
+  });
+});
+
 describe("exitStatus", () => {
   test("is the child's own status when it exited", () => {
     expect(exitStatus({ status: 0, signal: null })).toBe(0);
@@ -128,6 +282,24 @@ const BASE = "/tmp/startup-base-test";
 const BASE_REFERENCE = join(BASE, "tooling", "startup");
 const WRANGLER = join(HEAD, "node_modules", ".bin", "wrangler");
 
+/** This tree's reference Worker and the base's packages, as the gate reads them: every kit package present. */
+const FILES: Record<string, string> = {
+  [join(HEAD, "package.json")]: JSON.stringify({
+    dependencies: {
+      "@pithy-sh/core": "workspace:*",
+      "@pithy-sh/leaderboard": "workspace:*",
+      hono: "^4.13.2",
+    },
+  }),
+  [join(HEAD, "src", "composition.ts")]: [
+    'import { controlplane } from "@pithy-sh/core/src/index";',
+    'import { leaderboard } from "@pithy-sh/leaderboard/src/index";',
+  ].join("\n"),
+  [join(HEAD, "src", "composition.test.ts")]: 'import lakehouse from "@pithy-sh/lakehouse/src/index";',
+  [join(BASE, "packages", "core", "package.json")]: JSON.stringify({ name: "@pithy-sh/core" }),
+  [join(BASE, "packages", "leaderboard", "package.json")]: JSON.stringify({ name: "@pithy-sh/leaderboard" }),
+};
+
 interface Call {
   command: string;
   args: readonly string[];
@@ -145,8 +317,11 @@ function fakeIo(
     activeMs?: (cwd: string) => number;
     output?: (cwd: string) => string | undefined;
     built?: boolean;
+    files?: Record<string, string>;
   } = {},
 ) {
+  const files = new Map(Object.entries({ ...FILES, ...options.files }));
+  const written: string[] = [];
   const calls: Call[] = [];
   const removed: string[] = [];
   const copied: [string, string][] = [];
@@ -167,6 +342,18 @@ function fakeIo(
       return "";
     },
     exists: () => options.built ?? true,
+    readText: (path) => files.get(path),
+    list: (dir) => [
+      ...new Set(
+        [...files.keys()]
+          .filter((path) => path.startsWith(`${dir}/`))
+          .map((path) => path.slice(dir.length + 1).split("/")[0] ?? ""),
+      ),
+    ],
+    writeText: (path, text) => {
+      written.push(path);
+      files.set(path, text);
+    },
     copyTree: (from, to) => {
       copied.push([from, to]);
     },
@@ -187,7 +374,7 @@ function fakeIo(
   };
   const measured = () => calls.filter((call) => call.command === WRANGLER).map((call) => call.cwd);
   const cleaned = () => removed.includes(BASE);
-  return { io, calls, removed, copied, out: () => out.join(""), interrupts, measured, cleaned };
+  return { io, calls, removed, copied, written, files, out: () => out.join(""), interrupts, measured, cleaned };
 }
 
 const PR = { root: ROOT, args: ["--base", "abc123"], event: "pull_request" };
@@ -352,6 +539,54 @@ describe("runGate", () => {
     const world = fakeIo();
     expect(await runGate(world.io, { ...PR, args: ["--base", "-x"] })).toBe(1);
     expect(world.calls).toEqual([]);
+  });
+
+  test("writes nothing into a base that has every package the reference Worker composes", async () => {
+    const world = fakeIo();
+    expect(await runGate(world.io, PR)).toBe(0);
+    expect(world.written).toEqual([]);
+  });
+
+  test("writes a stand-in for a package the base lacks before installing, so the base composes it empty", async () => {
+    const order: string[] = [];
+    const world = fakeIo({
+      files: {
+        [join(HEAD, "package.json")]: JSON.stringify({
+          dependencies: { "@pithy-sh/core": "workspace:*", "@pithy-sh/lakehouse": "workspace:*" },
+        }),
+        [join(HEAD, "src", "composition.ts")]: 'import { lakehouse } from "@pithy-sh/lakehouse/src/index";',
+      },
+    });
+    const { run, writeText } = world.io;
+    world.io.run = (command, args, cwd) => {
+      if (command === "bun" && args[0] === "install") order.push("install");
+      return run(command, args, cwd);
+    };
+    world.io.writeText = (path, text) => {
+      order.push(path);
+      writeText(path, text);
+    };
+    world.io.copyTree = (from, to) => {
+      order.push("copy");
+      world.copied.push([from, to]);
+    };
+    expect(await runGate(world.io, PR)).toBe(0);
+    const module = join(BASE, "packages", "lakehouse", "src", "index.ts");
+    expect(order).toEqual(["copy", join(BASE, "packages", "lakehouse", "package.json"), module, "install"]);
+    expect(world.files.get(module)).toContain("export const lakehouse = () => defineCapability(");
+    expect(world.out()).toMatch(/@pithy-sh\/lakehouse/);
+  });
+
+  test("a stand-in it cannot write fails closed and installs nothing", async () => {
+    const world = fakeIo({
+      files: {
+        [join(HEAD, "package.json")]: JSON.stringify({ dependencies: { "@pithy-sh/lakehouse": "workspace:*" } }),
+        [join(BASE, "packages", "lakehouse", "package.json")]: JSON.stringify({ name: "@pithy-sh/lake" }),
+      },
+    });
+    expect(await runGate(world.io, PR)).not.toBe(0);
+    expect(world.calls.some((call) => call.command === "bun" && call.args[0] === "install")).toBe(false);
+    expect(world.cleaned()).toBe(true);
   });
 
   test("fetches a base the shallow checkout does not have", async () => {

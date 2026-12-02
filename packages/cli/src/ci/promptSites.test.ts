@@ -104,6 +104,7 @@ const SITES: Record<string, PromptSite> = {
     kind: "mixed",
     gatedBy: "commands/privacy.ts",
   },
+  "commands/lakehouse.ts": { prompts: ["teardownPrompt"], kind: "required", gatedBy: "commands/lakehouse.ts" },
   "commands/provision.ts": { prompts: ["confirmPrompt"], kind: "required", gatedBy: "commands/provision.ts" },
   "commands/remove.ts": { prompts: ["dropConfirm"], kind: "required", gatedBy: "commands/remove.ts" },
   // Retiring a field-key version past its guard has no default and no flag: only a person typing it back (#390).
@@ -308,6 +309,15 @@ const REQUIRED: readonly {
         json: false,
         ...(interactive ? { prompt: async () => "" } : {}),
       }),
+  },
+  {
+    site: "commands/lakehouse.ts",
+    prompt: "teardownPrompt",
+    flag: "--confirm-reset",
+    person: true,
+    handedOff: "teardownPrompt",
+    run: (interactive) =>
+      assertResetConfirmed({ env: "prod", json: false, ...(interactive ? { prompt: async () => "" } : {}) }),
   },
   {
     site: "commands/vector.ts",

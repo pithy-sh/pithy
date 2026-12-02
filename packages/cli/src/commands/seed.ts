@@ -190,6 +190,7 @@ const SeedPayload = z
                     kv: Writes("kv"),
                     r2: Writes("r2"),
                     media: Writes("media"),
+                    lakehouse: Writes("lakehouse").optional(),
                   })
                   .describe("One seed set's outcome."),
               )

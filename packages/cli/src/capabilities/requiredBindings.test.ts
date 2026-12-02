@@ -90,6 +90,7 @@ const SHIPPED_MANIFESTS = [
   "core",
   "email",
   "i18n",
+  "lakehouse",
   "leaderboard",
   "ledger",
   "matchmaking",

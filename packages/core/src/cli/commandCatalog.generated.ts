@@ -1326,6 +1326,50 @@ export const COMMANDS = {
     },
     "groups": []
   },
+  "lakehouse sync": {
+    "positionals": [],
+    "flags": {
+      "--env": {
+        "type": "string",
+        "required": false,
+        "repeatable": false,
+        "default": "dev"
+      },
+      "--keep-superseded": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
+      "--json": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      }
+    },
+    "groups": []
+  },
+  "lakehouse teardown": {
+    "positionals": [],
+    "flags": {
+      "--env": {
+        "type": "string",
+        "required": false,
+        "repeatable": false,
+        "default": "dev"
+      },
+      "--confirm-reset": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--json": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      }
+    },
+    "groups": []
+  },
   "mcp connect": {
     "positionals": [],
     "flags": {
@@ -2737,7 +2781,11 @@ export const COMMANDS = {
           "images:write",
           "stream:write",
           "queues:write",
-          "artifacts:write"
+          "artifacts:write",
+          "basin-sql:read",
+          "basin-catalog:write",
+          "pipelines:send",
+          "pipelines:write"
         ]
       },
       "--json": {
@@ -2820,7 +2868,11 @@ export const COMMANDS = {
           "images:write",
           "stream:write",
           "queues:write",
-          "artifacts:write"
+          "artifacts:write",
+          "basin-sql:read",
+          "basin-catalog:write",
+          "pipelines:send",
+          "pipelines:write"
         ]
       },
       "--keep-previous": {
@@ -3437,6 +3489,7 @@ export const GROUPS = [
   "docs",
   "email",
   "feature",
+  "lakehouse",
   "mcp",
   "media",
   "payments",

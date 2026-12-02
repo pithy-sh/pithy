@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineTable } from "@pithy-sh/basin/src/table/define";
+import { gameEvents, manifest, PageView, pageViews } from "@pithy-sh/basin/src/testing/exampleTables";
+import { ACCOUNT, BUCKET, querySuccess } from "@pithy-sh/basin/src/testing/probe";
+import { profilePermissions, resolveTokenProfiles } from "@pithy-sh/cloudflare/src/tokens/profiles";
+import { RUNTIME_TOKEN_SECRET } from "@pithy-sh/cloudflare/src/tokens/runtime";
+import { defineCapability } from "@pithy-sh/core/src/capability/capability";
+import { CapabilityManifest } from "@pithy-sh/core/src/capability/manifest";
+import { createBackend } from "@pithy-sh/core/src/createBackend";
+import type { PithyError } from "@pithy-sh/core/src/error/pithyError";
+import { resetSharedSecrets } from "@pithy-sh/secrets/src/sharedSecretsStore";
+import { stubSecrets } from "@pithy-sh/secrets/src/test-utils/secretFixtures";
+import { afterEach, describe, expect, expectTypeOf, test, vi } from "vitest";
+import { isLakehouseCapability, lakehouse } from "./capability";
+import { defineLakehouse } from "./define/lakehouse";
+import { EMPTY_LOCKFILE, withLockEntry } from "./lock/lockfile";
+import { lakehouseSecretsRegistry } from "./secret/registry";
+import { PACKAGE_VERSION } from "./version.generated";
+
+afterEach(() => {
+  resetSharedSecrets();
+  vi.unstubAllGlobals();
+});
+
+/** Stands in for the secrets capability `dependsOn` names; the token itself is stubbed. */
+const secretsStandIn = defineCapability({ name: "secrets", requiredBindings: [] });
+
+const analytics = defineLakehouse({ name: "analytics", tables: [pageViews] });
+const telemetry = defineLakehouse({ name: "telemetry", tables: [gameEvents] });
+const entry = { accountId: ACCOUNT, bucket: BUCKET, prefix: "shop_prod_analytics", versions: manifest };
+const lock = withLockEntry(withLockEntry(EMPTY_LOCKFILE, "prod", "analytics", entry), "prod", "telemetry", {
+  ...entry,
+  prefix: "shop_prod_telemetry",
+});
+
+const view = {
+  tenantId: "site-1",
+  sessionId: "s1",
+  page: "/pricing",
+  pageType: "pricing",
+  referrerHost: null,
+  utmSource: null,
+  occurredAt: new Date(),
+};
+
+describe("lakehouse()", () => {
+  test("declares its version, the secrets it depends on, and the token keys it adds", () => {
+    const capability = lakehouse({ lakehouses: [analytics], lock });
+    expect(capability.name).toBe("lakehouse");
+    expect(capability.version).toBe(PACKAGE_VERSION);
+    expect(capability.dependsOn).toEqual(["secrets"]);
+    expect(capability.requiredBindings).toEqual([]);
+    expect(capability.runtimePermissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
+    expect(capability.ciPermissions).toEqual(["r2:write", "basin-catalog:write", "pipelines:write", "pipelines:send"]);
+    expect(Object.keys(capability.secretRegistry ?? {})).toEqual([RUNTIME_TOKEN_SECRET]);
+    expect(isLakehouseCapability(capability)).toBe(true);
+    expect(capability.lakehouseConfig.lock).toEqual(lock);
+  });
+
+  test("the query token is minted at R2 Read, the narrowest storage level, and never R2 Write", () => {
+    const runtime = resolveTokenProfiles([lakehouse({ lakehouses: [analytics], lock })]).runtime;
+    if (runtime === undefined) throw new Error("lakehouse composes a runtime token");
+    expect(runtime.permissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
+    // The mint request itself: one account-scoped policy, and no write group on R2 in it.
+    const [policy, ...rest] = profilePermissions(runtime, ACCOUNT);
+    expect(rest).toEqual([]);
+    expect(policy?.permissionGroupNames).toEqual(["Workers R2 SQL Read", "Workers R2 Storage Read", "Pipelines Send"]);
+    expect(policy?.resources).toEqual({ [`com.cloudflare.api.account.${ACCOUNT}`]: "*" });
+    expect(policy?.permissionGroupNames.some((name) => /Write|Edit/.test(name))).toBe(false);
+  });
+
+  test("refuses two lakehouses with one name, and a lockfile that does not validate", () => {
+    const codeOf = (run: () => unknown) => {
+      try {
+        run();
+      } catch (error) {
+        return (error as PithyError).payload.code;
+      }
+      return undefined;
+    };
+    expect(codeOf(() => lakehouse({ lakehouses: [analytics, analytics] }))).toBe("lakehouse/invalid_config");
+    expect(codeOf(() => lakehouse({ lakehouses: [analytics], lock: { format: 2 } }))).toBe("lakehouse/invalid_config");
+  });
+});
+
+describe("the manifest", () => {
+  test("says when to enable it in terms of the tables, never the word lakehouse", () => {
+    const manifest = CapabilityManifest.parse(
+      JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "pithy.manifest.json"), "utf8")),
+    );
+    expect(manifest.whenToEnable).toMatch(/event and telemetry tables/);
+    expect(manifest.whenToEnable).not.toMatch(/lakehouse/i);
+  });
+});
+
+describe("stream binding names across lakehouses", () => {
+  test("refuses two tables whose stream bindings share one name, naming both", () => {
+    const pages = defineLakehouse({
+      name: "analyticsPage",
+      tables: [defineTable({ name: "views", namespace: "analytics", schema: PageView, timeField: "occurredAt" })],
+    });
+    let failure: PithyError | undefined;
+    try {
+      lakehouse({ lakehouses: [analytics, pages] });
+    } catch (error) {
+      failure = error as PithyError;
+    }
+    expect(failure?.payload.code).toBe("lakehouse/invalid_config");
+    expect(failure?.payload.message).toMatch(/LAKEHOUSE_ANALYTICS_PAGE_VIEWS/);
+    expect(failure?.payload.message).toMatch(/analytics\.pageViews/);
+    expect(failure?.payload.message).toMatch(/analyticsPage\.views/);
+  });
+});
+
+describe("c.var.lakehouse through createBackend", () => {
+  test("serves one typed surface per named lakehouse, and a write lands through its own binding", async () => {
+    const sent: Record<string, unknown[]> = { views: [], games: [] };
+    const app = createBackend({
+      capabilities: [secretsStandIn, lakehouse({ lakehouses: [analytics, telemetry], lock })],
+    });
+    app.post("/views", async (c) => {
+      expectTypeOf(c.var.lakehouse.analytics.pageViews.insert).parameter(0).toEqualTypeOf<
+        readonly {
+          tenantId: string;
+          sessionId: string;
+          page: string;
+          pageType: string;
+          referrerHost: string | null;
+          utmSource: string | null;
+          occurredAt: Date;
+        }[]
+      >();
+      const result = await c.var.lakehouse.analytics.pageViews.insert([view]);
+      await c.var.lakehouse.telemetry.gameEvents.insert([
+        { playerId: "p1", score: 3, mode: null, occurredAt: new Date() },
+      ]);
+      return c.json({ committed: result.committed, names: Object.keys(c.var.lakehouse) });
+    });
+    const response = await app.request(
+      "/views",
+      { method: "POST" },
+      {
+        ENVIRONMENT: "prod",
+        LAKEHOUSE_ANALYTICS_PAGE_VIEWS: { send: async (rows: unknown[]) => sent.views?.push(...rows) },
+        LAKEHOUSE_TELEMETRY_GAME_EVENTS: { send: async (rows: unknown[]) => sent.games?.push(...rows) },
+      },
+    );
+    expect(await response.json()).toEqual({ committed: 1, names: ["analytics", "telemetry"] });
+    expect(sent.views).toHaveLength(1);
+    expect(sent.games).toHaveLength(1);
+  });
+
+  test("reads take the runtime token through the secrets reader", async () => {
+    stubSecrets(lakehouseSecretsRegistry, { [RUNTIME_TOKEN_SECRET]: "runtime-token" });
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      seen.push(new Headers(init.headers).get("authorization") ?? "");
+      return Response.json({
+        ...querySuccess,
+        result: {
+          ...querySuccess.result,
+          schema: [{ name: "page", descriptor: { type: { name: "string" }, nullable: false } }],
+          rows: [{ page: "/pricing" }],
+        },
+      });
+    });
+    const app = createBackend({ capabilities: [secretsStandIn, lakehouse({ lakehouses: [analytics], lock })] });
+    app.get("/top", async (c) => {
+      const rows = await c.var.lakehouse.analytics.pageViews
+        .query()
+        .select("page")
+        .where("tenantId", "=", "site-1")
+        .where("occurredAt", ">=", new Date("2026-11-01T00:00:00Z"))
+        .where("occurredAt", "<", new Date("2026-11-02T00:00:00Z"))
+        .execute();
+      return c.json(rows);
+    });
+    const response = await app.request("/top", {}, { ENVIRONMENT: "prod" });
+    expect(await response.json()).toEqual([{ page: "/pricing" }]);
+    expect(seen).toEqual(["Bearer runtime-token"]);
+  });
+
+  test("a refused query reaches the wire as lakehouse/query_refused, never a Basin error", async () => {
+    const app = createBackend({ capabilities: [secretsStandIn, lakehouse({ lakehouses: [analytics], lock })] });
+    app.get("/top", async (c) => c.json(await c.var.lakehouse.analytics.pageViews.query().select("page").execute()));
+    const response = await app.request("/top", {}, { ENVIRONMENT: "prod" });
+    expect(response.status).toBe(500);
+    expect(JSON.stringify(await response.json())).toContain("lakehouse/query_refused");
+  });
+
+  test("a Worker composing no lakehouse serves an empty registry", async () => {
+    const app = createBackend({ capabilities: [] });
+    app.get("/", (c) => c.json(Object.keys(c.var.lakehouse as object)));
+    expect(await (await app.request("/", {}, {})).json()).toEqual([]);
+  });
+});

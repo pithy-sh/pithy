@@ -57,6 +57,7 @@ Each one is a package you add to a Worker with `pithy add <name>`, and each runs
 | [`storage`](https://pithy.sh/docs/capabilities/storage/) | Files in your own R2, with an owner, a quota and revocable share links. |
 | [`media`](https://pithy.sh/docs/capabilities/media/) | Images, video, audio and documents, with direct upload and optional enrichment. |
 | [`vector`](https://pithy.sh/docs/capabilities/vector/) | Semantic search on Workers AI and Vectorize. |
+| [`lakehouse`](packages/lakehouse/README.md) | Event and telemetry tables on Cloudflare Basin, typed from one Zod object. |
 | [`i18n`](https://pithy.sh/docs/capabilities/i18n/) | A translator seam every screen, error and email renders through. |
 | [`support`](https://pithy.sh/docs/capabilities/support/) | An inbound inbox, classified on your own AI binding. |
 | [`testers`](https://pithy.sh/docs/capabilities/testers/) | The Google Play closed-test roster and its fourteen-day clock. |

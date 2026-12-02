@@ -1546,6 +1546,48 @@
         "$.claude.reason": "null | string"
       }
     },
+    "lakehouse sync": {
+      "schemaVersion": 1,
+      "payload": {
+        "$": "object",
+        "$.command": "\"lakehouse sync\"",
+        "$.env": "string",
+        "$.lockfile": "string",
+        "$.lakehouses": "array",
+        "$.lakehouses[]": "object",
+        "$.lakehouses[].lakehouse": "string",
+        "$.lakehouses[].bucket": "string",
+        "$.lakehouses[].bucketCreated": "boolean",
+        "$.lakehouses[].catalogEnabled": "boolean",
+        "$.lakehouses[].actions": "array",
+        "$.lakehouses[].actions[]": "object",
+        "$.lakehouses[].actions[].table": "string",
+        "$.lakehouses[].actions[].action": "string",
+        "$.lakehouses[].actions[].name": "string",
+        "$.lakehouses[].tables": "array",
+        "$.lakehouses[].tables[]": "object",
+        "$.lakehouses[].tables[].table": "string",
+        "$.lakehouses[].tables[].binding": "string",
+        "$.lakehouses[].tables[].stream": "string",
+        "$.lakehouses[].tables[].tableName": "string",
+        "$.lakehouses[].workers": "array",
+        "$.lakehouses[].workers[]": "string"
+      }
+    },
+    "lakehouse teardown": {
+      "schemaVersion": 1,
+      "payload": {
+        "$": "object",
+        "$.command": "\"lakehouse teardown\"",
+        "$.env": "string",
+        "$.lakehouses": "array",
+        "$.lakehouses[]": "object",
+        "$.lakehouses[].lakehouse": "string",
+        "$.lakehouses[].bucket": "null | string",
+        "$.lakehouses[].deleted": "array",
+        "$.lakehouses[].deleted[]": "string"
+      }
+    },
     "mcp connect": {
       "schemaVersion": 1,
       "payload": {
@@ -2464,6 +2506,9 @@
         "$.workers[].sets[].media": "array",
         "$.workers[].sets[].media[]": "object",
         "$.workers[].sets[].media[]{}": "unknown",
+        "$.workers[].sets[].lakehouse": "array?",
+        "$.workers[].sets[].lakehouse[]": "object",
+        "$.workers[].sets[].lakehouse[]{}": "unknown",
         "$.workers[].skippedByEnv": "array",
         "$.workers[].skippedByEnv[]": "string",
         "$.workers[].shared": "array",

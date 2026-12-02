@@ -207,6 +207,7 @@ One page per command, under [`docs/commands/`](commands/). Every page carries th
 | `pithy env` | [`commands/env.md`](commands/env.md) — Report every Worker's environments, bindings, and ids |
 | `pithy feature` | [`commands/feature.md`](commands/feature.md) — Feature environment lifecycle |
 | `pithy init` | [`commands/init.md`](commands/init.md) — Scaffold a new Pithy project |
+| `pithy lakehouse` | [`commands/lakehouse.md`](commands/lakehouse.md) — Build the lakehouse tables on Cloudflare Basin, and tear down their write paths |
 | `pithy mcp` | [`commands/mcp.md`](commands/mcp.md) — Serve your Worker's admin routes to an AI agent, over MCP |
 | `pithy media` | [`commands/media.md`](commands/media.md) — Provision and manage the media backends |
 | `pithy migrate` | [`commands/migrate.md`](commands/migrate.md) — Run each Worker's migration registry |
@@ -1036,6 +1037,7 @@ COMMANDS
      storage    Provision and manage the storage infrastructure
      support    Provision and manage the support inbox infrastructure
      testers    Run a closed test: cohorts, roster, the clock, and the daily pass
+   lakehouse    Sync and tear down the lakehouse tables on Cloudflare Basin
    turnstile    Provision and manage Turnstile widgets
       vector    Provision, reset, and re-embed the vector indexes
 

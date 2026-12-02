@@ -79,6 +79,16 @@ export const PERMISSION_GROUPS = {
   // destroy` reaps them, because a repo costs storage and nothing else deletes one, so `ci-system` carries it wherever
   // a composition binds `artifacts`. The account catalog names the group Write; the API schema's label says Edit. A Worker creates, reads and mints through its binding and needs no API token for any of it.
   "artifacts:write": ["Artifacts Write"],
+  // **Basin: Cloudflare's lakehouse, for `@pithy-sh/lakehouse`.** Each account-scoped group is named exactly as its
+  // OAuth scope in `GET /oauth/scopes`, which is how both columns are held to Cloudflare's own lists. `basin-sql:read`
+  // runs queries, and with `r2:read` beside it is what the runtime token reads a table with: a table's S3 credentials
+  // inherit the token's R2 level, so the read path never asks for R2 write. `basin-catalog:write` and `pipelines:write`
+  // build the tables, streams, sinks and pipelines `pithy lakehouse sync` makes. `pipelines:send` posts rows to a
+  // stream over HTTP, where no stream binding reaches.
+  "basin-sql:read": ["Workers R2 SQL Read"],
+  "basin-catalog:write": ["Workers R2 Data Catalog Write"],
+  "pipelines:send": ["Pipelines Send"],
+  "pipelines:write": ["Pipelines Write"],
 } as const;
 
 /** A known permission key — one of {@link PERMISSION_GROUPS}'s keys. */
@@ -123,6 +133,10 @@ export const OAUTH_SCOPES = {
   "stream:write": ["stream.write"],
   "queues:write": ["queues.write"],
   "artifacts:write": ["artifacts.write"],
+  "basin-sql:read": ["r2-catalog-sql.read"],
+  "basin-catalog:write": ["r2-catalog.write"],
+  "pipelines:send": ["pipelines.send"],
+  "pipelines:write": ["pipelines.write"],
 } as const satisfies Record<PermissionKey, readonly string[]>;
 
 /**

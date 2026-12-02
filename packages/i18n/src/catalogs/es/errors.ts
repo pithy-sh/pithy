@@ -251,6 +251,10 @@ export const esErrors: MessageCatalog = {
   "artifacts/invalid_name": "Ese nombre de repositorio no es válido.",
   "artifacts/name_taken": "Ese nombre de repositorio ya está en uso.",
   "artifacts/invalid_config": "La configuración de repositorios no es válida.",
+  "lakehouse/invalid_row": "Esa fila no es válida. No se envió nada.",
+  "lakehouse/query_refused": "Esa consulta no se puede ejecutar.",
+  "lakehouse/not_synced": "Los datos analíticos aún no están disponibles.",
+  "lakehouse/invalid_config": "La configuración de datos analíticos no es válida.",
 
   // Testers.
   "testers/cohort_not_found": "Ese grupo de pruebas no existe.",

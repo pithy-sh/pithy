@@ -41,6 +41,12 @@ export const KIT_ADD_FACTS = {
     "peerCapabilities": [],
     "requiredOptions": []
   },
+  "lakehouse": {
+    "peerCapabilities": [
+      "secrets"
+    ],
+    "requiredOptions": []
+  },
   "leaderboard": {
     "peerCapabilities": [],
     "requiredOptions": []

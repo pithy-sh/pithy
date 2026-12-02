@@ -74,6 +74,21 @@ export interface KvSeedGroup<
 }
 
 /**
+ * One lakehouse seed group: rows for one table of one named lakehouse. `lakehouse` and `table` match the names a
+ * Worker's `lakehouse()` declares; the table's Zod object is resolved from that composition at write time, so the
+ * fixture never redeclares it. Every row is validated against it before any is sent, and one refused row refuses the
+ * group. Rows land in the environment's newest version of the table, as the runtime's own inserts do.
+ */
+export interface LakehouseSeedGroup<Row = unknown> {
+  /** The lakehouse, as `defineLakehouse({ name })` names it. */
+  lakehouse: string;
+  /** The table, as `defineTable({ name })` names it. */
+  table: string;
+  /** The rows, in the shape the table's Zod object takes. */
+  rows: readonly Row[];
+}
+
+/**
  * One R2 object to seed: raw bytes (or a string) under a key in a bound bucket. R2 has no schema
  * layer, so the payload is opaque; the CLI writes it via the bucket manager for the target env.
  */
@@ -280,6 +295,8 @@ export interface SeedSet {
   kv?: readonly KvSeedGroup[];
   /** R2 objects. */
   r2?: readonly R2SeedItem[];
+  /** Lakehouse row groups, written over HTTP ingest into the environment's synced tables. */
+  lakehouse?: readonly LakehouseSeedGroup[];
   /** Media assets (Images/Stream), uploaded by the CLI. */
   media?: readonly MediaSeedItem[];
   /**

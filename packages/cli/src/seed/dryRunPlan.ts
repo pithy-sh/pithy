@@ -41,6 +41,15 @@ export function seedDryRunPlan(report: SeedRunReport): Plan {
       for (const r2 of set.r2) {
         data.push({ worker, store: "r2", target: `${r2.binding}/${r2.key}`, count: 1, action: "write" });
       }
+      for (const group of set.lakehouse ?? []) {
+        data.push({
+          worker,
+          store: "lakehouse",
+          target: `${group.lakehouse}.${group.table}`,
+          count: group.rows,
+          action: "write",
+        });
+      }
       for (const media of set.media) {
         data.push({ worker, store: "media", target: media.store, count: 1, action: media.action });
       }

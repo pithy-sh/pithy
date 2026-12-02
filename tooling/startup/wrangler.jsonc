@@ -1,4 +1,4 @@
-// The reference Worker `scripts/startupBudget.ts` measures: every kit capability, composed for prod.
+// The reference Worker `tooling/startup/src/budget.ts` measures: every kit capability, composed for prod.
 // It is built and profiled locally by `wrangler check startup` and never deployed, so it declares no
 // binding: startup evaluates the bundle and composes the capabilities, and reads no binding to do it.
 {

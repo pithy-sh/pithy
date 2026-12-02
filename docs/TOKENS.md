@@ -150,6 +150,8 @@ runtimePermissions: ["secrets:read", "secrets:write"]
 runtimePermissions: ["images:write", "stream:write", "analytics:read"]
 // turnstile:
 runtimePermissions: ["analytics:read"]
+// lakehouse:
+runtimePermissions: ["basin-sql:read", "r2:read", "pipelines:send"]
 ```
 
 `runtime`'s scope is the union of every composed capability's `runtimePermissions`, each key once. A capability declares no token of its own: there is no field for one. A project composing nothing that declares runtime permissions resolves `ci-system` alone and mints no runtime token.
@@ -159,6 +161,7 @@ runtimePermissions: ["analytics:read"]
 | `@pithy-sh/secrets` | `secrets:read`, `secrets:write` | The manager's at-rest rotation writes the new key set back to the Secrets Store. |
 | `@pithy-sh/media` | `images:write` while images are in Cloudflare Images, `stream:write` while video is in Stream, `analytics:read` while either is | Mints direct uploads, changes signing, deletes, and reads what was served. Both in R2: nothing. |
 | `@pithy-sh/turnstile` | `analytics:read` | Reads a real widget's challenge outcomes, filtered by its sitekey. A test-key environment makes no call. |
+| `@pithy-sh/lakehouse` | `basin-sql:read`, `r2:read`, `pipelines:send` | Queries its tables through Basin SQL, and posts rows over HTTP where no stream binding reaches. |
 
 **One token per environment.** `runtime` is minted into the Secrets Store at `<project>-<env>-runtime-cf-api-token` and bound into every Worker of that environment that calls Cloudflare as `RUNTIME_CF_API_TOKEN` — the secrets manager, the media host, and your app Worker. Revoking staging's leaves production reading. `pithy secrets provision` mints it for each environment, and `pithy token mint runtime --env <env>` writes the same entry under the same token name, so the two cannot leave an environment holding two.
 
@@ -174,6 +177,10 @@ Two things to know before you mint it:
 
 - **The minter must hold every runtime permission too.** Cloudflare refuses to delegate a permission the caller does not hold, so the bootstrap token needs the groups, or the signed-in session needs their scopes. `pithy cloudflare connect` asks for every scope the composition needs, so a session made after you add media can mint it. A session made before cannot: connect again.
 - **A token that already exists needs a rotate, not a mint.** Compose media after `runtime` was minted for secrets alone, and the token lacks Images Write, Stream Write and Account Analytics Read. Compose turnstile after it, and the token lacks Account Analytics Read. A mint hands back a fresh value with the old policies. `pithy token list` reports it as missing a grant and names the rotate. Until it is rotated, an analytics read on it answers `media/analytics_forbidden` or `turnstile/analytics_forbidden`, 409, naming Account Analytics Read and the rotate that adds it.
+
+**Lakehouse holds its query token at R2 Read, never R2 Write.** A Basin table's S3 credentials carry the id of the token that loads it and inherit its R2 storage level, so a query token holding R2 Write would hand R2 Write to anything that loads a table with it. Nothing in the read path writes R2, and no capability puts R2 Write in `runtimePermissions`. `ci-system` carries the write half lakehouse needs: Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write, through `ciPermissions`.
+
+**A sink holds a token of its own, and Cloudflare holds it, never a Worker.** A Basin sink writes its table with the token it was created with, and a signed-in session expires. So `pithy lakehouse sync` mints one account token per sink, `<project>-<env>-lakehouse-<sink>`, carrying Basin Catalog Write and R2 Write, hands it to the sink and keeps no copy. Retiring a table version deletes its sink and that token with it. A catalog whose tables declare compaction or snapshot expiration stores one more, `<project>-<env>-lakehouse-<name>-maintenance`, minted once and recorded in the lockfile by id and by the Cloudflare permission groups it was minted with. It is replaced, deleted and minted afresh, only when the catalog holds no credential, the account no longer holds the recorded token, or the writer permissions now resolve to other groups. None of them is bound into a Worker, so the application still holds one token.
 
 ### Upgrading to one token
 

@@ -20,6 +20,7 @@ import { type OpenApiDocument, openApiDocument, type RouteGroup } from "@pithy-s
 import { routeGroupsOf } from "@pithy-sh/core/src/openapi/routeGroups";
 import { email } from "@pithy-sh/email/src/index";
 import { i18n } from "@pithy-sh/i18n/src/index";
+import { lakehouse } from "@pithy-sh/lakehouse/src/index";
 import { leaderboard } from "@pithy-sh/leaderboard/src/index";
 import { ledger } from "@pithy-sh/ledger/src/index";
 import { matchmaking } from "@pithy-sh/matchmaking/src/index";
@@ -126,6 +127,8 @@ export const KIT_COMPOSITION: Readonly<Record<string, () => Capability>> = {
   i18n: () => i18n(),
   // Contributes a gate on other capabilities' routes, and no route of its own.
   turnstile: () => turnstile(),
+  // Serves c.var.lakehouse, and no route.
+  lakehouse: () => lakehouse(),
   audit: () => audit(),
   consent: () => consent(),
   // The share-link route mounts at its own path (`/s` by default) beside the object routes.

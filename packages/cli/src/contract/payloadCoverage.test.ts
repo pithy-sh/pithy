@@ -190,6 +190,7 @@ const OPEN_SUBTREES = [
   "seed: $.devSecrets|0",
   "seed: $.workers[].sets[].d1[]",
   "seed: $.workers[].sets[].kv[]",
+  "seed: $.workers[].sets[].lakehouse[]",
   "seed: $.workers[].sets[].media[]",
   "seed: $.workers[].sets[].r2[]",
   "setup: $|0.ports.workers",
