@@ -44,8 +44,16 @@ export interface MemoryBasin {
   readonly storage: IcebergStorage;
   /** Commits the catalog applied, and those it refused. */
   readonly commits: { applied: number; refused: number };
-  /** Make a table partitioned `day(__ingest_ts)`, as a sink makes one. */
-  createTable(namespace: string, table: string, columns: readonly MemoryColumn[]): void;
+  /**
+   * Make a table partitioned `day(__ingest_ts)`, as a sink makes one, or `day(<partitionOn>)`, as `sync()`
+   * makes a derived table.
+   */
+  createTable(
+    namespace: string,
+    table: string,
+    columns: readonly MemoryColumn[],
+    options?: { readonly partitionOn?: string },
+  ): void;
   /** Commit rows as a sink does, one data file per ingest day. Returns the new snapshot's id. */
   append(
     namespace: string,
@@ -199,7 +207,7 @@ export function memoryBasin(): MemoryBasin {
     storage,
     commits,
     beforeCommit: undefined,
-    createTable(namespace, table, columns) {
+    createTable(namespace, table, columns, options = {}) {
       const fields = [
         { id: 1, name: "__ingest_ts", required: true, type: "timestamp" },
         ...columns.map((column, at) => ({
@@ -209,6 +217,9 @@ export function memoryBasin(): MemoryBasin {
           type: column.type,
         })),
       ];
+      const partitionOn = options.partitionOn ?? "__ingest_ts";
+      const source = fields.find((field) => field.name === partitionOn);
+      if (source === undefined) throw new Error(`No column ${partitionOn} to partition on`);
       tables.set(key(namespace, table), {
         "format-version": 2,
         "table-uuid": crypto.randomUUID(),
@@ -220,7 +231,10 @@ export function memoryBasin(): MemoryBasin {
         schemas: [{ type: "struct", "schema-id": 0, fields }],
         "default-spec-id": 0,
         "partition-specs": [
-          { "spec-id": 0, fields: [{ "source-id": 1, "field-id": 1000, name: "__ingest_ts_day", transform: "day" }] },
+          {
+            "spec-id": 0,
+            fields: [{ "source-id": source.id, "field-id": 1000, name: `${partitionOn}_day`, transform: "day" }],
+          },
         ],
         "last-partition-id": 1000,
         "default-sort-order-id": 0,

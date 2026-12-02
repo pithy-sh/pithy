@@ -194,6 +194,12 @@ export function createDeletes<const T extends readonly Table[]>(options: Deletes
     },
     async expire(name, { before, tenant }) {
       const table = tableOf(name);
+      if (table.derived) {
+        throw new BasinError(
+          "refused",
+          `${table.name} is derived, partitioned by its time field, not by ingest day. Clear a window by materializing it empty, or erase by field.`,
+        );
+      }
       if (!(before instanceof Date) || Number.isNaN(before.getTime())) {
         throw new BasinError("refused", "before must be a valid Date.");
       }

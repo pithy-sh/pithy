@@ -313,8 +313,12 @@ function ingestTerm(reference: Reference, { side, bound }: Bound): Node {
  * itself. A row whose time is `t` was ingested no earlier than `t - clockSkew` and no later than
  * `t + maxLateness`, so a query for `from <= t < to` also reads `__ingest_ts >= from - clockSkew` and
  * `__ingest_ts < to + maxLateness`, which prunes to the days the window can reach.
+ *
+ * A derived table is partitioned on its time column, which a bound on it prunes by itself, and its
+ * `__ingest_ts` is when `materialize()` ran, which says nothing of a row's time. It takes no ingest bound.
  */
 export function ingestBounds(candidates: readonly Node[], reference: Reference): Node[] {
+  if (reference.target.table.derived) return [];
   return boundsOn(candidates, reference, reference.target.table.timeColumn).map((bound) =>
     ingestTerm(reference, bound),
   );
@@ -410,8 +414,15 @@ function hasCurrentShape(reference: Reference, version: ReadVersion): boolean {
   });
 }
 
+/**
+ * The versions a read unions, oldest first: each table once, at its newest place in the manifest, and
+ * none whose table is known to be missing unless that leaves nothing, when the newest is read alone.
+ */
 function readable(target: ReadTarget, isMissing: ((tableName: string) => boolean) | undefined): ReadVersion[] {
-  const present = target.versions.filter((version) => isMissing?.(version.tableName) !== true);
+  const unique = target.versions.filter(
+    (version, index) => !target.versions.slice(index + 1).some((later) => later.tableName === version.tableName),
+  );
+  const present = unique.filter((version) => isMissing?.(version.tableName) !== true);
   if (present.length > 0) return present;
   const newest = target.versions.at(-1);
   return newest === undefined ? [] : [newest];

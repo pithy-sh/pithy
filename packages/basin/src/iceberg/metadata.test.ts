@@ -5,7 +5,7 @@ import { parseIcebergJson } from "icebird/src/json.js";
 import { describe, expect, it } from "vitest";
 import { BasinError } from "../error";
 import { loadTableSinkCreated, vendedConfig } from "../testing/probe";
-import { ingestDayField, parseWritableTable, StorageConfig } from "./metadata";
+import { dayField, ingestDayField, parseWritableTable, StorageConfig } from "./metadata";
 
 const SNAPSHOT = 7_349_011_839_017_336_843n;
 
@@ -94,5 +94,8 @@ describe("ingestDayField", () => {
     expect(ingestDayField(table.metadata, 0)).toBeUndefined();
     expect(ingestDayField(table.metadata, 1)).toBeUndefined();
     expect(ingestDayField(table.metadata, 7)).toBeUndefined();
+    const sourced = table.metadata.schemas[0]?.fields.find((field) => field.id === 2)?.name as string;
+    expect(dayField(table.metadata, 0, sourced)).toBe("id_day");
+    expect(dayField(table.metadata, 0, "no_such_column")).toBeUndefined();
   });
 });

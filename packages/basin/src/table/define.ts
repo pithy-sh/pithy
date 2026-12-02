@@ -113,6 +113,11 @@ export interface TableOptions<Name extends string, S extends TableSchema> {
   readonly latestWins?: LatestWinsOptions<S>;
   /** Reads of `<table>Deduped` keep one row per key. Not with `latestWins`. */
   readonly dedupe?: DedupeOptions<S>;
+  /**
+   * Written only by `materialize()`, never by `insert()`. It has no stream, pipeline or sink: `sync()`
+   * creates it through Basin Catalog, partitioned `day(<timeField>)`.
+   */
+  readonly derived?: boolean;
 }
 
 /** A latest-wins table's window, by column. */
@@ -172,6 +177,8 @@ export interface Table<
   readonly latestWins: LatestWins | undefined;
   /** Reads of the deduped virtual tables keep one row per key. */
   readonly dedupe: Dedupe | undefined;
+  /** Written only by `materialize()`, and partitioned by the day of its time column rather than its ingest day. */
+  readonly derived: boolean;
   /** The discriminator column and variants of a union table. */
   readonly discriminator:
     | { readonly field: string; readonly column: string; readonly variants: readonly Variant[] }
@@ -274,6 +281,21 @@ function windowColumns(
   });
 }
 
+/** What a derived table cannot take: it has no stream, and a rerun replaces its window rather than appending to it. */
+function checkDerived(name: string, options: TableOptions<string, TableSchema>): void {
+  for (const option of ["maxLateness", "clockSkew"] as const) {
+    if (options[option] !== undefined)
+      throw new BasinError("invalid_table", `${name}: a derived table has no stream, so it takes no ${option}.`);
+  }
+  for (const option of ["latestWins", "dedupe"] as const) {
+    if (options[option] !== undefined)
+      throw new BasinError(
+        "invalid_table",
+        `${name}: a derived table takes no ${option}. materialize() replaces a window's rows on every run, so the table never holds a stale or repeated copy.`,
+      );
+  }
+}
+
 function asList(value: string | readonly string[]): readonly string[] {
   return typeof value === "string" ? [value] : value;
 }
@@ -322,6 +344,9 @@ function windowOptions(
  *
  * `latestWins` makes every read keep the newest row per key. `dedupe` adds `<table>Deduped`, and a
  * `<variant><Table>Deduped` per variant, whose reads keep one row per key. Both are window reads.
+ *
+ * `derived: true` makes a table only `materialize()` writes: no stream, pipeline or sink, created through
+ * Basin Catalog partitioned by the day of its time field, and refused by `insert()`.
  */
 export function defineTable<
   const Name extends string,
@@ -408,6 +433,8 @@ export function defineTable<
     throw new BasinError("invalid_table", `${name}: tenantField "${options.tenantField}" is not a field.`);
   }
   checkMaintenance(name, options.maintenance);
+  const derived = options.derived === true;
+  if (derived) checkDerived(name, options as TableOptions<string, TableSchema>);
   const windows = windowOptions(name, options as Parameters<typeof windowOptions>[1], shapes);
 
   return {
@@ -425,6 +452,7 @@ export function defineTable<
     maintenance: options.maintenance,
     latestWins: windows.latestWins,
     dedupe: windows.dedupe,
+    derived,
     discriminator,
   };
 }

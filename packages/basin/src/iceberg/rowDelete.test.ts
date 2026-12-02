@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { BasinError } from "../error";
 import { type MemoryBasin, memoryBasin } from "../testing/memoryBasin";
 import type { IcebergTableMetadata } from "./metadata";
-import { stageRowDelete, writeCodec } from "./rowDelete";
+import { stageRowDelete } from "./rowDelete";
 import type { IcebergStorage } from "./storage";
 
 const NS = "analytics";
@@ -173,14 +173,5 @@ describe("stageRowDelete", () => {
     await expect(
       stageRowDelete({ metadata: respecced, storage: basin.storage, filter: { equals: {}, ingestBefore: DAY_TWO } }),
     ).rejects.toMatchObject({ kind: "refused" });
-  });
-});
-
-describe("writeCodec", () => {
-  it("writes with the table's codec when icebird can, and Snappy when it cannot", () => {
-    expect(writeCodec(undefined)).toBeUndefined();
-    expect(writeCodec("snappy")).toBe("SNAPPY");
-    expect(writeCodec("uncompressed")).toBe("UNCOMPRESSED");
-    expect(writeCodec("zstd")).toBe("SNAPPY");
   });
 });

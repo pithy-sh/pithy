@@ -184,6 +184,57 @@ describe("sync", () => {
     expect(second.actions.map((action) => action.action)).toContain("drop-empty-version");
   });
 
+  it("moves a reverted schema's version, still live under retire: false, to newest instead of listing it twice", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    const changed = await run(account, [gameEvents], first.versions, { retire: false });
+    account.land();
+    const before = account.writes().length;
+    const reverted = await run(account, [gameEventsV1], changed.versions, { retire: false });
+    const [original] = first.versions.tables.gameEvents?.versions ?? [];
+    const [, newer] = changed.versions.tables.gameEvents?.versions ?? [];
+    expect(reverted.versions.tables.gameEvents?.versions).toEqual([newer, original]);
+    expect(reverted.actions).toEqual([{ table: "gameEvents", action: "restore-version", name: original?.tableName }]);
+    expect(account.writes().length).toBe(before);
+
+    const retired = await run(account, [gameEventsV1], reverted.versions);
+    expect(
+      retired.versions.tables.gameEvents?.versions.map((version) => [version.tableName, version.streamId]),
+    ).toEqual([
+      [newer?.tableName, null],
+      [original?.tableName, original?.streamId],
+    ]);
+    expect(retired.actions.map((action) => action.action)).toEqual(["retire-pipeline", "retire-sink", "retire-stream"]);
+  });
+
+  it("refuses a reverted schema whose version was retired with rows, since no sink can write its table again, and creates no stream first", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    const changed = await run(account, [gameEvents], first.versions);
+    account.land();
+    const streams = account.streams.size;
+    const error = await run(account, [gameEventsV1], changed.versions).catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(BasinError);
+    expect((error as BasinError).message).toMatch(/exists but its sink is gone/);
+    expect(account.streams.size).toBe(streams);
+  });
+
+  it("mints a reverted schema afresh when its version was dropped for never receiving a row", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    const changed = await run(account, [gameEvents], first.versions);
+    account.land();
+    const reverted = await run(account, [gameEventsV1], changed.versions);
+    const tables = reverted.versions.tables.gameEvents?.versions.map((version) => version.tableName);
+    expect(tables).toEqual([
+      changed.versions.tables.gameEvents?.versions[0]?.tableName,
+      first.versions.tables.gameEvents?.versions[0]?.tableName,
+    ]);
+    expect(reverted.actions.map((action) => action.action)).toContain("mint-version");
+  });
+
   it("hashes the whole union: a field added to one variant mints one new version", async () => {
     const account = fakeAccount();
     const first = await run(account, [interactions]);
@@ -263,6 +314,137 @@ describe("sync", () => {
     const moved = defineTable({ name: "gameEvents", namespace: "games", schema: V1, timeField: "occurredAt" });
     await expect(run(account, [moved], first.versions)).rejects.toMatchObject({ kind: "refused" });
     expect(() => resourceNames("Shop-Prod", gameEventsV1, "a".repeat(64))).toThrow(BasinError);
+  });
+});
+
+const PageDay = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    page: z.string().describe("The path."),
+    day: z.date().describe("The UTC day."),
+    views: z.int().describe("Views that day."),
+  })
+  .describe("One page's views on one day.");
+const pageViewsDaily = defineTable({
+  name: "pageViewsDaily",
+  namespace: "analytics",
+  schema: PageDay,
+  timeField: "day",
+  tenantField: "tenantId",
+  derived: true,
+});
+
+describe("sync, for a derived table", () => {
+  it("creates the table through Basin Catalog, partitioned day(<time column>), with no stream, sink or pipeline", async () => {
+    const account = fakeAccount();
+    const { versions, actions } = await run(account, [pageViewsDaily]);
+    const [version] = versions.tables.pageViewsDaily?.versions ?? [];
+    expect(version?.tableName).toMatch(/^page_views_daily__[0-9a-f]{8}$/);
+    expect(version).toMatchObject({ streamName: null, streamId: null, endpoint: null, sinkId: null, pipelineId: null });
+    expect(actions.map((action) => action.action)).toEqual(["create-table", "mint-version"]);
+    expect(account.streams.size + account.sinks.size + account.pipelines.size).toBe(0);
+    expect(account.namespaces.has("analytics")).toBe(true);
+    const created = account.created.get(`analytics.${version?.tableName}`) as {
+      "partition-specs": { fields: { transform: string; "source-id": number }[] }[];
+      schemas: { fields: { id: number; name: string }[] }[];
+    };
+    const [field] = created["partition-specs"][0]?.fields ?? [];
+    expect(field?.transform).toBe("day");
+    expect(created.schemas[0]?.fields.find((column) => column.id === field?.["source-id"])?.name).toBe("day");
+  });
+
+  it("is versioned like any other table: unchanged does nothing, a schema change mints a hashed table and keeps the old", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [pageViewsDaily]);
+    const before = account.writes().length;
+    const again = await run(account, [pageViewsDaily], first.versions);
+    expect(again.actions).toEqual([]);
+    expect(account.writes().length).toBe(before);
+
+    const wider = defineTable({
+      name: "pageViewsDaily",
+      namespace: "analytics",
+      schema: PageDay.extend({ sessions: z.int().nullable().describe("Distinct visits that day.") }),
+      timeField: "day",
+      tenantField: "tenantId",
+      derived: true,
+    });
+    const second = await run(account, [wider], first.versions);
+    expect(second.actions.map((action) => action.action)).toEqual(["create-table", "mint-version"]);
+    const tables = second.versions.tables.pageViewsDaily?.versions.map((version) => version.tableName) ?? [];
+    expect(tables).toHaveLength(2);
+    expect(tables[0]).toBe(first.versions.tables.pageViewsDaily?.versions[0]?.tableName);
+    expect(tables[1]).not.toBe(tables[0]);
+  });
+
+  it("creates the table again when a run was cut short after the manifest but before the catalog", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [pageViewsDaily]);
+    const key = `analytics.${first.versions.tables.pageViewsDaily?.versions[0]?.tableName}`;
+    account.tables.delete(key);
+    account.created.delete(key);
+    const again = await run(account, [pageViewsDaily], first.versions);
+    expect(again.actions.map((action) => action.action)).toEqual(["create-table"]);
+    expect(again.versions).toEqual(first.versions);
+  });
+
+  it("retires a stream table's write path when the table turns derived, and keeps its table", async () => {
+    const account = fakeAccount();
+    const stream = defineTable({
+      name: "pageViewsDaily",
+      namespace: "analytics",
+      schema: PageDay,
+      timeField: "day",
+      tenantField: "tenantId",
+    });
+    const first = await run(account, [stream]);
+    account.land();
+    const second = await run(account, [pageViewsDaily], first.versions);
+    expect(second.actions.map((action) => action.action)).toEqual([
+      "create-table",
+      "mint-version",
+      "retire-pipeline",
+      "retire-sink",
+      "retire-stream",
+    ]);
+    expect(second.versions.tables.pageViewsDaily?.versions.map((version) => version.streamId)).toEqual([null, null]);
+  });
+
+  it("moves a reverted schema's version to newest instead of listing it twice, and keeps its table", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [pageViewsDaily]);
+    const narrower = defineTable({
+      name: "pageViewsDaily",
+      namespace: "analytics",
+      schema: PageDay.omit({ views: true }),
+      timeField: "day",
+      tenantField: "tenantId",
+      derived: true,
+    });
+    const changed = await run(account, [narrower], first.versions);
+    const before = account.writes().length;
+    const reverted = await run(account, [pageViewsDaily], changed.versions);
+    const [original] = first.versions.tables.pageViewsDaily?.versions ?? [];
+    const [, newer] = changed.versions.tables.pageViewsDaily?.versions ?? [];
+    expect(reverted.versions.tables.pageViewsDaily?.versions).toEqual([newer, original]);
+    expect(reverted.actions).toEqual([
+      { table: "pageViewsDaily", action: "restore-version", name: original?.tableName },
+    ]);
+    expect(account.writes().length).toBe(before);
+    const again = await run(account, [pageViewsDaily], reverted.versions);
+    expect(again.actions).toEqual([]);
+  });
+
+  it("refuses a derived table whose partition spec is not day(<time column>)", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [pageViewsDaily]);
+    const { loadTableSinkCreated } = await import("../testing/probe");
+    account.on({
+      method: "GET",
+      url: /\/namespaces\/analytics\/tables\/page_views_daily__/,
+      reply: { json: loadTableSinkCreated },
+    });
+    await expect(run(account, [pageViewsDaily], first.versions)).rejects.toThrow(/is not partitioned day\(day\)/);
   });
 });
 

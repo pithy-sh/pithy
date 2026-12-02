@@ -333,3 +333,39 @@ describe("a dedupe key", () => {
     ).toThrow(/clicks: dedupe\.key "clickId" is not a field/);
   });
 });
+
+const PageDay = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    page: z.string().describe("The path."),
+    day: z.date().describe("The UTC day the views fell on."),
+    views: z.int().describe("Views that day."),
+  })
+  .describe("One page's views on one day.");
+
+describe("a derived table", () => {
+  const derived = { name: "pageViewsDaily", namespace: "analytics", schema: PageDay, timeField: "day" } as const;
+
+  it("is marked derived, and a table that sets nothing is not", () => {
+    expect(defineTable({ ...derived, tenantField: "tenantId", derived: true }).derived).toBe(true);
+    expect(defineTable(derived).derived).toBe(false);
+  });
+
+  it("refuses ingest lateness and skew, which describe a stream it does not have", () => {
+    expect(() => defineTable({ ...derived, derived: true, maxLateness: HOUR })).toThrow(
+      /pageViewsDaily: a derived table has no stream, so it takes no maxLateness/,
+    );
+    expect(() => defineTable({ ...derived, derived: true, clockSkew: MINUTE })).toThrow(
+      /pageViewsDaily: a derived table has no stream, so it takes no clockSkew/,
+    );
+  });
+
+  it("refuses latest wins and a dedupe key: a rerun replaces its window, so it never holds a stale or repeated copy", () => {
+    expect(() =>
+      defineTable({ ...derived, derived: true, latestWins: { key: ["tenantId", "page", "day"], orderBy: "views" } }),
+    ).toThrow(/pageViewsDaily: a derived table takes no latestWins/);
+    expect(() => defineTable({ ...derived, derived: true, dedupe: { key: ["tenantId", "page", "day"] } })).toThrow(
+      /pageViewsDaily: a derived table takes no dedupe/,
+    );
+  });
+});

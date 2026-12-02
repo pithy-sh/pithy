@@ -87,10 +87,10 @@ function resolve(from: string, specifier: string): string | undefined {
   return [`${base}.ts`, `${base}/index.ts`, base, base.replace(/\.js$/, ".ts")].find((path) => path in sources);
 }
 
-/** Every source reachable from the Worker entries, following relative imports. */
-function reachable(): Set<string> {
+/** Every source reachable from the given entries, the Worker entries by default, following relative imports. */
+function reachable(entries: readonly string[] = Object.keys(sources).filter((path) => !nodeOnly(path))): Set<string> {
   const seen = new Set<string>();
-  const queue = Object.keys(sources).filter((path) => !nodeOnly(path));
+  const queue = [...entries];
   while (queue.length > 0) {
     const path = queue.pop() as string;
     if (seen.has(path)) continue;
@@ -277,6 +277,18 @@ describe("@pithy-sh/basin's Worker entries load in workerd", () => {
     expect(compiling.length).toBeGreaterThan(0);
     expect(compiling.filter((file) => !file.includes("/hysnappy/"))).toEqual([]);
     expect(specifiers(sources["./iceberg/snappyWorker.ts"] as string)).toEqual(["../error"]);
+  });
+
+  it("keeps createBasin's query and insert path free of icebird, which only a writer or a deleter loads", () => {
+    const graph = reachable(["./basin.ts"]);
+    expect(graph.has("./materialize/materialize.ts")).toBe(true);
+    const offenders = [...graph].flatMap((path) =>
+      specifiers(sources[path] as string)
+        .filter((specifier) => specifier.startsWith("icebird"))
+        .map((specifier) => `${path} imports ${specifier}`),
+    );
+    expect(offenders).toEqual([]);
+    expect(reachable(["./materialize/catalog.ts"]).has("./iceberg/overwrite.ts")).toBe(true);
   });
 
   it("never imports icebird's package root or its AWS subpath, which reach the SQL engine and the AWS SDK", () => {

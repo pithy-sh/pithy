@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { dateTrunc } from "kysely-basin/src/portability";
 import { z } from "zod";
+import { defineMaterialization } from "../materialize/materialize";
 import type { StreamField } from "../pipelines/client";
 import { defineTable, HOUR, MINUTE } from "../table/define";
 import type { TableVersion, VersionManifest } from "../versions/manifest";
@@ -125,6 +127,54 @@ export const conversions = defineTable({
   dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
 });
 
+/** The rollup `materialize()` builds from {@link pageViews}: one row per tenant, page and day. */
+export const PageViewsDaily = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    page: z.string().describe("The path viewed."),
+    day: z.date().describe("The UTC day the views fell on, at midnight."),
+    views: z.int().describe("Views of the page that day."),
+    sessions: z.int().describe("Distinct visits that viewed the page that day."),
+  })
+  .describe("One page's views on one day.");
+
+export const pageViewsDaily = defineTable({
+  name: "pageViewsDaily",
+  namespace: "analytics",
+  schema: PageViewsDaily,
+  timeField: "day",
+  tenantField: "tenantId",
+  derived: true,
+});
+
+/** One tenant's daily per-page rollup of {@link pageViews} into {@link pageViewsDaily}, for one window. */
+export const dailyPageRollup = defineMaterialization({
+  name: "dailyPageRollup",
+  tables: [pageViews],
+  params: z
+    .object({
+      tenantId: z.string().min(1).describe("The site to roll up."),
+      from: z.date().describe("The first day, at midnight UTC."),
+      to: z.date().describe("The day after the last, at midnight UTC."),
+    })
+    .describe("One tenant's window of days."),
+  window: ({ tenantId, from, to }) => ({ from, to, tenant: tenantId }),
+  query: (db, { tenantId, from, to }) =>
+    db
+      .selectFrom("pageViews")
+      .select((eb) => [
+        "tenantId",
+        "page",
+        dateTrunc("day", eb.ref("occurredAt")).as("day"),
+        eb.fn.countAll<number>().as("views"),
+        eb.fn.count<number>("sessionId").distinct().as("sessions"),
+      ])
+      .where("tenantId", "=", tenantId)
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
+});
+
 /** A manifest version for tests, with a stand-in hash. */
 export function version(tableName: string, fields: readonly StreamField[], live = true): TableVersion {
   return {
@@ -145,6 +195,10 @@ export const manifest: VersionManifest = {
   format: 1,
   tables: {
     pageViews: { namespace: "analytics", versions: [version("page_views__11111111", pageViews.fields)] },
+    pageViewsDaily: {
+      namespace: "analytics",
+      versions: [version("page_views_daily__dddd0001", pageViewsDaily.fields, false)],
+    },
     interactions: { namespace: "analytics", versions: [version("interactions__22222222", interactions.fields)] },
     gameEvents: {
       namespace: "analytics",

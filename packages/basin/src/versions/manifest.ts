@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { BasinError } from "../error";
 import { type StreamField, StreamFieldSchema } from "../pipelines/client";
+import type { Table } from "../table/define";
 
 /** How many hex characters of the schema hash name a version's table. */
 export const HASH_LENGTH = 8;
@@ -91,9 +92,23 @@ function canonical(value: unknown): unknown {
  * variant's fields. Maintenance, lateness and skew are not part of it: changing them mints nothing.
  */
 export async function schemaHash(fields: readonly StreamField[]): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(canonical(fields)));
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return sha256(canonical(fields));
+}
+
+async function sha256(value: unknown): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(value)));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * The hash that names a table's version. For a table a stream writes it is {@link schemaHash}. A derived
+ * table's also covers that it is derived and its time column, which its partition spec is built on, so
+ * turning a table derived, or moving its time field, mints a new version rather than reusing a table
+ * laid out another way.
+ */
+export async function versionHash(table: Table): Promise<string> {
+  if (!table.derived) return schemaHash(table.fields);
+  return sha256(canonical({ derived: { timeColumn: table.timeColumn }, fields: table.fields }));
 }
 
 /** The physical table a version is written to: `<table>__<first 8 hex of the hash>`. */

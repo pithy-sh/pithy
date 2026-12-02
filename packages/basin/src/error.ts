@@ -45,6 +45,8 @@ export interface BasinErrorOptions {
   readonly requestId?: string;
   /** What went wrong underneath. */
   readonly cause?: unknown;
+  /** Whether sending the same request again can succeed, when the kind alone does not say. */
+  readonly retryable?: boolean;
 }
 
 /**
@@ -60,6 +62,7 @@ export class BasinError extends Error {
   readonly code: number | undefined;
   readonly sql: string | undefined;
   readonly requestId: string | undefined;
+  readonly #retryable: boolean | undefined;
 
   constructor(kind: BasinErrorKind, message: string, options: BasinErrorOptions = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -68,11 +71,12 @@ export class BasinError extends Error {
     this.code = options.code;
     this.sql = options.sql;
     this.requestId = options.requestId;
+    this.#retryable = options.retryable;
   }
 
-  /** Whether sending the same request again can succeed. Only an edge failure can. */
+  /** Whether sending the same request again can succeed: an edge failure can, unless the error says otherwise. */
   get retryable(): boolean {
-    return this.kind === "edge";
+    return this.#retryable ?? this.kind === "edge";
   }
 }
 

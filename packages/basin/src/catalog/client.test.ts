@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { BasinError } from "../error";
+import { derivedTableSpec } from "../iceberg/schema";
+import { defineTable } from "../table/define";
 import { fakeFetch } from "../testing/fakeFetch";
 import {
   ACCOUNT,
@@ -18,6 +21,30 @@ import {
   vendedConfig,
 } from "../testing/probe";
 import { createCatalogClient, partitioningProblem, TableMetadata } from "./client";
+
+const rollup = defineTable({
+  name: "rollup",
+  namespace: "app",
+  schema: z
+    .object({ page: z.string().describe("The path."), day: z.date().describe("The day.") })
+    .describe("One page-day."),
+  timeField: "day",
+  derived: true,
+});
+
+/** A table load answering for the table `derivedTableSpec(rollup)` describes. */
+const derivedLoad = (() => {
+  const spec = derivedTableSpec(rollup);
+  return {
+    "metadata-location": "s3://b/m.json",
+    metadata: {
+      "table-uuid": "u",
+      "default-spec-id": 0,
+      "partition-specs": [spec["partition-spec"]],
+      schemas: [spec.schema],
+    },
+  };
+})();
 
 const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/r2-catalog/${BUCKET}`;
 const REST = `https://catalog.cloudflarestorage.com/${ACCOUNT}/${BUCKET}/v1`;
@@ -160,7 +187,49 @@ describe("createCatalogClient", () => {
   });
 });
 
+describe("creating through the Iceberg REST catalog", () => {
+  it("creates a namespace, and counts one that exists as created", async () => {
+    const fake = fakeFetch(CONFIG, { method: "POST", url: `${REST}/${PREFIX}/namespaces`, reply: { json: {} } });
+    await client(fake).createNamespace("app");
+    expect(fake.requests.at(-1)?.body).toEqual({ namespace: ["app"], properties: {} });
+    fake.on({
+      method: "POST",
+      url: `${REST}/${PREFIX}/namespaces`,
+      reply: {
+        status: 409,
+        json: { error: { message: "Namespace already exists", type: "AlreadyExists", code: 409 } },
+      },
+    });
+    await expect(client(fake).createNamespace("app")).resolves.toBeUndefined();
+    fake.on({ method: "POST", url: `${REST}/${PREFIX}/namespaces`, reply: { status: 403, json: {} } });
+    await expect(client(fake).createNamespace("app")).rejects.toMatchObject({ kind: "auth" });
+  });
+
+  it("creates a table with its schema and day partition, and returns its metadata", async () => {
+    const fake = fakeFetch(CONFIG, {
+      method: "POST",
+      url: `${REST}/${PREFIX}/namespaces/app/tables`,
+      reply: { json: derivedLoad },
+    });
+    const metadata = await client(fake).createTable("app", "rollup__1", derivedTableSpec(rollup));
+    const sent = fake.requests.at(-1)?.body as Record<string, unknown>;
+    expect(sent.name).toBe("rollup__1");
+    expect(sent["stage-create"]).toBe(false);
+    expect(sent["partition-spec"]).toEqual(derivedTableSpec(rollup)["partition-spec"]);
+    expect(partitioningProblem(metadata, "day")).toBeUndefined();
+  });
+});
+
 describe("partitioningProblem", () => {
+  it("passes a derived table's day(<time column>) spec, and refuses it as a sink table's", () => {
+    const metadata = TableMetadata.parse(derivedLoad.metadata);
+    expect(partitioningProblem(metadata, "day")).toBeUndefined();
+    expect(partitioningProblem(metadata)).toContain("day(__ingest_ts)");
+    expect(partitioningProblem(TableMetadata.parse(loadTableSinkCreated.metadata), "day")).toBe(
+      "is not partitioned day(day), which a derived table is.",
+    );
+  });
+
   it("passes the one day(__ingest_ts) spec a sink creates", () => {
     expect(partitioningProblem(TableMetadata.parse(loadTableSinkCreated.metadata))).toBeUndefined();
   });

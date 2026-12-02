@@ -4,8 +4,21 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { createBasin } from "./basin";
-import { conversions, gameEvents, interactions, manifest, pageViews, sessions } from "./testing/exampleTables";
+import { BasinError } from "./error";
+import { createCatalogWriter } from "./materialize/catalog";
+import { DAY } from "./table/define";
+import {
+  conversions,
+  dailyPageRollup,
+  gameEvents,
+  interactions,
+  manifest,
+  pageViews,
+  pageViewsDaily,
+  sessions,
+} from "./testing/exampleTables";
 import { fakeFetch } from "./testing/fakeFetch";
+import { memoryBasin } from "./testing/memoryBasin";
 import { ACCOUNT, BUCKET, querySuccess } from "./testing/probe";
 import { sqliteBasin } from "./testing/sqlite";
 
@@ -181,6 +194,82 @@ describe("README examples", () => {
     expect(top.map((row) => ({ ...row, title: titles.get(row.page) ?? row.page }))).toEqual([
       { page: "/pricing", sessions: 9, title: "Pricing" },
       { page: "/", sessions: 5, title: "Home" },
+    ]);
+  });
+
+  it("I: a daily per-tenant, per-page rollup from a Cron Trigger, safe to rerun", async () => {
+    const catalog = memoryBasin();
+    catalog.createTable(
+      "analytics",
+      "page_views_daily__dddd0001",
+      [
+        { name: "day", type: "timestamp", required: true },
+        { name: "page", type: "string", required: true },
+        { name: "sessions", type: "long", required: true },
+        { name: "tenant_id", type: "string", required: true },
+        { name: "views", type: "long", required: true },
+      ],
+      { partitionOn: "day" },
+    );
+    const timestamp = { type: { name: "timestamp", time_unit: "microsecond", time_zone: null }, nullable: true };
+    const sql = fakeFetch({
+      method: "POST",
+      url: URL,
+      reply: {
+        json: {
+          ...querySuccess,
+          result: {
+            ...querySuccess.result,
+            schema: [{ name: "day", descriptor: timestamp }],
+            rows: [
+              { tenant_id: "acme", page: "/", day: "2026-11-01T00:00:00.000000Z", views: 4, sessions: 3 },
+              { tenant_id: "acme", page: "/", day: "2026-11-02T00:00:00.000000Z", views: 1, sessions: 1 },
+            ],
+          },
+        },
+      },
+    });
+    const scheduledTime = Date.parse("2026-11-02T00:15:00.000Z");
+    const logged: unknown[] = [];
+
+    const scheduled = async () => {
+      const basin = createBasin({
+        tables: [pageViews, pageViewsDaily],
+        versions: manifest,
+        sql: { accountId: ACCOUNT, bucket: BUCKET, token: "read-token", fetch: sql.fetch },
+        writer: createCatalogWriter({ accountId: ACCOUNT, bucket: BUCKET, token: "write-token", fetch: catalog.fetch }),
+      });
+      const today = new Date(Math.floor(scheduledTime / DAY) * DAY);
+      const from = new Date(today.getTime() - DAY);
+      const to = new Date(today.getTime() + DAY);
+      for (const tenantId of ["acme"]) {
+        try {
+          const { rowsWritten, bytesScanned, durationMs } = await basin.materialize(dailyPageRollup, {
+            into: pageViewsDaily,
+            params: { tenantId, from, to },
+          });
+          logged.push({ tenantId, rowsWritten, bytesScanned, durationMs: typeof durationMs });
+        } catch (error) {
+          if (error instanceof BasinError && error.retryable) logged.push(error.message);
+          else throw error;
+        }
+      }
+    };
+
+    await scheduled();
+    await scheduled();
+    expect(logged).toEqual([
+      { tenantId: "acme", rowsWritten: 2, bytesScanned: 14243, durationMs: "number" },
+      { tenantId: "acme", rowsWritten: 2, bytesScanned: 14243, durationMs: "number" },
+    ]);
+    const query = (sql.requests[0]?.body as { query: string } | undefined)?.query ?? "";
+    expect(query).toContain(`"tenant_id" = 'acme'`);
+    expect(query).toContain(`"occurred_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z'`);
+    expect(query).toContain(`"occurred_at" < TIMESTAMP '2026-11-03T00:00:00.000Z'`);
+    const rows = await catalog.rows("analytics", "page_views_daily__dddd0001");
+    expect(rows.map((row) => `${(row.day as Date).toISOString().slice(0, 10)}:${row.views}`).sort()).toEqual([
+      "2026-11-01:4",
+      "2026-11-02:1",
     ]);
   });
 });

@@ -4,7 +4,7 @@
 import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
 import type { Table } from "../table/define";
-import { schemaHash, type TableVersion, type VersionManifest, versionTableName } from "../versions/manifest";
+import { type TableVersion, type VersionManifest, versionHash, versionTableName } from "../versions/manifest";
 
 /** How {@link localVersions} is called. */
 export interface LocalVersionOptions {
@@ -48,9 +48,10 @@ function retired(version: TableVersion): TableVersion {
  * The version manifest `sync()` would return, for the emulator.
  *
  * Versions follow `sync()`'s rules: a schema's hash names its table, a change mints a new version and
- * retires the one it supersedes, keeping that table for reads, and a superseded version whose table
- * never received a row is dropped. A live version's stream, sink and pipeline ids are derived from the
- * bucket and the table, so the same tables give the same manifest every time.
+ * retires the one it supersedes, keeping that table for reads, a superseded version whose table never
+ * received a row is dropped, and a reverted schema moves its version to newest. A live version's stream,
+ * sink and pipeline ids are derived from the bucket and the table, so the same tables give the same
+ * manifest every time. A derived table's version has no stream, sink or pipeline, as on Basin.
  */
 export async function localVersions(
   tables: readonly Table[],
@@ -72,24 +73,36 @@ export async function localVersions(
         `${table.name} moved from namespace ${entry.namespace} to ${table.namespace}. A table cannot move.`,
       );
     }
-    const hash = await schemaHash(table.fields);
+    const hash = await versionHash(table);
     const tableName = versionTableName(table.tableName, hash);
     const id = (kind: string) => localId(kind, options.bucket, table.namespace, tableName);
     const streamId = await id("stream");
-    const newest = entry?.versions.at(-1);
-    const current = newest?.schemaHash === hash ? newest : undefined;
+    const earlier = entry?.versions.find((version) => version.schemaHash === hash);
     const base = `${table.namespace}_${tableName}`;
-    const live: TableVersion = {
-      schemaHash: hash,
-      tableName,
-      fields: [...table.fields],
-      streamName: `${base}_stream`,
-      streamId,
-      endpoint: ingestEndpoint(options.origin, streamId),
-      sinkId: await id("sink"),
-      pipelineId: await id("pipeline"),
-      createdAt: current?.createdAt ?? options.now().toISOString(),
-    };
+    const createdAt = earlier?.createdAt ?? options.now().toISOString();
+    const live: TableVersion = table.derived
+      ? {
+          schemaHash: hash,
+          tableName,
+          fields: [...table.fields],
+          streamName: null,
+          streamId: null,
+          endpoint: null,
+          sinkId: null,
+          pipelineId: null,
+          createdAt,
+        }
+      : {
+          schemaHash: hash,
+          tableName,
+          fields: [...table.fields],
+          streamName: `${base}_stream`,
+          streamId,
+          endpoint: ingestEndpoint(options.origin, streamId),
+          sinkId: await id("sink"),
+          pipelineId: await id("pipeline"),
+          createdAt,
+        };
     const older = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
     const kept: TableVersion[] = [];
     for (const version of older) {

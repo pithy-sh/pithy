@@ -62,7 +62,7 @@ $ pithy lakehouse sync --env staging --json
 | `lakehouses[].bucket` | `string` | Its bucket |
 | `lakehouses[].bucketCreated` | `boolean` | Whether this run created the bucket |
 | `lakehouses[].catalogEnabled` | `boolean` | Whether this run turned the bucket's Basin Catalog on |
-| `lakehouses[].actions` | `object[]` | Every action taken: `create-stream`, `create-sink`, `create-pipeline`, `mint-version`, `retire-pipeline`, `retire-sink`, `retire-stream`, `drop-empty-version`, `set-maintenance`, `maintenance-waits-for-table`. Empty on a rerun, which is what idempotent looks like |
+| `lakehouses[].actions` | `object[]` | Every action taken: `create-stream`, `create-sink`, `create-pipeline`, `create-table`, `mint-version`, `restore-version`, `retire-pipeline`, `retire-sink`, `retire-stream`, `drop-empty-version`, `set-maintenance`, `maintenance-waits-for-table`. Empty on a rerun, which is what idempotent looks like |
 | `lakehouses[].tables[]` | `object` | Each table's write path: `table`, the `binding` written, the `stream` it names, and the newest `tableName` |
 | `lakehouses[].workers` | `string[]` | The Workers whose `wrangler.jsonc` received the bindings |
 

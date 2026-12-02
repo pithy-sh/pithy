@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, it } from "vitest";
-import { dayInRange, epochDay, partitionDay, rowMatches, sameValue } from "./filter";
+import { dayInRange, epochDay, inScope, partitionDay, rowMatches, sameValue } from "./filter";
 
 describe("sameValue", () => {
   it("compares strings, booleans and floats exactly", () => {
@@ -63,5 +63,18 @@ describe("dayInRange", () => {
 
   it("takes every day when the filter has no ingest bound", () => {
     expect(dayInRange(undefined, { equals: {} })).toBe(true);
+  });
+});
+
+describe("inScope", () => {
+  const NOV_1 = new Date("2026-11-01T00:00:00Z");
+  const NOV_2 = new Date("2026-11-02T00:00:00Z");
+  const window = { timeColumn: "day", from: NOV_1, to: NOV_2, equals: { tenant_id: "a" } };
+
+  it("takes the window half-open, and every named column", () => {
+    expect(inScope({ day: NOV_1, tenant_id: "a" }, window)).toBe(true);
+    expect(inScope({ day: NOV_2, tenant_id: "a" }, window)).toBe(false);
+    expect(inScope({ day: NOV_1, tenant_id: "b" }, window)).toBe(false);
+    expect(inScope({ day: "2026-11-01", tenant_id: "a" }, window)).toBe(false);
   });
 });
