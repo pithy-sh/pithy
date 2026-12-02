@@ -180,6 +180,16 @@ A reference is filtered by top-level `AND` terms in its own statement's `WHERE`,
 
 The refusal's `table` names the table and `missing` lists what it lacked: `tenant`, `lower time bound`, `upper time bound`.
 
+A query the caller trusts can read or change several tenants. `relaxation` is asked once per query, with the id Kysely gave it, and returns a `TenantRelaxation` or `undefined`. `{ tenants: "any", name }` takes no tenant filter. `{ tenants: "list", maxValues, name }` takes `tenant IN (…)`, a JS array or `inList()`, with 1 to `maxValues` values, or `tenant = ?`, and refuses an empty list, a longer one, a subquery and a missing filter. Either covers every reference in that query, its CTEs, subqueries and union branches included, and nothing else. Time bounds and the refusal of raw SQL naming a guarded table hold under both, and a refusal names the relaxation by `name`. `tenantHint` adds a sentence to the refusal for a missing tenant filter in a query that runs under none, to say how this setup opts in. The guard decides nothing about who may relax a query: whatever builds the plugin owns that. `@pithy-sh/basin` relaxes a query that names a declared system job.
+
+```ts
+new RequiredPredicatePlugin({
+  tables: { "analytics.page_views": { tenantColumn: "tenant_id", timeColumn: "occurred_at" } },
+  relaxation: (queryId) => (trusted.has(queryId) ? { tenants: "any", name: "the nightly rollup" } : undefined),
+  tenantHint: "Run cross-tenant reads through the nightly rollup.",
+});
+```
+
 Kysely runs plugins on a subquery as it is embedded in another query, so a refusal can come while a query is being built, not only when it runs.
 
 Both guards match names as the query spells them when the plugin runs. Install them after any plugin that renames identifiers, such as `CamelCasePlugin`, and configure them with the renamed names.

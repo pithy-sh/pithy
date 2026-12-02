@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 import { DatabaseSync } from "node:sqlite";
+import { BasinSqlError } from "kysely-basin/src/error";
 import { describe, expect, it } from "vitest";
 import { createBasin } from "./basin";
 import { BasinError } from "./error";
 import { createCatalogWriter } from "./materialize/catalog";
-import { DAY } from "./table/define";
+import { DAY, HOUR, MINUTE } from "./table/define";
 import {
   conversions,
   dailyPageRollup,
@@ -271,5 +272,122 @@ describe("README examples", () => {
       "2026-11-01:4",
       "2026-11-02:1",
     ]);
+  });
+
+  it("J: a cron job closes quiet sessions for every tenant in one time-bounded query, refused without the opt-in or a time bound", async () => {
+    const timestamp = { type: { name: "timestamp", time_unit: "microsecond", time_zone: null }, nullable: false };
+    const sqlFetch = fakeFetch({
+      method: "POST",
+      url: URL,
+      reply: {
+        json: {
+          ...querySuccess,
+          result: {
+            ...querySuccess.result,
+            schema: [
+              { name: "started_at", descriptor: timestamp },
+              { name: "closed_at", descriptor: timestamp },
+            ],
+            rows: [
+              {
+                tenant_id: "acme",
+                session_id: "s1",
+                started_at: "2026-11-01T10:00:00.000000Z",
+                closed_at: "2026-11-01T10:20:00.000000Z",
+                page_views: 4,
+              },
+              {
+                tenant_id: "globex",
+                session_id: "s7",
+                started_at: "2026-11-01T10:05:00.000000Z",
+                closed_at: "2026-11-01T10:10:00.000000Z",
+                page_views: 1,
+              },
+            ],
+          },
+        },
+      },
+    });
+    const sent: (readonly Record<string, unknown>[])[] = [];
+    const logged: unknown[] = [];
+    const env = {
+      CLOUDFLARE_ACCOUNT_ID: ACCOUNT,
+      BASIN_SQL_TOKEN: "read-token",
+      SESSIONS_STREAM: {
+        send: async (records: readonly Record<string, unknown>[]) => {
+          sent.push(records);
+        },
+      },
+    };
+    const controller = { scheduledTime: Date.parse("2026-11-01T11:00:00.000Z") };
+    const make = () =>
+      createBasin({
+        tables: [pageViews, sessions],
+        versions: manifest,
+        sql: {
+          accountId: env.CLOUDFLARE_ACCOUNT_ID,
+          bucket: BUCKET,
+          token: env.BASIN_SQL_TOKEN,
+          fetch: sqlFetch.fetch,
+        },
+        ingest: { bindings: { sessions: env.SESSIONS_STREAM } },
+        systemJobs: { "session-closure": { tenants: "all" } },
+        onQuery: ({ systemJob, bytesScanned }) => logged.push({ systemJob, bytesScanned }),
+        now: () => new Date(controller.scheduledTime),
+      });
+
+    const basin = make();
+    const now = controller.scheduledTime;
+    const quiet = await basin.db
+      .selectFrom("pageViews")
+      .select((eb) => [
+        "tenantId",
+        "sessionId",
+        eb.fn.min<Date>("occurredAt").as("startedAt"),
+        eb.fn.max<Date>("occurredAt").as("closedAt"),
+        eb.fn.countAll<number>().as("pageViews"),
+      ])
+      .where("occurredAt", ">=", new Date(now - 2 * HOUR))
+      .where("occurredAt", "<", new Date(now))
+      .groupBy(["tenantId", "sessionId"])
+      .having((eb) => eb.fn.max("occurredAt"), "<", new Date(now - 30 * MINUTE))
+      .$systemJob("session-closure")
+      .execute();
+    await basin.insert(
+      "sessions",
+      quiet.map((session) => ({ ...session, exitPage: null })),
+    );
+
+    expect(sqlFetch.requests).toHaveLength(1);
+    const query = (sqlFetch.requests[0]?.body as { query: string } | undefined)?.query ?? "";
+    expect(query).not.toContain(`"tenant_id" =`);
+    expect(query).toContain(`"occurred_at" >= TIMESTAMP '2026-11-01T09:00:00.000Z'`);
+    expect(query).toContain(`"occurred_at" < TIMESTAMP '2026-11-01T11:00:00.000Z'`);
+    expect(query).toContain(`"page_views"."__ingest_ts" >= TIMESTAMP '2026-11-01T08:55:00.000Z'`);
+    expect(logged).toEqual([{ systemJob: "session-closure", bytesScanned: 14243 }]);
+    expect(sent.flat()).toEqual([
+      expect.objectContaining({ tenant_id: "acme", session_id: "s1", page_views: 4, exit_page: null }),
+      expect.objectContaining({ tenant_id: "globex", session_id: "s7", page_views: 1, exit_page: null }),
+    ]);
+
+    const without = await basin.db
+      .selectFrom("pageViews")
+      .select("sessionId")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .execute()
+      .catch((error: unknown) => error);
+    expect(without).toBeInstanceOf(BasinSqlError);
+    expect((without as BasinSqlError).message).toContain(".$systemJob(name)");
+    const unbounded = await basin.db
+      .selectFrom("pageViews")
+      .select("sessionId")
+      .$systemJob("session-closure")
+      .execute()
+      .catch((error: unknown) => error);
+    expect(unbounded).toBeInstanceOf(BasinSqlError);
+    expect((unbounded as BasinSqlError).missing).toEqual(["lower time bound", "upper time bound"]);
+    expect((unbounded as BasinSqlError).message).toContain("under system job session-closure");
+    expect(sqlFetch.requests).toHaveLength(1);
   });
 });

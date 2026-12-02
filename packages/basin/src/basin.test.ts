@@ -621,3 +621,219 @@ describe("latest wins and dedupe, run on a SQL engine", () => {
     expect(await read(stand)).toEqual([{ sessionId: "late", pageViews: 4, exitPage: null }]);
   });
 });
+
+describe("system jobs", () => {
+  const at = (time: string) => new Date(`2026-11-01T${time}:00.000Z`);
+  const view = (tenant: string, page: string, time: string) => ({
+    tenant_id: tenant,
+    session_id: `${tenant}-s`,
+    page,
+    page_type: "doc",
+    referrer_host: null,
+    utm_source: null,
+    occurred_at: at(time),
+    __ingest_ts: at(time),
+  });
+
+  function engine(events: QueryEvent[] = []) {
+    const stand = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const b = createBasin({
+      tables: [pageViews, sessions, conversions],
+      versions: manifest,
+      sql: stand.client,
+      systemJobs: { "session-closure": { tenants: "all" }, "site-export": { tenants: "listed", maxTenants: 2 } },
+      onQuery: (event) => events.push(event),
+    });
+    return { ...stand, basin: b, db: b.db };
+  }
+
+  const views = (db: ReturnType<typeof engine>["db"]) =>
+    db
+      .selectFrom("pageViews")
+      .select(["tenantId", "page"])
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .orderBy("tenantId");
+
+  it("reads every tenant in one time-bounded query under an all job, and reports the job to onQuery", async () => {
+    const events: QueryEvent[] = [];
+    const stand = engine(events);
+    stand.land("page_views__11111111", [view("acme", "/", "10:00"), view("globex", "/pricing", "11:00")]);
+    const rows = await views(stand.db).$systemJob("session-closure").execute();
+    expect(rows).toEqual([
+      { tenantId: "acme", page: "/" },
+      { tenantId: "globex", page: "/pricing" },
+    ]);
+    expect(stand.queries).toHaveLength(1);
+    expect(stand.queries[0]).not.toContain(`"tenant_id" =`);
+    await views(stand.db).where("tenantId", "=", "acme").execute();
+    expect(events.map((event) => event.systemJob)).toEqual(["session-closure", undefined]);
+    expect(events[1]).not.toHaveProperty("systemJob");
+  });
+
+  it("reads a listed job's tenants, and refuses an empty list, a list over its cap and no tenant filter", async () => {
+    const stand = engine();
+    stand.land("page_views__11111111", [
+      view("acme", "/", "10:00"),
+      view("globex", "/pricing", "11:00"),
+      view("initech", "/docs", "12:00"),
+    ]);
+    const job = () => views(stand.db).$systemJob("site-export");
+    expect(await job().where("tenantId", "in", ["acme", "initech"]).execute()).toEqual([
+      { tenantId: "acme", page: "/" },
+      { tenantId: "initech", page: "/docs" },
+    ]);
+    for (const query of [
+      job().where("tenantId", "in", []),
+      job().where("tenantId", "in", ["acme", "globex", "initech"]),
+      job(),
+    ]) {
+      await expect(query.execute()).rejects.toMatchObject({ missing: ["tenant"] });
+    }
+    expect(stand.queries).toHaveLength(1);
+  });
+
+  it("refuses a system-job read without both time bounds, before sending", async () => {
+    const stand = engine();
+    await expect(
+      stand.db
+        .selectFrom("pageViews")
+        .select("page")
+        .where("occurredAt", ">=", from)
+        .$systemJob("session-closure")
+        .execute(),
+    ).rejects.toMatchObject({ missing: ["upper time bound"] });
+    await expect(
+      stand.db.selectFrom("pageViews").select("page").$systemJob("session-closure").execute(),
+    ).rejects.toMatchObject({ missing: ["lower time bound", "upper time bound"] });
+    expect(stand.queries).toEqual([]);
+  });
+
+  it("emits the derived ingest bound in every version branch of a system-job read", () => {
+    const twoVersions = {
+      ...manifest,
+      tables: {
+        ...manifest.tables,
+        pageViews: {
+          namespace: "analytics",
+          versions: [
+            version(
+              "page_views__11111111",
+              pageViews.fields.filter((field) => field.name !== "utm_source"),
+              false,
+            ),
+            version("page_views__22222222", pageViews.fields),
+          ],
+        },
+      },
+    };
+    const db = createBasin({
+      tables: [pageViews],
+      versions: twoVersions,
+      sql: { query: async () => never() },
+      systemJobs: { "session-closure": { tenants: "all" } },
+    }).db;
+    const { sql: text } = db
+      .selectFrom("pageViews")
+      .select("page")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .$systemJob("session-closure")
+      .compile();
+    const branches = text.split(" union all ");
+    expect(branches).toHaveLength(2);
+    for (const branch of branches) {
+      expect(branch).toContain(`"page_views"."__ingest_ts" >= TIMESTAMP '2026-10-31T23:55:00.000Z'`);
+      expect(branch).toContain(`"page_views"."__ingest_ts" < TIMESTAMP '2026-11-02T01:00:00.000Z'`);
+    }
+    expect(text).not.toContain(`"tenant_id" =`);
+  });
+
+  it("keeps the newest row per tenant and key in a latest-wins read across tenants, over both versions", async () => {
+    const stand = engine();
+    const copy = (tenant: string, closed: string, pageViews: number, extra: Record<string, unknown> = {}) => ({
+      tenant_id: tenant,
+      session_id: "s1",
+      started_at: at("10:00"),
+      closed_at: at(closed),
+      page_views: pageViews,
+      __ingest_ts: new Date(at(closed).getTime() + 60_000),
+      ...extra,
+    });
+    stand.land("sessions__5e550001", [copy("acme", "10:10", 1), copy("globex", "11:50", 9)]);
+    stand.land("sessions__5e550002", [
+      copy("acme", "10:30", 3, { exit_page: "/pricing" }),
+      copy("globex", "10:20", 2, { exit_page: "/old" }),
+    ]);
+    const rows = await stand.db
+      .selectFrom("sessions")
+      .select(["tenantId", "sessionId", "pageViews", "exitPage"])
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .orderBy("tenantId")
+      .$systemJob("session-closure")
+      .execute();
+    expect(rows).toEqual([
+      { tenantId: "acme", sessionId: "s1", pageViews: 3, exitPage: "/pricing" },
+      { tenantId: "globex", sessionId: "s1", pageViews: 9, exitPage: null },
+    ]);
+    expect(stand.queries[0]).toContain(`partition by "sessions"."tenant_id", "sessions"."session_id"`);
+  });
+
+  it("keeps one row per tenant and event in a deduped read across tenants", async () => {
+    const stand = engine();
+    const row = { event_id: "e1", session_id: "s1", goal: "signup", occurred_at: from };
+    stand.land("conversions__c0de0001", [
+      { ...row, tenant_id: "acme", __ingest_ts: new Date("2026-11-01T00:00:01.000Z") },
+      { ...row, tenant_id: "globex", __ingest_ts: new Date("2026-11-01T00:00:01.000Z") },
+    ]);
+    stand.land("conversions__c0de0002", [
+      { ...row, tenant_id: "acme", revenue: 10, __ingest_ts: new Date("2026-11-01T00:00:02.000Z") },
+      { ...row, tenant_id: "globex", revenue: 20, __ingest_ts: new Date("2026-11-01T00:00:03.000Z") },
+    ]);
+    const rows = await stand.db
+      .selectFrom("conversionsDeduped")
+      .select(["tenantId", "eventId", "revenue"])
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .orderBy("tenantId")
+      .$systemJob("session-closure")
+      .execute();
+    expect(rows).toEqual([
+      { tenantId: "acme", eventId: "e1", revenue: 10 },
+      { tenantId: "globex", eventId: "e1", revenue: 20 },
+    ]);
+  });
+
+  it("refuses an ordinary query with an IN list or no tenant filter, naming .$systemJob()", async () => {
+    const stand = engine();
+    for (const query of [views(stand.db), views(stand.db).where("tenantId", "in", ["acme"])]) {
+      const refusal = await query.execute().catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(BasinSqlError);
+      expect((refusal as BasinSqlError).message).toContain(".$systemJob(name)");
+    }
+    expect(stand.queries).toEqual([]);
+  });
+
+  it("refuses an undeclared job, and every cross-tenant read on a Basin with no systemJobs", async () => {
+    const stand = engine();
+    await expect(views(stand.db).$systemJob("everything").execute()).rejects.toThrow(
+      '"everything" is not a system job this Basin declares',
+    );
+    const none = createBasin({ tables: [pageViews], versions: manifest, sql: stand.client }).db;
+    await expect(views(none).$systemJob("session-closure").execute()).rejects.toThrow("It declares none.");
+    await expect(views(none).execute()).rejects.toBeInstanceOf(BasinSqlError);
+    expect(stand.queries).toEqual([]);
+  });
+
+  it("refuses a malformed systemJobs declaration", () => {
+    expect(() =>
+      createBasin({
+        tables: [pageViews],
+        versions: manifest,
+        sql: { query: async () => never() },
+        systemJobs: { "session-closure": { tenants: "all", maxTenants: 10 } as never },
+      }),
+    ).toThrow(/systemJobs is refused/);
+  });
+});

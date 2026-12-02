@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 import { BasinSqlError } from "kysely-basin/src/error";
+import { dateTrunc } from "kysely-basin/src/portability";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createBasin } from "../basin";
 import { BasinError } from "../error";
 import type { ReplaceScope } from "../iceberg/filter";
+import type { QueryEvent } from "../read/driver";
 import { createSqlClient, type SqlClient, type SqlResult } from "../sql/client";
 import { defineTable } from "../table/define";
 import { dailyPageRollup, manifest, pageViews, pageViewsDaily } from "../testing/exampleTables";
@@ -242,6 +244,122 @@ describe("materialize", () => {
     expect(error.retryable).toBe(false);
     expect(error.cause).toBeInstanceOf(BasinSqlError);
     expect(sent).toEqual([]);
+  });
+
+  describe("under a system job", () => {
+    const allTenantsRollup = (systemJob?: string) =>
+      defineMaterialization({
+        name: "allTenantsRollup",
+        tables: [pageViews],
+        params: z.object({ from: z.date().describe("From."), to: z.date().describe("To.") }).describe("A window."),
+        window: ({ from, to }) => ({ from, to, allTenants: true }),
+        query: (db, { from, to }) =>
+          db
+            .selectFrom("pageViews")
+            .select((eb) => [
+              "tenantId",
+              "page",
+              dateTrunc("day", eb.ref("occurredAt")).as("day"),
+              eb.fn.countAll<number>().as("views"),
+              eb.fn.count<number>("sessionId").distinct().as("sessions"),
+            ])
+            .where("occurredAt", ">=", from)
+            .where("occurredAt", "<", to)
+            .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
+        ...(systemJob === undefined ? {} : { systemJob }),
+      });
+    const jobBasin = (client: SqlClient, writer: TableWriter, onQuery?: (event: QueryEvent) => void) =>
+      createBasin({
+        tables: [pageViews, pageViewsDaily],
+        versions: manifest,
+        sql: client,
+        writer,
+        systemJobs: { "daily-rollup": { tenants: "all" } },
+        ...(onQuery === undefined ? {} : { onQuery }),
+      });
+    const window = { from: NOV_1, to: NOV_2 };
+
+    it("reads a guarded source across tenants in one time-bounded query, and replaces every tenant's window", async () => {
+      const { client, sent } = answering([rollupRow("/", 3), rollupRow("/", 2, undefined, "other")]);
+      const { calls, writer } = recordingWriter();
+      const events: QueryEvent[] = [];
+      const run = await jobBasin(client, writer, (event) => events.push(event)).materialize(
+        allTenantsRollup("daily-rollup"),
+        { into: pageViewsDaily, params: window },
+      );
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).not.toContain(`"tenant_id" =`);
+      expect(sent[0]).toContain(`"occurred_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z'`);
+      expect(sent[0]).toContain(`"__ingest_ts" >=`);
+      expect(events.map((event) => event.systemJob)).toEqual(["daily-rollup"]);
+      expect(calls[0]?.scope.equals).toEqual({});
+      expect(run.rowsWritten).toBe(2);
+    });
+
+    it("refuses the same run without a job, as before, sending nothing", async () => {
+      const { client, sent } = answering([]);
+      const error = await failure(
+        jobBasin(client, recordingWriter().writer).materialize(allTenantsRollup(), {
+          into: pageViewsDaily,
+          params: window,
+        }),
+      );
+      expect(error.kind).toBe("refused");
+      expect(error.retryable).toBe(false);
+      expect(error.cause).toBeInstanceOf(BasinSqlError);
+      expect(error.message).toContain(".$systemJob(");
+      expect(sent).toEqual([]);
+    });
+
+    it("refuses a job the Basin does not declare before anything runs", async () => {
+      const { client, sent } = answering([]);
+      const error = await failure(
+        jobBasin(client, recordingWriter().writer).materialize(allTenantsRollup("everything"), {
+          into: pageViewsDaily,
+          params: window,
+        }),
+      );
+      expect(error.kind).toBe("refused");
+      expect(error.retryable).toBe(false);
+      expect(error.message).toContain('"everything" is not a system job this Basin declares');
+      expect(sent).toEqual([]);
+    });
+
+    it("runs a one-tenant window without the job, so its query is still held to its tenant", async () => {
+      const { client } = answering([]);
+      const oneTenant = defineMaterialization({
+        name: "oneTenant",
+        tables: [pageViews],
+        params: z.object({ from: z.date().describe("From."), to: z.date().describe("To.") }).describe("A window."),
+        window: ({ from, to }) => ({ from, to, tenant: "acme" }),
+        query: (db, { from, to }) =>
+          db.selectFrom("pageViews").select("page").where("occurredAt", ">=", from).where("occurredAt", "<", to),
+        systemJob: "daily-rollup",
+      });
+      const error = await failure(
+        jobBasin(client, recordingWriter().writer).materialize(oneTenant, { into: pageViewsDaily, params: window }),
+      );
+      expect(error.cause).toBeInstanceOf(BasinSqlError);
+      expect((error.cause as BasinSqlError).missing).toEqual(["tenant"]);
+    });
+
+    it("refuses a job on a query that is not a Kysely select", async () => {
+      const { client, sent } = answering([]);
+      const raw = defineMaterialization({
+        name: "raw",
+        tables: [pageViews],
+        params: z.object({ from: z.date().describe("From."), to: z.date().describe("To.") }).describe("A window."),
+        window: ({ from, to }) => ({ from, to, allTenants: true }),
+        query: () => ({ compile: () => ({}) as never }),
+        systemJob: "daily-rollup",
+      });
+      const error = await failure(
+        jobBasin(client, recordingWriter().writer).materialize(raw, { into: pageViewsDaily, params: window }),
+      );
+      expect(error.retryable).toBe(false);
+      expect(error.message).toContain("must be a select built with Kysely");
+      expect(sent).toEqual([]);
+    });
   });
 
   it("marks a commit conflict and a write with no answer retryable, and a refused write final", async () => {
