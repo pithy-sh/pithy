@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { DAY } from "../table/define";
+
+/** A value a row delete matches a column against. */
+export type Scalar = string | number | bigint | boolean;
+
+/**
+ * Which rows a delete removes: those whose every named column equals its value, in the ingest days
+ * wholly before `ingestBefore` when it is given. Columns are the table's own, snake_case.
+ */
+export interface RowFilter {
+  readonly equals: Readonly<Record<string, Scalar>>;
+  /** Only rows in an ingest day that ends at or before this moment's day starts. */
+  readonly ingestBefore?: Date;
+}
+
+/** Whether a stored value equals a wanted one. An int64 reads as a bigint and compares to a whole number. */
+export function sameValue(stored: unknown, wanted: Scalar): boolean {
+  if (typeof stored === "bigint" || typeof wanted === "bigint") {
+    const whole = (value: unknown) =>
+      typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value));
+    return whole(stored) && whole(wanted) && BigInt(stored as bigint | number) === BigInt(wanted);
+  }
+  return stored === wanted;
+}
+
+/** Whether a row, keyed by column, matches every column the filter names. */
+export function rowMatches(row: Readonly<Record<string, unknown>>, filter: RowFilter): boolean {
+  return Object.entries(filter.equals).every(([column, wanted]) => sameValue(row[column], wanted));
+}
+
+/** The UTC day a moment falls on, as days since the epoch: the value a `day` partition holds. */
+export function epochDay(moment: Date): number {
+  return Math.floor(moment.getTime() / DAY);
+}
+
+/** A `day` partition value as days since the epoch, decoded as a number or as a date. */
+export function partitionDay(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "bigint") return Number(value);
+  if (value instanceof Date) return epochDay(value);
+  return undefined;
+}
+
+/** Whether a data file in this ingest day partition is inside the filter's ingest bound. */
+export function dayInRange(day: number | undefined, filter: RowFilter): boolean {
+  if (filter.ingestBefore === undefined) return true;
+  return day !== undefined && day < epochDay(filter.ingestBefore);
+}

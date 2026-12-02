@@ -25,6 +25,7 @@ describe("toLakehouseError", () => {
     rejected: "core/upstream_failed",
     invalid_response: "core/upstream_failed",
     network: "core/upstream_failed",
+    conflict: "core/upstream_failed",
   };
 
   test("maps every BasinError kind at runtime, keeping Basin's own words in detail and the error as cause", () => {

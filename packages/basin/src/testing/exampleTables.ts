@@ -181,3 +181,31 @@ export const manifest: VersionManifest = {
     },
   },
 };
+
+/** Example D: visits, multi-tenant, carrying the pseudonymous visitor an erasure names. */
+export const Visit = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    visitorId: z.string().describe("The visitor, pseudonymous."),
+    page: z.string().describe("The path."),
+    occurredAt: z.date().describe("When."),
+  })
+  .describe("One visit.");
+
+/** The first version of {@link visits}, before `referrer`. */
+export const visitsV1 = defineTable({
+  name: "visits",
+  namespace: "analytics",
+  schema: Visit,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+});
+
+/** Example D's second version, which added `referrer`. */
+export const visits = defineTable({
+  name: "visits",
+  namespace: "analytics",
+  schema: Visit.extend({ referrer: z.string().nullable().describe("Where the visit came from.") }),
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+});

@@ -15,6 +15,7 @@
  * - `invalid_row`: a row its table's Zod object refuses, caught before anything was sent.
  * - `invalid_table`: a table definition this package cannot map to Basin.
  * - `refused`: an operation this package will not perform, such as changing a sink table's partition spec.
+ * - `conflict`: a table commit refused on every attempt because the table kept moving under it.
  * - `network`: the request never got an answer.
  */
 export type BasinErrorKind =
@@ -29,6 +30,7 @@ export type BasinErrorKind =
   | "invalid_row"
   | "invalid_table"
   | "refused"
+  | "conflict"
   | "network";
 
 /** What a {@link BasinError} can carry beyond its message. */
@@ -48,7 +50,7 @@ export interface BasinErrorOptions {
 /**
  * Every failure `@pithy-sh/basin` raises.
  *
- * Its own class, not a framework's, so the package carries nothing beyond `kysely-basin`, `kysely` and
+ * Its own class, not a framework's, so the package carries nothing beyond `kysely-basin`, icebird, `kysely` and
  * `zod`. A framework with its own error family wraps this one at its seam.
  */
 export class BasinError extends Error {

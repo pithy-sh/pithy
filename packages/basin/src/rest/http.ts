@@ -21,6 +21,8 @@ export interface RestRequest {
   readonly url: string;
   /** A JSON body, sent with `content-type: application/json`. */
   readonly body?: unknown;
+  /** A JSON body already encoded, sent as it is in place of `body`. */
+  readonly encodedBody?: string;
   readonly signal?: AbortSignal;
 }
 
@@ -70,13 +72,14 @@ function describeIssues(error: z.ZodError): string {
 /** Send a request and return the response, turning a network failure into a {@link BasinError}. */
 export async function send(options: RestOptions, request: RestRequest): Promise<Response> {
   const headers: Record<string, string> = { authorization: `Bearer ${options.token}` };
-  if (request.body !== undefined) headers["content-type"] = "application/json";
+  const body = request.encodedBody ?? (request.body === undefined ? undefined : JSON.stringify(request.body));
+  if (body !== undefined) headers["content-type"] = "application/json";
   const fetcher = options.fetch ?? globalThis.fetch;
   try {
     return await fetcher(request.url, {
       method: request.method,
       headers,
-      ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+      ...(body === undefined ? {} : { body }),
       ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
   } catch (error) {
@@ -97,9 +100,14 @@ function redactUrl(url: string): string {
  * A failed status whose body is not JSON, such as an edge's HTML error page, is classified on its status,
  * so a 5xx stays an `edge` failure and is retried. Only a success that is not JSON is `invalid_response`.
  */
-export function parseJson(text: string, status: number, what: string): unknown {
+export function parseJson(
+  text: string,
+  status: number,
+  what: string,
+  decode: (text: string) => unknown = JSON.parse,
+): unknown {
   try {
-    return JSON.parse(text) as unknown;
+    return decode(text);
   } catch (error) {
     if (status < 200 || status > 299) {
       throw new BasinError(classifyFailure(status, ""), `${what} failed with HTTP ${status}.`, {
@@ -182,13 +190,15 @@ export async function callCloudflarePage<T extends z.ZodType>(
  * Call Basin's Iceberg REST catalog and return its body, validated by `schema`.
  *
  * The catalog speaks the Iceberg REST protocol, not the v4 envelope: a success is the bare document, and
- * a failure is `{ error: { message, type, code } }`.
+ * a failure is `{ error: { message, type, code } }`. Pass `decode` to read a success some other way than
+ * `JSON.parse`, such as one that keeps a 64-bit snapshot id exact.
  */
 export async function callIceberg<T extends z.ZodType>(
   options: RestOptions,
   request: RestRequest,
   schema: T,
   what: string,
+  decode?: (text: string) => unknown,
 ): Promise<z.output<T>> {
   const response = await send(options, request);
   const text = await response.text();
@@ -200,7 +210,7 @@ export async function callIceberg<T extends z.ZodType>(
     });
   }
   if (text.trim() === "") return validate(schema, null, response.status, what);
-  return validate(schema, parseJson(text, response.status, what), response.status, what);
+  return validate(schema, parseJson(text, response.status, what, decode), response.status, what);
 }
 
 function safeJson(text: string): unknown {

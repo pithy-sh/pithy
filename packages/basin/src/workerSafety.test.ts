@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 declare global {
@@ -172,5 +174,122 @@ describe("@pithy-sh/basin's Worker entries never reach DuckDB", () => {
         "kysely-duckdb",
       ].sort(),
     );
+  });
+});
+
+/** The conditions a Worker bundle resolves a package's `exports` with, in wrangler's order. */
+const WORKER_CONDITIONS = ["workerd", "worker", "browser", "import", "default"];
+
+/** A package directory as the module at `from` resolves it. */
+function packageDirFrom(name: string, from: string): string | undefined {
+  for (let dir = dirname(from); ; dir = dirname(dir)) {
+    const candidate = join(dir, "node_modules", name);
+    if (existsSync(join(candidate, "package.json"))) return realpathSync(candidate);
+    if (dir === dirname(dir)) return undefined;
+  }
+}
+
+function pickTarget(target: unknown): string | undefined {
+  if (typeof target === "string") return target;
+  if (target === null || typeof target !== "object") return undefined;
+  for (const condition of WORKER_CONDITIONS) {
+    const found = pickTarget((target as Record<string, unknown>)[condition]);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** A bare specifier as a Worker bundle resolves it from `from`, through the package's `exports`. */
+function resolvePackage(specifier: string, from: string): string | undefined {
+  const name = /^(?:@[^/]+\/)?[^/]+/.exec(specifier)?.[0] ?? specifier;
+  const dir = packageDirFrom(name, from);
+  if (dir === undefined) return undefined;
+  const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as {
+    exports?: Record<string, unknown>;
+    module?: string;
+    main?: string;
+  };
+  const subpath = `.${specifier.slice(name.length)}`;
+  if (manifest.exports !== undefined) {
+    for (const [pattern, target] of Object.entries(manifest.exports)) {
+      const picked = pickTarget(target);
+      if (picked === undefined) continue;
+      if (pattern === subpath) return join(dir, picked);
+      const star = pattern.indexOf("*");
+      if (star !== -1 && subpath.startsWith(pattern.slice(0, star)) && subpath.endsWith(pattern.slice(star + 1))) {
+        const middle = subpath.slice(star, subpath.length - (pattern.length - star - 1));
+        return join(dir, picked.replace("*", middle));
+      }
+    }
+    return undefined;
+  }
+  return join(dir, subpath === "." ? (manifest.module ?? manifest.main ?? "index.js") : subpath);
+}
+
+/** Every installed module a Worker entry's bare imports reach, with what each imports. */
+function installedGraph(): Map<string, string[]> {
+  const graph = new Map<string, string[]>();
+  const queue: string[] = [];
+  const entry = join(import.meta.dirname, "basin.ts");
+  for (const path of reachable()) {
+    for (const specifier of specifiers(sources[path] as string)) {
+      if (specifier.startsWith(".") || specifier.startsWith("node:")) continue;
+      const file = resolvePackage(specifier, entry);
+      if (file !== undefined) queue.push(file);
+    }
+  }
+  while (queue.length > 0) {
+    const file = queue.pop() as string;
+    if (graph.has(file) || !existsSync(file)) continue;
+    const found = specifiers(readFileSync(file, "utf8"));
+    graph.set(file, found);
+    for (const specifier of found) {
+      if (specifier.startsWith("node:")) continue;
+      const next = specifier.startsWith(".") ? join(dirname(file), specifier) : resolvePackage(specifier, file);
+      if (next !== undefined) queue.push(next);
+    }
+  }
+  return graph;
+}
+
+describe("@pithy-sh/basin's Worker entries load in workerd", () => {
+  const graph = installedGraph();
+  const files = [...graph.keys()];
+
+  it("reaches icebird's write path, which the Iceberg module is built on", () => {
+    expect(files.some((file) => file.endsWith("/icebird/src/write/snapshot.js"))).toBe(true);
+    expect(files.some((file) => file.endsWith("/hyparquet-writer/src/index.js"))).toBe(true);
+  });
+
+  it("imports no node: built-in from any installed module a Worker entry reaches", () => {
+    const offenders = files.flatMap((file) =>
+      (graph.get(file) ?? [])
+        .filter((specifier) => specifier.startsWith("node:"))
+        .map((specifier) => `${file} imports ${specifier}`),
+    );
+    expect(offenders).toEqual([]);
+  });
+
+  it("compiles WebAssembly from bytes only in hysnappy, which snappyWorker stands in for in a Worker bundle", () => {
+    const compiling = files.filter((file) =>
+      /new WebAssembly\.Module\(|WebAssembly\.(?:compile|instantiate)\(/.test(readFileSync(file, "utf8")),
+    );
+    expect(compiling.length).toBeGreaterThan(0);
+    expect(compiling.filter((file) => !file.includes("/hysnappy/"))).toEqual([]);
+    expect(specifiers(sources["./iceberg/snappyWorker.ts"] as string)).toEqual(["../error"]);
+  });
+
+  it("never imports icebird's package root or its AWS subpath, which reach the SQL engine and the AWS SDK", () => {
+    const offenders = [...reachable()].flatMap((path) =>
+      specifiers(sources[path] as string)
+        .filter(
+          (specifier) =>
+            specifier === "icebird" ||
+            specifier.startsWith("icebird/s3tables") ||
+            specifier.startsWith("icebird/src/aws"),
+        )
+        .map((specifier) => `${path} imports ${specifier}`),
+    );
+    expect(offenders).toEqual([]);
   });
 });

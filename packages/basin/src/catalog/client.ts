@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { parseIcebergJson, stringifyIcebergJson } from "icebird/src/json.js";
 import { z } from "zod";
 import { BasinError } from "../error";
+import { parseWritableTable, type WritableTable } from "../iceberg/metadata";
 import { CLOUDFLARE_API } from "../pipelines/client";
 import { callCloudflare, callIceberg, type RestOptions } from "../rest/http";
 
@@ -139,9 +141,17 @@ export interface CatalogClient {
   listNamespaces(): Promise<string[]>;
   listTables(namespace: string): Promise<string[]>;
   loadTable(namespace: string, table: string): Promise<TableMetadata>;
+  /**
+   * Load a table to write it: its whole metadata, read so a 64-bit snapshot id stays exact, and the
+   * storage credentials Basin Catalog vends with it.
+   */
+  loadWritableTable(namespace: string, table: string): Promise<WritableTable>;
   /** Whether a table exists. A sink creates its table on the first rows, not when the sink is made. */
   tableExists(namespace: string, table: string): Promise<boolean>;
-  /** Commit updates to a table. Any update that changes its partition spec is refused before sending. */
+  /**
+   * Commit updates to a table, encoded so a 64-bit snapshot id stays exact. Any update that changes its
+   * partition spec is refused before sending. A requirement that no longer holds answers 409.
+   */
   commitTable(
     namespace: string,
     table: string,
@@ -239,6 +249,17 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
           `Load ${namespace}.${table}`,
         )
       ).metadata,
+    loadWritableTable: async (namespace, table) => {
+      const what = `Load ${namespace}.${table}`;
+      const body = await callIceberg(
+        options,
+        { method: "GET", url: await tableUrl(namespace, table) },
+        z.unknown(),
+        what,
+        parseIcebergJson,
+      );
+      return parseWritableTable(body, what);
+    },
     tableExists: async (namespace, table) => {
       try {
         await callIceberg(
@@ -263,9 +284,10 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
       }
       await callIceberg(
         options,
-        { method: "POST", url: await tableUrl(namespace, table), body: commit },
+        { method: "POST", url: await tableUrl(namespace, table), encodedBody: stringifyIcebergJson(commit, 0) },
         z.unknown(),
         `Commit ${namespace}.${table}`,
+        parseIcebergJson,
       );
     },
     dropTable: async (namespace, table) => {

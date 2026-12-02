@@ -7,6 +7,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createBasin } from "./basin";
 import { type CatalogClient, createCatalogClient, partitioningProblem } from "./catalog/client";
+import { createCatalogDeleter } from "./delete/catalog";
+import { createDeletes } from "./delete/deletes";
 import { BasinError } from "./error";
 import { createPipelinesClient, type PipelinesClient } from "./pipelines/client";
 import { createSqlClient, type SqlClient } from "./sql/client";
@@ -422,6 +424,51 @@ describe.skipIf(!live)("live Basin", () => {
       prefix: PREFIX,
     });
     expect(second.actions).toEqual([]);
+  });
+
+  it("deletes from a sink-fed table, a row delete then a partition drop, and the pipeline keeps writing", async () => {
+    const basin = basinFor([eventsV2], versions);
+    const deletes = createDeletes({
+      tables: [eventsV2],
+      versions,
+      deleter: createCatalogDeleter({ accountId: ACCOUNT as string, bucket: BUCKET, token: TOKEN as string }),
+    });
+    const ids = async () =>
+      (await basin.db.selectFrom("pithyGlobalBasinProbeEvents").select("id").execute()).map((row) => row.id).sort();
+    const before = await ids();
+    expect(before).toContain("v2-0");
+
+    const erased = await deletes.erase("pithyGlobalBasinProbeEvents", { where: { id: "v2-0" } });
+    expect(erased.deletedRows).toBe(1);
+    expect(erased.versions.map((version) => version.deletedRows)).toEqual([0, 1]);
+    expect(await ids()).toEqual(before.filter((id) => id !== "v2-0"));
+
+    const dropped = await deletes.expire("pithyGlobalBasinProbeEvents", { before: new Date(Date.now() + DAY) });
+    expect(dropped.deletedRows).toBe(before.length - 1);
+    expect(dropped.versions.every((version) => version.rewrittenFiles === 0)).toBe(true);
+    expect(await ids()).toEqual([]);
+
+    const now = Date.now();
+    const inserted = await basin.insert(
+      "pithyGlobalBasinProbeEvents",
+      Array.from({ length: 3 }, (_, i) => ({
+        id: `after-${i}`,
+        kind: "view",
+        n: i,
+        tags: null,
+        mode: "ranked",
+        occurredAt: new Date(now - i * 1000),
+      })),
+    );
+    expect(inserted.committed).toBe(3);
+    const landed = await until("rows sent after the deletes to be queryable", async () => {
+      const found = await ids();
+      return found.length === 3 ? found : undefined;
+    });
+    expect(landed).toEqual(["after-0", "after-1", "after-2"]);
+    const pipelineId = versions.tables.pithyGlobalBasinProbeEvents?.versions.at(-1)?.pipelineId;
+    const pipeline = (await pipelines.listPipelines()).find((item) => item.id === pipelineId);
+    expect(pipeline?.status).not.toBe("failed");
   });
 
   it.skipIf(PYTHON === undefined)(

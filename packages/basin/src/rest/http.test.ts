@@ -166,4 +166,49 @@ describe("callIceberg", () => {
     expect(error).toMatchObject({ kind: "not_found", status: 404 });
     expect(error.message).toBe("Load table failed: Table does not exist: probe.events");
   });
+
+  it("keeps the status of a refused commit, so a caller can tell a table that moved from one that refused", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: URL,
+      reply: {
+        status: 409,
+        json: {
+          error: {
+            message: "CatalogCommitConflicts => Requirement failed: Branch or tag `main` not found",
+            type: "CatalogCommitConflicts",
+            code: 409,
+          },
+        },
+      },
+    });
+    const error = await failure(
+      callIceberg({ token: "t", fetch: fake.fetch }, { method: "POST", url: URL, body: {} }, z.unknown(), "Commit"),
+    );
+    expect(error).toMatchObject({ kind: "rejected", status: 409 });
+  });
+
+  it("sends an encoded body as it is, and decodes the answer with the decoder it is given", async () => {
+    const fake = fakeFetch({ method: "POST", url: URL, reply: { text: '{"id":9007199254740993}' } });
+    const result = await callIceberg(
+      { token: "t", fetch: fake.fetch },
+      { method: "POST", url: URL, encodedBody: '{"id":9007199254740993}' },
+      z.looseObject({ id: z.bigint() }),
+      "Commit",
+      (text) => ({ id: BigInt(/\d+/.exec(text)?.[0] ?? "0") }),
+    );
+    expect(result.id).toBe(9007199254740993n);
+    expect(fake.requests[0]?.headers["content-type"]).toBe("application/json");
+    expect(fake.requests[0]?.text).toBe('{"id":9007199254740993}');
+  });
+
+  it("refuses an answer its decoder cannot read as invalid_response", async () => {
+    const fake = fakeFetch({ method: "GET", url: URL, reply: { text: "{" } });
+    const error = await failure(
+      callIceberg({ token: "t", fetch: fake.fetch }, { method: "GET", url: URL }, z.unknown(), "Load", () => {
+        throw new SyntaxError("bad");
+      }),
+    );
+    expect(error).toMatchObject({ kind: "invalid_response", status: 200 });
+  });
 });
