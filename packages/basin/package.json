@@ -48,6 +48,7 @@
     "reset": "bun run clean && rm -rf node_modules"
   },
   "dependencies": {
+    "icebird": "0.9.11",
     "kysely-basin": "^0.1.0"
   },
   "peerDependencies": {

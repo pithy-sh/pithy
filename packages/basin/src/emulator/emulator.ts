@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Kysely } from "kysely";
+import type { RowDeleter } from "../delete/deletes";
 import { BasinError } from "../error";
 import type { Table } from "../table/define";
 import { EMPTY_MANIFEST, parseManifest, type VersionManifest } from "../versions/manifest";
@@ -63,6 +64,11 @@ export interface BasinEmulator {
   sync(tables: readonly Table[]): Promise<VersionManifest>;
   /** A stand-in for a Worker's stream binding, writing to the newest version of a table. */
   stream(table: string): StreamBinding;
+  /**
+   * Deletes on the local tables, as `createCatalogDeleter` makes them on Basin: pass it to
+   * `createDeletes({ deleter })`. Rows go at once, and there are no files to expire.
+   */
+  readonly deleter: RowDeleter;
   /** A Kysely instance over the same tables, compiled by `kysely-duckdb`, with `kysely-basin`'s guards. */
   kysely<DB>(options?: LocalDbOptions): Kysely<DB>;
   /** Stop listening and close the files. An ephemeral directory is removed. */
@@ -175,6 +181,12 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
           );
         },
       };
+    },
+    deleter: {
+      async deleteRows(namespace, table, filter) {
+        const deletedRows = await store.deleteRows(namespace, table, filter);
+        return { deletedRows, deletedFiles: 0, rewrittenFiles: 0, attempts: deletedRows > 0 ? 1 : 0 };
+      },
     },
     kysely(localOptions) {
       return createLocalDb(store, localOptions);

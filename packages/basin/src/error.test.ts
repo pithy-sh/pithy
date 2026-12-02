@@ -51,6 +51,7 @@ describe("BasinError", () => {
   it("is retryable only as an edge failure", () => {
     expect(new BasinError("edge", "x").retryable).toBe(true);
     expect(new BasinError("query", "x").retryable).toBe(false);
+    expect(new BasinError("conflict", "x").retryable).toBe(false);
   });
 
   it("keeps what it was given", () => {

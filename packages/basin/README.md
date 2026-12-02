@@ -1,8 +1,8 @@
 # @pithy-sh/basin
 
-Typed Cloudflare Basin tables from one Zod object. It provisions the stream, the sink and the pipeline, validates every insert, and gives you a typed Kysely surface that reads across every schema version.
+Typed Cloudflare Basin tables from one Zod object. It provisions the stream, the sink and the pipeline, validates every insert, and gives you a typed Kysely surface that reads across every schema version. It also deletes, through Basin Catalog: one tenant, the days past a retention cutoff, or one person's rows.
 
-It runs in any Worker or Node app and needs no other Pithy package. It depends on `kysely-basin`, the Kysely dialect for Basin SQL, and on `kysely` and `zod` as peers.
+It runs in any Worker or Node app and needs no other Pithy package. It depends on `kysely-basin`, the Kysely dialect for Basin SQL, on icebird for the Iceberg writes a delete makes, and on `kysely` and `zod` as peers.
 
 ```sh
 npm install @pithy-sh/basin kysely zod
@@ -273,6 +273,66 @@ select count(*) as "visits", sum("page_views") as "views" from (
 where "tenant_id" = 'acme' and "started_at" >= … and "started_at" < …
 ```
 
+### D. Tenant purge, retention expiry and erasure
+
+Basin SQL runs no `DELETE`, and a pipeline only appends. A delete is a commit to the table through Basin Catalog instead, and `createDeletes()` makes three kinds:
+
+```ts
+import { createCatalogDeleter } from "@pithy-sh/basin/src/delete/catalog";
+import { createDeletes } from "@pithy-sh/basin/src/delete/deletes";
+import { DAY } from "@pithy-sh/basin/src/table/define";
+
+const deletes = createDeletes({
+  tables: [pageViews],
+  versions: parseManifest(versions),
+  deleter: createCatalogDeleter({ accountId, bucket: "analytics", token }),
+});
+
+await deletes.purgeTenant("pageViews", "acme");
+await deletes.expire("pageViews", { before: new Date(Date.now() - 90 * DAY) });
+await deletes.expire("pageViews", { before: new Date(Date.now() - 30 * DAY), tenant: "trial-site" });
+const { deletedRows, versions: perVersion } = await deletes.erase("pageViews", { where: { sessionId: "s1" }, tenant: "acme" });
+```
+
+- `purgeTenant` removes every row of one tenant. The table needs a `tenantField`.
+- `expire` removes every ingest day wholly before `before`'s UTC day: whole data files, nothing read. With `tenant`, only that tenant's rows in those days. Days are `__ingest_ts` days, the partitions a sink writes, not days of the table's own time field.
+- `erase` removes the rows whose fields equal `where`, such as the id that names one person, within `tenant` when it is given. A field a later version dropped still reaches the versions that hold it. Name the tenant once, as `tenant`: naming it in `where` too is refused.
+
+A value no version's column type can hold, such as a number for a column that is a string in every version, is refused before anything is sent, since it could never match. Each delete reaches every version of the table, retired ones too. A version that lacks a column the delete matches on is passed over, since every row there reads it as `NULL`. So is one where that column's type cannot hold the value, after a type change minted a new version, and one whose table a sink has not made yet. The report says what went from each version.
+
+The token needs Basin Catalog Edit and R2 Storage Edit: the catalog vends S3 credentials carrying the token's own R2 permissions, and the delete reads and writes the table's files with them.
+
+#### How a delete runs
+
+Copy-on-write. A data file whose every row matches is dropped whole. A file holding some matching rows is read and written again without them. The commit is a `delete` snapshot, or an `overwrite` when a file was rewritten, with each removed file recorded as deleted, so snapshot expiration finds it. No merge-on-read delete file is written: Basin has not been seen to read one.
+
+The commit asserts the snapshot it was built on. When a sink's own commit lands first, Basin refuses it with 409, the files that attempt wrote are removed, and the delete is built again on the new snapshot, which also catches rows the sink just added. After five refusals (`attempts`) it throws a `conflict` `BasinError`.
+
+`erase` and `purgeTenant` read every data file of every version, so they cost a full scan. `expire` without a tenant reads none.
+
+#### What Basin can and cannot delete
+
+- **Queries stop seeing a row at once.** Basin SQL reads the current snapshot, and the commit replaces it.
+- **The bytes stay until snapshot expiration removes them.** Up to the maintenance cadence plus `max_snapshot_age` after the delete, a deleted row is still in R2, in a file an older snapshot references. Measured, Basin's run came about 15 minutes after a snapshot became eligible, on an hourly cadence. Turn snapshot expiration on for the catalog first, which `sync()` does not do: store the token maintenance runs with (`storeCredential()` on the catalog client) and enable it with `setCatalogMaintenance()`. Then turn it on for the table, with `maintenance: { snapshotExpiration: { maxSnapshotAge: "1d", minSnapshotsToKeep: 1 } }` on its definition, which `sync()` applies. Without it, nothing deleted is ever physically gone. A `minSnapshotsToKeep` above 1 keeps that many old snapshots whatever their age, and their files with them.
+- **Orphan files are never removed.** A file no snapshot ever referenced, such as one written by an attempt whose commit got no answer, stays in R2. A delete only ever writes rows it keeps, so an orphan it leaves holds no deleted row.
+- **Rows still on their way are not deleted.** A row the stream has accepted lands when its sink next rolls a file, a minute or two later on the default rolling policy, and that can be after the delete. Erase again once the writer has stopped sending it.
+- **Storage the catalog cannot reach is out of reach.** A copy you exported, cached or materialized elsewhere is yours to delete.
+
+#### In a Worker
+
+icebird, which the delete is built on, reads Parquet through `hyparquet-compressors`, and that compiles WebAssembly the moment it loads. workerd refuses that. Alias `hysnappy` to the stand-in this package ships, and hyparquet decodes Snappy in JavaScript instead:
+
+```jsonc
+// wrangler.jsonc
+{ "alias": { "hysnappy": "@pithy-sh/basin/src/iceberg/snappyWorker" } }
+```
+
+Node needs nothing. A Worker that only queries and inserts never loads icebird.
+
+#### Locally
+
+The local Basin deletes too: pass `deleter: emulator.deleter`. It removes the same rows, at once. It has no files, so there is nothing to expire.
+
 ### E. A retried insert, counted once
 
 The client gives each conversion an id and sends it again on a retry. Both copies are stored. The deduped read counts it once, per tenant: the window partitions by `tenantId`, then `eventId`.
@@ -456,17 +516,20 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 - It reads its own tables and nothing else: a file path in `FROM`, quoted either way, is refused, as Basin reads tables only.
 - Every request must carry the emulator's bearer token, and it listens on `127.0.0.1` only.
 - `stream(table)` is a stand-in for a Worker's stream binding, for tests that run in Node: pass it as `ingest: { bindings: { pageViews: emulator.stream("pageViews") } }`.
+- `deleter` makes each deletion example D makes on Basin: pass it as `createDeletes({ deleter: emulator.deleter })`. Rows go at once.
 - `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
 
-It is not Iceberg. There are no data files, no snapshots and no partitions, `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
+It is not Iceberg. There are no data files, no snapshots and no partitions, so a delete removes rows at once and leaves nothing to expire. `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
 
 ## The clients
 
 Each is plain `fetch`, injectable for tests, with every response parsed by Zod. Every failure is a `BasinError`, except a request you abort through its `signal`, which rethrows the abort.
 
 - `createSqlClient()` (`src/sql/client`): Basin SQL. It sends `{ warehouse, query }` and nothing else. Every result carries `bytesScanned` and `durationMs`, which `createBasin({ onQuery })` reports per query. Error `80001`, a 5xx and a request with no answer are retried with doubling backoff. `concurrency` (default 8) holds a dashboard's parallel queries to a set number. `cache`, when given, is consulted with the compiled SQL, values inlined, so a window wholly in the past can be served from it. Basin has no response cap and no cursor, so every query is bounded by the byte guard, `maxResponseBytes` (default 16 MB): add a `LIMIT` to stay under it.
-- `createCatalogClient()` (`src/catalog/client`): Basin Catalog's settings and maintenance, and its Iceberg REST namespaces and tables.
+- `createCatalogClient()` (`src/catalog/client`): Basin Catalog's settings and maintenance, and its Iceberg REST namespaces and tables. A table loaded to write and a commit keep a 64-bit snapshot id exact.
 - `createPipelinesClient()` (`src/pipelines/client`): streams, `basin-catalog` sinks and pipelines.
+
+The Iceberg write path is `src/iceberg/`, on icebird, pinned to an exact version since its writes are marked experimental. `commitWithRetry()` (`src/iceberg/commit`) loads a table, has a `stage` function write its Parquet and manifests against the current snapshot, and commits through Basin Catalog asserting that snapshot, staging again on the fresh one when the table moved. `createR2Storage()` (`src/iceberg/storage`) reads and writes the table's files with the vended credentials, and `stageRowDelete()` (`src/iceberg/rowDelete`) is the stage a delete runs.
 
 A query result is `{ request_id, schema, rows, metrics }` and nothing more. A column is described by an object, or by the bare string `"Utf8"` `EXPLAIN` returns. Both parse.
 
@@ -487,13 +550,14 @@ A query result is `{ request_id, schema, rows, metrics }` and nothing more. A co
 | `invalid_row` | A row its Zod object refuses, before anything is sent, or one too large for an ingest request. |
 | `invalid_table` | A table this package cannot map. |
 | `refused` | Something this package will not do. |
+| `conflict` | A table commit refused on every attempt, because the table kept moving. |
 | `network` | No answer. The SQL client retries it too. |
 
 A query `kysely-basin` refuses before sending throws its `BasinSqlError`.
 
 ## Tests against a real account
 
-`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, and retires the old write path, then deletes everything it made.
+`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, retires the old write path, runs a row delete and a partition drop on the sink-fed table and checks the pipeline still writes after them, then deletes everything it made.
 
 The pruning check needs one more variable: `BASIN_LIVE_PYTHON`, the path to a Python with `pyiceberg` and `pyarrow`. It writes a table holding three ingest days, each file spanning all three days of `occurred_at`, and checks that a one-day query reads one file where the same window without the ingest bound reads three. Without it, that check is skipped.
 

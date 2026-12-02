@@ -8,12 +8,14 @@ import {
   ACCOUNT,
   BUCKET,
   catalogGet,
+  commitConflict,
   icebergConfig,
   loadTableSinkCreated,
   loadTableTwoSpecs,
   tableExpiryRefused,
   tableMaintenanceSet,
   tableMaintenanceUnset,
+  vendedConfig,
 } from "../testing/probe";
 import { createCatalogClient, partitioningProblem, TableMetadata } from "./client";
 
@@ -115,6 +117,46 @@ describe("createCatalogClient", () => {
       updates: [{ action: "set-properties", updates: { a: "b" } }],
     });
     expect(fake.requests.at(-1)?.method).toBe("POST");
+  });
+
+  it("asserts a snapshot id past 2^53 exactly, as the catalog sent it", async () => {
+    const id = "7349011839017336843";
+    const metadata = {
+      ...loadTableSinkCreated.metadata,
+      location: "s3://analytics-bucket/__r2_data_catalog/probe/events",
+      "current-schema-id": 0,
+    };
+    const body = JSON.stringify({ ...loadTableSinkCreated, metadata, config: vendedConfig }).replace(
+      '"current-schema-id":0',
+      `"current-schema-id":0,"current-snapshot-id":${id}`,
+    );
+    const fake = fakeFetch(
+      CONFIG,
+      { method: "GET", url: `${REST}/${PREFIX}/namespaces/probe/tables/events`, reply: { text: body } },
+      { method: "POST", url: `${REST}/${PREFIX}/namespaces/probe/tables/events`, reply: { text: body } },
+    );
+    const catalog = client(fake);
+    const table = await catalog.loadWritableTable("probe", "events");
+    expect(table.metadata["current-snapshot-id"]).toBe(BigInt(id));
+    expect(table.storage["s3.access-key-id"]).toBe(vendedConfig["s3.access-key-id"]);
+    await catalog.commitTable("probe", "events", {
+      requirements: [
+        { type: "assert-ref-snapshot-id", ref: "main", "snapshot-id": table.metadata["current-snapshot-id"] },
+      ],
+      updates: [],
+    });
+    expect(fake.requests.at(-1)?.text).toContain(`"snapshot-id": ${id}`);
+  });
+
+  it("answers a commit the table moved under with a 409 BasinError", async () => {
+    const fake = fakeFetch(CONFIG, {
+      method: "POST",
+      url: `${REST}/${PREFIX}/namespaces/probe/tables/events`,
+      reply: { status: 409, json: commitConflict },
+    });
+    await expect(client(fake).commitTable("probe", "events", { requirements: [], updates: [] })).rejects.toMatchObject({
+      status: 409,
+    });
   });
 });
 

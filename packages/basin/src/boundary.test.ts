@@ -78,7 +78,7 @@ describe("@pithy-sh/basin stands alone", () => {
     expect([...graph].filter((name) => name.startsWith("@pithy-sh/"))).toEqual([]);
   });
 
-  it("imports only kysely, kysely-basin, zod and its own modules, plus node built-ins and DuckDB in the bin and the emulator", () => {
+  it("imports only kysely, kysely-basin, zod, icebird and its own modules, plus node built-ins and DuckDB in the bin and the emulator", () => {
     const offenders = shipped.flatMap((file) =>
       specifiers(readFileSync(file, "utf8"))
         .filter((specifier) => {
@@ -87,16 +87,16 @@ describe("@pithy-sh/basin stands alone", () => {
           if (specifier.startsWith("node:")) return !nodeOnly;
           if (["@duckdb/node-api", "kysely-duckdb"].includes(specifier))
             return !relative(SRC, file).startsWith("emulator");
-          return !["kysely", "kysely-basin", "zod"].includes(packageName(specifier));
+          return !["kysely", "kysely-basin", "zod", "icebird"].includes(packageName(specifier));
         })
         .map((specifier) => `${relative(PACKAGE, file)} imports ${specifier}`),
     );
     expect(offenders).toEqual([]);
   });
 
-  it("declares zod and kysely as peers, never as dependencies, and kysely-basin as its one dependency", () => {
+  it("declares zod and kysely as peers, never as dependencies, and kysely-basin and icebird as its dependencies", () => {
     const manifest = manifestOf(PACKAGE) as Manifest & { devDependencies?: Record<string, string> };
-    expect(Object.keys(manifest.dependencies ?? {})).toEqual(["kysely-basin"]);
+    expect(Object.keys(manifest.dependencies ?? {}).sort()).toEqual(["icebird", "kysely-basin"]);
     expect(Object.keys(manifest.peerDependencies ?? {}).sort()).toEqual([
       "@duckdb/node-api",
       "kysely",
@@ -105,6 +105,10 @@ describe("@pithy-sh/basin stands alone", () => {
     ]);
     expect(manifest.devDependencies?.zod).toBeDefined();
     expect(manifest.devDependencies?.kysely).toBeDefined();
+  });
+
+  it("pins icebird to an exact version, since its writes are experimental", () => {
+    expect(manifestOf(PACKAGE).dependencies?.icebird).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   it("declares DuckDB as optional peers, so a Worker install never downloads the native engine", () => {

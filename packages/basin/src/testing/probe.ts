@@ -340,3 +340,28 @@ export const loadTableTwoSpecs = {
     ],
   },
 } as const;
+
+/**
+ * The storage half of a live `loadTable`: S3 credentials for R2, path-style, and no session token. The
+ * key id is the token's id, so they carry the token's own R2 permissions.
+ */
+export const vendedConfig = {
+  region: "auto",
+  "s3.region": "auto",
+  "client.region": "auto",
+  "s3.endpoint": `https://${ACCOUNT}.r2.cloudflarestorage.com/`,
+  "s3.path-style-access": "true",
+  "s3.access-key-id": "0123456789abcdef0123456789abcdef",
+  "s3.secret-access-key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "s3.remote-signing-enabled": "false",
+} as const;
+
+/** A commit whose `assert-ref-snapshot-id` no longer holds: 409, `CatalogCommitConflicts`. */
+export const commitConflict = {
+  error: {
+    message: "CatalogCommitConflicts => Requirement failed: Branch or tag `main` not found",
+    type: "CatalogCommitConflicts",
+    code: 409,
+    stack: ["01a237b9-a4c9-7eb2-8a32-e1bc99595d5c"],
+  },
+} as const;

@@ -10,6 +10,8 @@ export interface RecordedRequest {
   readonly headers: Record<string, string>;
   /** The body parsed as JSON, or the raw text when it is not JSON, or `undefined` when there was none. */
   readonly body: unknown;
+  /** The body exactly as sent, when it was a string. */
+  readonly text: string | undefined;
 }
 
 /** What a route answers: a status and a JSON body, or a raw string body. */
@@ -58,14 +60,15 @@ export function fakeFetch(...initial: FakeRoute[]): FakeFetch {
   const fetch: Fetch = async (input, init = {}) => {
     const method = init.method ?? "GET";
     const headers = Object.fromEntries(new Headers(init.headers).entries());
-    const request: RecordedRequest = { method, url: input, headers, body: parseBody(init.body) };
+    const text = typeof init.body === "string" ? init.body : undefined;
+    const request: RecordedRequest = { method, url: input, headers, body: parseBody(init.body), text };
     requests.push(request);
     const route = [...routes].reverse().find((candidate) => matches(candidate, method, input));
     if (route === undefined) return new Response(`no route for ${method} ${input}`, { status: 599 });
     const reply = typeof route.reply === "function" ? await route.reply(request) : route.reply;
-    const text = reply.text ?? (reply.json === undefined ? "" : JSON.stringify(reply.json));
+    const answer = reply.text ?? (reply.json === undefined ? "" : JSON.stringify(reply.json));
     const status = reply.status ?? 200;
-    return new Response(status === 204 ? null : text, {
+    return new Response(status === 204 ? null : answer, {
       status,
       headers: { "content-type": "application/json" },
     });

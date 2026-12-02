@@ -173,4 +173,57 @@ describe("BasinStore", () => {
     const read = await store.read('select count(*) as n from "analytics"."page_views__abcd1234"');
     expect(read.rows.map(basinRow)).toEqual([{ n: 10 }]);
   });
+
+  describe("deleteRows", () => {
+    const pages = async () =>
+      (await store.read('select page from "analytics"."page_views__abcd1234" order by page')).rows.map(
+        (row) => basinRow(row).page,
+      );
+
+    beforeEach(async () => {
+      await store.append(
+        target,
+        [
+          { page: "/a", views: 1, occurred_at: "2026-11-30T11:00:00.000Z" },
+          { page: "/b", views: 2, occurred_at: "2026-11-30T11:00:00.000Z" },
+        ],
+        new Date("2026-11-30T12:00:00.000Z"),
+      );
+      await store.append(target, [{ page: "/a", views: 3, occurred_at: "2026-12-01T11:00:00.000Z" }], at);
+    });
+
+    it("deletes the rows whose every named column matches, and says how many", async () => {
+      expect(await store.deleteRows("analytics", "page_views__abcd1234", { equals: { page: "/a", views: 3n } })).toBe(
+        1,
+      );
+      expect(await pages()).toEqual(["/a", "/b"]);
+      expect(await store.deleteRows("analytics", "page_views__abcd1234", { equals: { page: "/a" } })).toBe(1);
+      expect(await pages()).toEqual(["/b"]);
+    });
+
+    it("deletes only the ingest days wholly before the cutoff's day, as a partition drop does", async () => {
+      const cutoff = new Date("2026-12-01T18:00:00.000Z");
+      expect(await store.deleteRows("analytics", "page_views__abcd1234", { equals: {}, ingestBefore: cutoff })).toBe(2);
+      expect(await pages()).toEqual(["/a"]);
+    });
+
+    it("combines an ingest bound with columns", async () => {
+      const cutoff = new Date("2026-12-01T00:00:00.000Z");
+      expect(
+        await store.deleteRows("analytics", "page_views__abcd1234", { equals: { page: "/a" }, ingestBefore: cutoff }),
+      ).toBe(1);
+      expect(await pages()).toEqual(["/a", "/b"]);
+    });
+
+    it("answers a table not there as Basin's not found, and refuses a delete that would drop the table", async () => {
+      await expect(store.deleteRows("analytics", "nosuch", { equals: { page: "/a" } })).rejects.toMatchObject({
+        kind: "not_found",
+        status: 404,
+      });
+      await expect(store.deleteRows("analytics", "page_views__abcd1234", { equals: {} })).rejects.toMatchObject({
+        kind: "refused",
+      });
+      expect(await pages()).toEqual(["/a", "/a", "/b"]);
+    });
+  });
 });

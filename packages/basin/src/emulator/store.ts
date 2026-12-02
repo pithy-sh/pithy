@@ -11,7 +11,10 @@ import {
   StatementType,
 } from "@duckdb/node-api";
 import { tokenize } from "kysely-basin/src/guard/tokens";
+import { BasinError } from "../error";
+import { epochDay, type RowFilter } from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
+import { DAY } from "../table/define";
 import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, timestampLiteral } from "./columns";
 import { engineFailure, QueryRefused } from "./failure";
 
@@ -163,6 +166,33 @@ export class BasinStore {
       await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
     });
     return { appended: rows.length, dropped };
+  }
+
+  /**
+   * Delete the rows a filter matches, as a delete commit does on Basin: every named column equal, in the
+   * ingest days wholly before `ingestBefore`'s day. Returns how many went. A table that is not there is
+   * Basin's 404, as a `not_found` {@link BasinError}.
+   */
+  async deleteRows(namespace: string, table: string, filter: RowFilter): Promise<number> {
+    const columns = Object.entries(filter.equals);
+    if (columns.length === 0 && filter.ingestBefore === undefined) {
+      throw new BasinError("refused", "A row delete names a column or an ingest bound. Neither would drop the table.");
+    }
+    if (!(await this.hasTable(namespace, table))) {
+      throw new BasinError("not_found", `iceberg table not found "${namespace}.${table}"`, { status: 404 });
+    }
+    const parameters: unknown[] = columns.map(([, value]) => value);
+    const conditions = columns.map(([column], at) => `${quoteIdentifier(column)} = $${at + 1}`);
+    if (filter.ingestBefore !== undefined) {
+      parameters.push(new Date(epochDay(filter.ingestBefore) * DAY));
+      conditions.push(`${quoteIdentifier(INGEST_COLUMN)} < $${parameters.length}`);
+    }
+    const from = `${quoteIdentifier(namespace)}.${quoteIdentifier(table)}`;
+    return this.#write(async (connection) => {
+      const statement = await connection.prepare(`DELETE FROM ${from} WHERE ${conditions.join(" AND ")}`);
+      bindAll(statement, parameters);
+      return (await statement.run()).rowsChanged;
+    });
   }
 
   /** Create a namespace with no table in it yet, as `sync()` leaves one on Basin before the first rows land. */
