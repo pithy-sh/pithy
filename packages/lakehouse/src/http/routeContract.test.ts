@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { pageViews } from "@pithy-sh/basin/src/testing/exampleTables";
+import type { PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
+import { pathParams, uncoveredParamRoutes } from "@pithy-sh/core/src/http/routeContract";
+import {
+  addressedParameters,
+  openApiDocument,
+  undescribedFields,
+  undescribedRoutes,
+} from "@pithy-sh/core/src/openapi/document";
+import { Hono } from "hono";
+import { describe, expect, test } from "vitest";
+import { SavedQueriesConfig } from "../config/config";
+import { queryRuns } from "../queries/runLog";
+import { registerSavedQueryRoutes } from "./routes";
+import { savedQueryRouteTable } from "./routeTable";
+
+/**
+ * The route request contract, applied to this package: every `:segment` validated, every route described, every
+ * field described, and no argument in a URL. A composed app is only inspected; nothing is bound and no request is made.
+ */
+function composed(): Hono<PithyHonoEnv> {
+  const app = new Hono<PithyHonoEnv>();
+  registerSavedQueryRoutes({
+    config: SavedQueriesConfig.parse({ lakehouse: "analytics", authorPower: "analytics:author" }),
+    tables: [pageViews, queryRuns],
+    declaredPowers: () => ["analytics:author"],
+  })(app);
+  return app;
+}
+
+describe("saved-query route contract", () => {
+  test("every param-bearing route validates its params", async () => {
+    expect(await uncoveredParamRoutes(composed() as unknown as Hono<never>)).toEqual([]);
+  });
+
+  test("the gate is not vacuous: it sees every param route", () => {
+    const paths = [
+      ...new Set(
+        composed()
+          .routes.filter((route) => pathParams(route.path).length > 0)
+          .map((route) => route.path),
+      ),
+    ].sort();
+    expect(paths).toEqual([
+      "/lakehouse/queries/:name",
+      "/lakehouse/queries/:name/run",
+      "/lakehouse/queries/:name/stats",
+    ]);
+  });
+
+  test("the declared table is exactly what mounts", () => {
+    const mounted = composed().routes.map((route) => `${route.method} ${route.path}`);
+    const declared = savedQueryRouteTable("/lakehouse").map((route) => `${route.method} ${route.path}`);
+    expect([...new Set(mounted)].sort()).toEqual(declared.sort());
+  });
+});
+
+describe("route contract: every route is described for the OpenAPI contract", () => {
+  const groups = () => [{ tag: "lakehouse", routes: composed().routes }];
+
+  test("every route declares describeRoute", () => {
+    expect(undescribedRoutes(groups())).toEqual([]);
+  });
+
+  test("every field and parameter in the contract carries a description", () => {
+    const document = openApiDocument({ title: "lakehouse", version: "0" }, groups());
+    expect(Object.keys(document.paths).length).toBeGreaterThan(0);
+    expect(undescribedFields(document)).toEqual([]);
+  });
+
+  test("no argument or free text travels in a URL: a run's arguments are a POST body", () => {
+    const document = openApiDocument({ title: "lakehouse", version: "0" }, groups());
+    expect(addressedParameters(document)).toEqual([]);
+    const run = (document.paths["/lakehouse/queries/{name}/run"] as Record<string, { requestBody?: unknown }>).post;
+    expect(run?.requestBody).toBeDefined();
+  });
+});

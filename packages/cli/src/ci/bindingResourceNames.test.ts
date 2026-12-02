@@ -175,6 +175,7 @@ const DECLARED: readonly Declared[] = [
   { capability: "media", binding: "DB", kind: "d1", namer: null, why: "the app database" },
   { capability: "organization", binding: "DB", kind: "d1", namer: null, why: "the app database" },
   { capability: "artifacts", binding: "DB", kind: "d1", namer: null, why: "the app database" },
+  { capability: "lakehouse", binding: "DB", kind: "d1", namer: null, why: "the app database, for saved queries" },
   {
     capability: "media",
     binding: "MEDIA_BUCKET",

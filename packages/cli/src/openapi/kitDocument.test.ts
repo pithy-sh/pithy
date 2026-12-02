@@ -39,7 +39,6 @@ const sockets = kitSocketDocument(kitSocketGroups(composed.capabilities));
  */
 const ROUTELESS: Readonly<Record<string, string>> = {
   i18n: "A translator and locale negotiation, as middleware.",
-  lakehouse: "Typed Basin tables on c.var.lakehouse, read and written from the adopter's own routes.",
 };
 
 describe("the kit's OpenAPI document", () => {

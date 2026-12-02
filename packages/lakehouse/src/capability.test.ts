@@ -3,23 +3,34 @@
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { defineTable } from "@pithy-sh/basin/src/table/define";
-import { gameEvents, manifest, PageView, pageViews } from "@pithy-sh/basin/src/testing/exampleTables";
+import { gameEvents, manifest, PageView, pageViews, version } from "@pithy-sh/basin/src/testing/exampleTables";
 import { ACCOUNT, BUCKET, querySuccess } from "@pithy-sh/basin/src/testing/probe";
 import { profilePermissions, resolveTokenProfiles } from "@pithy-sh/cloudflare/src/tokens/profiles";
 import { RUNTIME_TOKEN_SECRET } from "@pithy-sh/cloudflare/src/tokens/runtime";
-import { defineCapability } from "@pithy-sh/core/src/capability/capability";
+import { type Capability, defineCapability, type PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
 import { CapabilityManifest } from "@pithy-sh/core/src/capability/manifest";
 import { createBackend } from "@pithy-sh/core/src/createBackend";
+import { pithyErrorHandler } from "@pithy-sh/core/src/error/http";
 import type { PithyError } from "@pithy-sh/core/src/error/pithyError";
+import { mountRoutes } from "@pithy-sh/core/src/http/lazyRoutes";
+import { noopLogger } from "@pithy-sh/core/src/logger/logger";
 import { resetSharedSecrets } from "@pithy-sh/secrets/src/sharedSecretsStore";
 import { stubSecrets } from "@pithy-sh/secrets/src/test-utils/secretFixtures";
+import { Hono } from "hono";
+import type { Kysely } from "kysely";
 import { afterEach, describe, expect, expectTypeOf, test, vi } from "vitest";
-import { isLakehouseCapability, lakehouse } from "./capability";
+import { isLakehouseCapability, LAKEHOUSE_MIGRATION_ORDER, lakehouse } from "./capability";
+import { lakehouseDatabase } from "./data/tables";
 import { defineLakehouse } from "./define/lakehouse";
 import { EMPTY_LOCKFILE, withLockEntry } from "./lock/lockfile";
+import { lakehouse_0001_init } from "./migrations/0001_init";
+import { queryRuns } from "./queries/runLog";
+import { createLakehouse } from "./runtime/createLakehouse";
 import { lakehouseSecretsRegistry } from "./secret/registry";
+import { sqliteD1 } from "./testing/d1";
 import { PACKAGE_VERSION } from "./version.generated";
 
 afterEach(() => {
@@ -197,5 +208,114 @@ describe("c.var.lakehouse through createBackend", () => {
     const app = createBackend({ capabilities: [] });
     app.get("/", (c) => c.json(Object.keys(c.var.lakehouse as object)));
     expect(await (await app.request("/", {}, {})).json()).toEqual([]);
+  });
+});
+
+describe("lakehouse({ queries })", () => {
+  const withLog = defineLakehouse({ name: "analytics", tables: [pageViews, queryRuns] });
+  const queries = { lakehouse: "analytics", authorPower: "analytics:author" };
+  const tenancy = (powers: readonly string[]) =>
+    Object.assign(defineCapability({ name: "organization", requiredBindings: [] }), {
+      organizationRoles: { powers },
+    }) as Capability;
+
+  test("without queries, mounts no route and needs no D1", () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock });
+    expect(capability.requiredBindings).toEqual([]);
+    expect(capability.routes).toBeUndefined();
+    expect(capability.databases).toBeUndefined();
+  });
+
+  test("with queries, migrates one D1 table at its allocated order and declares every route lazily", () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock, queries });
+    expect(capability.requiredBindings).toEqual([expect.objectContaining({ type: "d1", name: "DB" })]);
+    expect(capability.powers).toEqual(["analytics:author"]);
+    const app = capability.databases?.app;
+    expect(app?.migrationOrder).toBe(LAKEHOUSE_MIGRATION_ORDER);
+    expect(Object.keys(app?.migrations ?? {})).toEqual(["0001_init"]);
+    expect(Object.keys(app?.tables ?? {})).toEqual(["pithyLakehouseSavedQueries"]);
+    const routes = capability.routes as { declared: readonly { method: string; path: string }[] };
+    expect(routes.declared.map((route) => `${route.method} ${route.path}`)).toContain(
+      "POST /lakehouse/queries/:name/run",
+    );
+  });
+
+  test("refuses a queries lakehouse this Worker does not declare, or one with no run log", () => {
+    expect(() => lakehouse({ lakehouses: [withLog], lock, queries: { ...queries, lakehouse: "telemetry" } })).toThrow(
+      /does not declare/,
+    );
+    expect(() => lakehouse({ lakehouses: [analytics], lock, queries })).toThrow(/no run log/);
+  });
+
+  test("refuses a composition with no organization, or an author power the catalog does not declare", () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock, queries });
+    expect(() => capability.compose?.({ capabilities: [capability] } as never)).toThrow(/organization is not composed/);
+    expect(() => capability.compose?.({ capabilities: [capability, tenancy(["analytics:read"])] } as never)).toThrow(
+      /not declared/,
+    );
+    expect(() =>
+      capability.compose?.({ capabilities: [capability, tenancy(["analytics:author"])] } as never),
+    ).not.toThrow();
+  });
+  test("hands the powers compose read to the loaded routes, so a save naming a declared power is kept", async () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock, queries });
+    capability.compose?.({ capabilities: [capability, tenancy(["analytics:author", "analytics:read"])] } as never);
+    const d1 = sqliteD1(new DatabaseSync(":memory:"));
+    await lakehouse_0001_init.up(lakehouseDatabase(d1) as unknown as Kysely<unknown>);
+    const env = { ENVIRONMENT: "prod", DB: d1 };
+    const synced = withLockEntry(EMPTY_LOCKFILE, "prod", "analytics", {
+      ...entry,
+      versions: {
+        format: 1,
+        tables: {
+          pageViews: manifest.tables.pageViews as NonNullable<(typeof manifest.tables)["pageViews"]>,
+          queryRuns: { namespace: "pithy_lakehouse", versions: [version("query_runs__0000aaaa", queryRuns.fields)] },
+        },
+      },
+    });
+    const surface = createLakehouse(env, withLog, {
+      lock: synced,
+      token: async () => "t",
+      fetch: async () => new Response(),
+    });
+    const app = new Hono<PithyHonoEnv>();
+    app.onError(pithyErrorHandler);
+    app.use("*", async (c, next) => {
+      c.set("auth", { userId: "user-1", sessionId: "s", scopes: [] });
+      c.set("actingOrganization", async () => ({ organizationId: "site-1", roleAllows: () => true }));
+      c.set("emit", async () => undefined);
+      c.set("log", noopLogger);
+      c.set("lakehouse", { analytics: surface });
+      await next();
+    });
+    await mountRoutes(capability.routes, app);
+    const save = {
+      name: "top-pages",
+      purpose: "The most viewed pages of a site in a window.",
+      power: "analytics:read",
+      query: {
+        from: "pageViews",
+        select: [{ kind: "column", column: "page" }],
+        where: [
+          { column: "tenantId", op: "=", value: { param: "tenantId" } },
+          { column: "occurredAt", op: ">=", value: { param: "from" } },
+          { column: "occurredAt", op: "<", value: { param: "to" } },
+        ],
+      },
+      parameters: {
+        tenantId: { type: "string", description: "The site.", bind: "organization" },
+        from: { type: "timestamp", description: "From." },
+        to: { type: "timestamp", description: "To." },
+      },
+    };
+    const send = (body: unknown) =>
+      app.request(
+        "/lakehouse/queries",
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+        env,
+      );
+    expect((await send(save)).status).toBe(201);
+    const refused = await send({ ...save, name: "other-pages", power: "analytics:nope" });
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("lakehouse/undeclared_power");
   });
 });

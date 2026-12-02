@@ -2038,6 +2038,78 @@ function build() {
     })
     .describe("The lakehouse configuration is invalid (500).");
 
+  const LakehouseQueryNotFoundPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/query_not_found")
+        .describe(
+          "No saved query has the name in the path. A name is the query's address, and a deleted one answers this too.",
+        ),
+      status: z.literal(404).describe("Not Found."),
+      ...publicFields,
+    })
+    .describe("No saved lakehouse query has that name (404).");
+
+  const LakehouseQueryNameTakenPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/query_name_taken")
+        .describe(
+          "A saved query already holds the name a save asked for. A name is unique, because it is the address a caller runs the query by.",
+        ),
+      status: z.literal(409).describe("Conflict."),
+      ...publicFields,
+    })
+    .describe("A saved lakehouse query already has that name (409).");
+
+  const LakehouseUndeclaredPowerPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/undeclared_power")
+        .describe(
+          "A saved query names a required power the role catalog does not declare, so no role could ever hold it. Refused when the record is saved rather than at the first refused run.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("A saved lakehouse query names an undeclared power (400).");
+
+  const LakehouseInvalidQueryPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/invalid_query")
+        .describe(
+          "A saved or ad-hoc query names a table, column or parameter the lakehouse does not have, or reads a guarded table without binding its tenant and both ends of its time range to parameters. Nothing ran.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("A lakehouse query cannot run on this lakehouse (400).");
+
+  const LakehouseInvalidArgumentsPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/invalid_arguments")
+        .describe(
+          "Arguments a query's declared parameters refuse: a missing or ill-typed value, a name the query does not declare, or a value for a parameter bound from the caller, which a request body may never set. Nothing ran.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("Arguments do not fit a lakehouse query's parameters (400).");
+
+  const LakehouseOverCapPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/over_cap")
+        .describe(
+          "A query whose estimate, read from `EXPLAIN FORMAT JSON` before anything ran, scans more bytes than its cap. Nothing ran and nothing was billed.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("A lakehouse query's estimated scan is above its cap (400).");
+
   // --- @pithy-sh/support: inbound inbox, taxonomy, and classification codes ---
 
   const SupportNotFoundPublic = z
@@ -2402,6 +2474,12 @@ function build() {
       LakehouseQueryRefusedPublic,
       LakehouseNotSyncedPublic,
       LakehouseInvalidConfigPublic,
+      LakehouseQueryNotFoundPublic,
+      LakehouseQueryNameTakenPublic,
+      LakehouseUndeclaredPowerPublic,
+      LakehouseInvalidQueryPublic,
+      LakehouseInvalidArgumentsPublic,
+      LakehouseOverCapPublic,
       SupportNotFoundPublic,
       SupportInvalidCategoryPublic,
       SupportUnparseableMessagePublic,
@@ -2932,6 +3010,24 @@ function build() {
   const LakehouseInvalidConfig = LakehouseInvalidConfigPublic.extend(internalFields).describe(
     LakehouseInvalidConfigPublic.description ?? "",
   );
+  const LakehouseQueryNotFound = LakehouseQueryNotFoundPublic.extend(internalFields).describe(
+    LakehouseQueryNotFoundPublic.description ?? "",
+  );
+  const LakehouseQueryNameTaken = LakehouseQueryNameTakenPublic.extend(internalFields).describe(
+    LakehouseQueryNameTakenPublic.description ?? "",
+  );
+  const LakehouseUndeclaredPower = LakehouseUndeclaredPowerPublic.extend(internalFields).describe(
+    LakehouseUndeclaredPowerPublic.description ?? "",
+  );
+  const LakehouseInvalidQuery = LakehouseInvalidQueryPublic.extend(internalFields).describe(
+    LakehouseInvalidQueryPublic.description ?? "",
+  );
+  const LakehouseInvalidArguments = LakehouseInvalidArgumentsPublic.extend(internalFields).describe(
+    LakehouseInvalidArgumentsPublic.description ?? "",
+  );
+  const LakehouseOverCap = LakehouseOverCapPublic.extend(internalFields).describe(
+    LakehouseOverCapPublic.description ?? "",
+  );
 
   const SupportNotFound = SupportNotFoundPublic.extend(internalFields).describe(
     SupportNotFoundPublic.description ?? "",
@@ -3126,6 +3222,12 @@ function build() {
       LakehouseQueryRefused,
       LakehouseNotSynced,
       LakehouseInvalidConfig,
+      LakehouseQueryNotFound,
+      LakehouseQueryNameTaken,
+      LakehouseUndeclaredPower,
+      LakehouseInvalidQuery,
+      LakehouseInvalidArguments,
+      LakehouseOverCap,
       SupportNotFound,
       SupportInvalidCategory,
       SupportUnparseableMessage,

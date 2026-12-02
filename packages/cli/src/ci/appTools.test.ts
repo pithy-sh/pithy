@@ -18,6 +18,13 @@ import { kitComposition } from "../openapi/kitDocument";
  * **Adding a tool is adding a row.** Renaming one is not something this table permits.
  */
 const PUBLISHED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  lakehouse: {
+    "queries.list": "GET /lakehouse/queries read",
+    "queries.get": "GET /lakehouse/queries/:name read",
+    "queries.save": "POST /lakehouse/queries writes",
+    "queries.run": "POST /lakehouse/queries/:name/run writes",
+    "adhoc.run": "POST /lakehouse/adhoc/run writes",
+  },
   leaderboard: {
     "boards.list": "GET /leaderboard read",
     "top.read": "GET /leaderboard/:board/top read",

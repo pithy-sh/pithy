@@ -6,6 +6,7 @@ import * as audit from "@pithy-sh/audit/src/http/responses";
 import * as auth from "@pithy-sh/auth/src/http/responses";
 import * as consent from "@pithy-sh/consent/src/http/responses";
 import * as email from "@pithy-sh/email/src/http/responses";
+import * as lakehouse from "@pithy-sh/lakehouse/src/http/responses";
 import * as leaderboard from "@pithy-sh/leaderboard/src/http/responses";
 import * as ledger from "@pithy-sh/ledger/src/http/responses";
 import * as matchmaking from "@pithy-sh/matchmaking/src/http/responses";
@@ -64,6 +65,7 @@ export const EVERY_RESPONSE_MODULE: readonly object[] = [
   auth,
   consent,
   email,
+  lakehouse,
   leaderboard,
   ledger,
   matchmaking,

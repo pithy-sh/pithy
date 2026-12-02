@@ -129,6 +129,8 @@ A saved analytical query is a tool whose definition is a row: its **name** is th
 
 **Authoring may itself be a tool, gated on its own power.** The line is not who writes a query but whether it is named: an ad-hoc execution tool is allowed, gated, cost-estimated before it runs, capped, and audited with what it ran — and naming is what converts a one-off into a reviewable interface. A record's creator must therefore be able to be an agent, not only a person.
 
+**What shipped (#732) reaches the registry through route tools, not one tool per row.** Saved queries are part of `@pithy-sh/lakehouse` ([its README](../packages/lakehouse/README.md#saved-queries)). An agent reads `queries.list`, which answers each record the caller may run or author with its name, purpose and declared parameters, and calls `queries.run` with the name and the arguments; `queries.save` and `adhoc.run` are tools gated on the author power. A record is callable the moment it is saved, and the tool list itself does not change, so the endpoint still declares `listChanged: false`. A record's creator may be an agent principal.
+
 ---
 
 ### 4.3 The flow the user sees, and the screens it needs
@@ -371,4 +373,4 @@ Three fields, on the **connection** rather than the credential, so they hold for
 
 Stated so a reader can tell a decision from a gap.
 
-- The data-defined tools of §4.2 presuppose an analytical capability that is not built.
+- A saved query as a tool of its own, one per record, with MCP's list-changed notification. §4.2's registry ships behind the `queries.list` and `queries.run` route tools instead.
