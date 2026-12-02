@@ -32,8 +32,9 @@ import { z } from "zod";
  * The startup gate measures a Worker composing all of these, so a capability that starts paying for
  * something at startup shows up in the measurement whichever capability it is. It holds the same rows as
  * the kit's OpenAPI composition (`@pithy-sh/cli/src/openapi/kitDocument.ts`), and `composition.test.ts`
- * fails on a catalog entry missing here. It imports only the factories an adopter calls, so the gate can
- * compose it over the base commit's packages as well as this tree's.
+ * fails on a catalog entry missing here. It imports only the factories an adopter calls, each by name, so
+ * the gate can compose it over the base commit's packages as well as this tree's: a package the base does
+ * not have is answered there by a stand-in exporting each of those names as an empty capability.
  */
 
 /** An example origin. Every URL below is configuration a route reads at request time, never at mount. */
