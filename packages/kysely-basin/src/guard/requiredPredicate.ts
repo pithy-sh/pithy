@@ -21,6 +21,7 @@ import {
   ParensNode,
   type PluginTransformQueryArgs,
   type PluginTransformResultArgs,
+  PrimitiveValueListNode,
   type QueryId,
   type QueryResult,
   RawNode,
@@ -30,6 +31,8 @@ import {
   TableNode,
   type UnknownRow,
   UpdateQueryNode,
+  ValueListNode,
+  ValueNode,
 } from "kysely";
 import { BasinSqlError } from "../error";
 import { type Token, tokenize } from "./tokens";
@@ -42,6 +45,15 @@ export interface GuardedTable {
   readonly timeColumn: string;
 }
 
+/**
+ * How one query may filter a guarded table's tenant column other than with `= ?`. Time bounds are never
+ * relaxed. `any` takes no tenant filter at all. `list` takes `tenant IN (…)` with 1 to `maxValues` values,
+ * or `tenant = ?`. `name` is what a refusal calls it.
+ */
+export type TenantRelaxation =
+  | { readonly tenants: "any"; readonly name: string }
+  | { readonly tenants: "list"; readonly maxValues: number; readonly name: string };
+
 /** How a {@link RequiredPredicatePlugin} is configured. */
 export interface RequiredPredicateOptions {
   /**
@@ -49,6 +61,13 @@ export interface RequiredPredicateOptions {
    * `"analytics.page_views"` guards that table in that schema; `"page_views"` guards it in any schema.
    */
   readonly tables: Readonly<Record<string, GuardedTable>>;
+  /**
+   * The relaxation a query runs under, asked once per query by the id Kysely gave it, or `undefined` for
+   * none. It covers every reference in that query: each branch, CTE and subquery.
+   */
+  readonly relaxation?: (queryId: QueryId) => TenantRelaxation | undefined;
+  /** A sentence added to a refusal for a missing tenant filter in a query that runs under no relaxation. */
+  readonly tenantHint?: string;
 }
 
 /** What a reference to a guarded table can be missing. */
@@ -158,13 +177,71 @@ function operatorOf(node: BinaryOperationNode): string | undefined {
   return OperatorNode.is(node.operator) ? node.operator.operator : undefined;
 }
 
-function missingMessage(guard: Guard, missing: readonly MissingPredicate[]): string {
+/** What a reference's tenant filter came to: present, absent, or an `IN` list the relaxation refuses. */
+type TenantFinding =
+  | { readonly kind: "found" }
+  | { readonly kind: "none" }
+  | { readonly kind: "list"; readonly size: number };
+
+function missingMessage(
+  guard: Guard,
+  missing: readonly MissingPredicate[],
+  tenant: TenantFinding,
+  relaxation: TenantRelaxation | undefined,
+  hint: string | undefined,
+): string {
+  const tenantGap =
+    relaxation?.tenants === "list"
+      ? `a ${guard.tenantColumn} IN (…) filter of 1 to ${relaxation.maxValues} values`
+      : `a ${guard.tenantColumn} = ? filter`;
   const gaps = missing.map((gap) =>
     gap === "tenant"
-      ? `a ${guard.tenantColumn} = ? filter`
+      ? tenantGap
       : `${gap === "lower time bound" ? "a lower" : "an upper"} bound on ${guard.timeColumn}`,
   );
-  return `Refused a query on ${guard.key}: a reference to it is missing ${gaps.join(" and ")}. Every reference to ${guard.key} must filter ${guard.tenantColumn} = ? and bound ${guard.timeColumn} from below and above.`;
+  const under = relaxation === undefined ? "" : ` under ${relaxation.name}`;
+  const listed =
+    tenant.kind !== "list" || relaxation?.tenants !== "list"
+      ? ""
+      : tenant.size === 0
+        ? ` Its ${guard.tenantColumn} IN (…) list is empty.`
+        : ` Its ${guard.tenantColumn} IN (…) list holds ${tenant.size} values, over the ${relaxation.maxValues} ${relaxation.name} allows.`;
+  const rule =
+    relaxation === undefined
+      ? `Every reference to ${guard.key} must filter ${guard.tenantColumn} = ? and bound ${guard.timeColumn} from below and above.${missing.includes("tenant") && hint !== undefined ? ` ${hint}` : ""}`
+      : relaxation.tenants === "list"
+        ? `Under ${relaxation.name}, every reference to ${guard.key} must filter ${guard.tenantColumn} IN (…) with 1 to ${relaxation.maxValues} values, or ${guard.tenantColumn} = ?, and bound ${guard.timeColumn} from below and above.`
+        : `Under ${relaxation.name}, every reference to ${guard.key} must still bound ${guard.timeColumn} from below and above.`;
+  return `Refused a query on ${guard.key}${under}: a reference to it is missing ${gaps.join(" and ")}.${listed} ${rule}`;
+}
+
+/**
+ * The number of values an `IN` list holds, when every one is a plain value: a JS array, as Kysely builds
+ * it, or `kysely-basin`'s `inList()`. `undefined` for anything else: a column, a subquery, raw SQL.
+ */
+function listSize(node: OperationNode): number | undefined {
+  if (PrimitiveValueListNode.is(node)) return node.values.length;
+  if (ValueListNode.is(node)) return node.values.every(ValueNode.is) ? node.values.length : undefined;
+  if (
+    RawNode.is(node) &&
+    node.sqlFragments.length === 2 &&
+    node.sqlFragments[0] === "(" &&
+    node.sqlFragments[1] === ")" &&
+    node.parameters.length === 1
+  ) {
+    const [joined] = node.parameters;
+    const separator = (part: OperationNode) =>
+      RawNode.is(part) && part.parameters.length === 0 && part.sqlFragments.join("") === ", ";
+    if (
+      joined !== undefined &&
+      RawNode.is(joined) &&
+      joined.parameters.length % 2 === 1 &&
+      joined.sqlFragments.every((fragment) => fragment === "") &&
+      joined.parameters.every((part, index) => (index % 2 === 0 ? ValueNode.is(part) : separator(part)))
+    )
+      return Math.ceil(joined.parameters.length / 2);
+  }
+  return undefined;
 }
 
 /**
@@ -189,13 +266,22 @@ function missingMessage(guard: Guard, missing: readonly MissingPredicate[]): str
  * SQL, such as `dateTrunc("day", eb.ref("page_views.occurred_at"))`, does not name its qualifying
  * table: that table is a FROM or JOIN item, checked there.
  *
+ * A query the caller trusts can run under a {@link TenantRelaxation}, which `relaxation` returns for its
+ * query id: `any` drops the tenant filter, and `list` takes `tenant IN (…)` with 1 to `maxValues` values,
+ * each a value. Either covers the whole query and nothing else; Kysely runs plugins on a subquery as it is
+ * embedded, under that subquery's own id. Time bounds and the raw-SQL refusal hold under both.
+ *
  * It protects tenant isolation and the scan bill. A refusal is a {@link BasinSqlError} naming the
  * table in `table` and the gaps in `missing`.
  */
 export class RequiredPredicatePlugin implements KyselyPlugin {
   readonly #guards: readonly Guard[];
+  readonly #relaxation: ((queryId: QueryId) => TenantRelaxation | undefined) | undefined;
+  readonly #hint: string | undefined;
 
   constructor(options: RequiredPredicateOptions) {
+    this.#relaxation = options.relaxation;
+    this.#hint = options.tenantHint;
     this.#guards = Object.entries(options.tables).map(([key, table]) => {
       const dot = key.lastIndexOf(".");
       return {
@@ -208,7 +294,7 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
   }
 
   transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
-    this.visit(args.node, args.queryId);
+    this.visit(args.node, args.queryId, this.#relaxation?.(args.queryId));
     return args.node;
   }
 
@@ -216,10 +302,10 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
     return args.result;
   }
 
-  private visit(node: OperationNode, queryId: QueryId): void {
-    this.checkStatement(node);
+  private visit(node: OperationNode, queryId: QueryId, relaxation: TenantRelaxation | undefined): void {
+    this.checkStatement(node, relaxation);
     if (RawNode.is(node)) this.checkRaw(node, queryId);
-    for (const child of children(node)) this.visit(child, queryId);
+    for (const child of children(node)) this.visit(child, queryId, relaxation);
   }
 
   private guardFor(table: TableNode): Guard | undefined {
@@ -288,7 +374,7 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
     return undefined;
   }
 
-  private checkStatement(node: OperationNode): void {
+  private checkStatement(node: OperationNode, relaxation: TenantRelaxation | undefined): void {
     const statement = this.statementOf(node);
     if (statement === undefined) return;
     const { sources } = statement;
@@ -312,15 +398,23 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
     const where = conjuncts(statement.where);
     for (const item of items) {
       for (const scope of item.scopes) {
-        const missing = this.missingFor(item, [...where, ...scope], sources.length === 1);
+        const { missing, tenant } = this.missingFor(item, [...where, ...scope], sources.length === 1, relaxation);
         if (missing.length > 0) {
-          throw new BasinSqlError(missingMessage(item.guard, missing), { table: item.guard.key, missing });
+          throw new BasinSqlError(missingMessage(item.guard, missing, tenant, relaxation, this.#hint), {
+            table: item.guard.key,
+            missing,
+          });
         }
       }
     }
   }
 
-  private missingFor(item: FromItem, terms: readonly OperationNode[], alone: boolean): MissingPredicate[] {
+  private missingFor(
+    item: FromItem,
+    terms: readonly OperationNode[],
+    alone: boolean,
+    relaxation: TenantRelaxation | undefined,
+  ): { missing: MissingPredicate[]; tenant: TenantFinding } {
     const columnOf = (node: OperationNode): string | undefined => {
       if (ColumnNode.is(node)) return alone ? node.column.name : undefined;
       if (!ReferenceNode.is(node) || !ColumnNode.is(node.column)) return undefined;
@@ -335,7 +429,8 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
       return matches ? node.column.column.name : undefined;
     };
 
-    let tenant = false;
+    let tenant = relaxation?.tenants === "any";
+    let refusedList: number | undefined;
     let lower = false;
     let upper = false;
 
@@ -352,7 +447,15 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
         continue;
       }
 
-      let column = columnOf(term.leftOperand);
+      const left = columnOf(term.leftOperand);
+      if (left === item.guard.tenantColumn && operator === "in" && relaxation?.tenants === "list") {
+        const size = listSize(term.rightOperand);
+        if (size !== undefined && size >= 1 && size <= relaxation.maxValues) tenant = true;
+        else if (size !== undefined) refusedList = size;
+        continue;
+      }
+
+      let column = left;
       let other = term.rightOperand;
       let comparison = operator;
       if (column === undefined) {
@@ -373,6 +476,11 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
     if (!tenant) missing.push("tenant");
     if (!lower) missing.push("lower time bound");
     if (!upper) missing.push("upper time bound");
-    return missing;
+    const finding: TenantFinding = tenant
+      ? { kind: "found" }
+      : refusedList === undefined
+        ? { kind: "none" }
+        : { kind: "list", size: refusedList };
+    return { missing, tenant: finding };
   }
 }

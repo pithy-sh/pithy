@@ -8,6 +8,7 @@ import type {
   Dialect,
   DialectAdapter,
   Driver,
+  OperationNode,
   QueryCompiler,
   QueryId,
   QueryResult,
@@ -32,6 +33,8 @@ export interface QueryEvent {
   readonly bytesScanned: number;
   readonly durationMs: number;
   readonly cached: boolean;
+  /** The system job the query ran under, when it named one. */
+  readonly systemJob?: string;
 }
 
 /** How a {@link BasinRuntimeDialect} is configured. */
@@ -46,6 +49,8 @@ export interface RuntimeDialectOptions {
   readonly resultTypes?: WeakMap<QueryId, ResultTypes>;
   /** Called with what each query cost. */
   readonly onQuery?: (event: QueryEvent) => void;
+  /** The system job a compiled query ran under, from the node it was compiled from. */
+  readonly systemJobOf?: (node: OperationNode) => string | undefined;
   /** Where each result's cost is kept for the query that asked, by its query id. */
   readonly results: WeakMap<QueryId, SqlResult>;
 }
@@ -114,12 +119,14 @@ class RuntimeConnection implements DatabaseConnection {
       try {
         const result = await client.query(sql, options?.signal === undefined ? {} : { signal: options.signal });
         this.#options.results.set(compiled.queryId, result);
+        const systemJob = this.#options.systemJobOf?.(compiled.query);
         this.#options.onQuery?.({
           sql,
           requestId: result.requestId,
           bytesScanned: result.bytesScanned,
           durationMs: result.durationMs,
           cached: result.cached,
+          ...(systemJob === undefined ? {} : { systemJob }),
         });
         const columns = decoders(
           result.columns,

@@ -95,6 +95,30 @@ describe("createLocalDb", () => {
     expect(rows).toEqual([{ page: "/a" }]);
   });
 
+  it("reads every tenant in one time-bounded query under a declared system job, and refuses one it does not declare", async () => {
+    const db = createLocalDb<Database>(store, {
+      tables: { [TABLE]: { tenantColumn: "tenant_id", timeColumn: "occurred_at" } },
+      systemJobs: { "session-closure": { tenants: "all" } },
+    });
+    const query = () =>
+      db
+        .selectFrom(TABLE)
+        .select(["tenant_id", "page"])
+        .where("occurred_at", ">=", new Date("2026-12-01T00:00:00.000Z"))
+        .where("occurred_at", "<", new Date("2026-12-02T00:00:00.000Z"))
+        .orderBy("tenant_id");
+    expect(await query().$systemJob("session-closure").execute()).toEqual([
+      { tenant_id: "acme", page: "/a" },
+      { tenant_id: "other", page: "/c" },
+    ]);
+    const plain = await query()
+      .execute()
+      .catch((error: unknown) => error);
+    expect(plain).toBeInstanceOf(BasinSqlError);
+    expect((plain as BasinSqlError).message).toContain(".$systemJob(name)");
+    await expect(query().$systemJob("everything").execute()).rejects.toBeInstanceOf(BasinSqlError);
+  });
+
   it("throws a BasinError when the engine refuses a query, classified as the SQL route classifies it", async () => {
     const db = createLocalDb<Record<string, { page: string }>>(store);
     const missing = await db

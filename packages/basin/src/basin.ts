@@ -10,7 +10,6 @@ import {
   type QueryId,
   type RootOperationNode,
 } from "kysely";
-import { RequiredPredicatePlugin } from "kysely-basin/src/guard/requiredPredicate";
 import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
 import type { z } from "zod";
 import { BasinError } from "./error";
@@ -25,6 +24,7 @@ import type { StreamType } from "./pipelines/client";
 import { BasinRuntimeDialect, type QueryEvent } from "./read/driver";
 import { MissingTables } from "./read/missing";
 import { type ResultTypes, ResultTypesPlugin } from "./read/resultTypes";
+import { parseSystemJobs, SystemJobs, type SystemJobsOptions } from "./read/systemJob";
 import { readTargets } from "./read/targets";
 import { VersionUnionPlugin } from "./read/union";
 import { createSqlClient, type SqlClient, type SqlClientOptions, type SqlResult } from "./sql/client";
@@ -60,8 +60,15 @@ export interface BasinOptions<T extends readonly Table[]> {
   readonly ingest?: IngestOptions;
   /** More Kysely plugins, run after the case mapping and before the version union. */
   readonly plugins?: readonly KyselyPlugin[];
-  /** Called with what each query cost. */
+  /** Called with what each query cost, and the system job it ran under. */
   readonly onQuery?: (event: QueryEvent) => void;
+  /**
+   * The background jobs that may read several tenants in one query, by kebab-case name. A query opts in
+   * with `.$systemJob(name)`. `tenants: "all"` takes no tenant filter; `tenants: "listed"` takes a
+   * `tenantField IN (…)` list of at most `maxTenants` (default 1000). Time bounds hold under both. A Basin
+   * that declares none refuses every cross-tenant read.
+   */
+  readonly systemJobs?: SystemJobsOptions;
   /** The clock `insert()` judges lateness by, and `materialize()` times a run on. */
   readonly now?: () => Date;
   /**
@@ -126,11 +133,12 @@ function isClient(value: SqlClient | SqlClientOptions): value is SqlClient {
  * each version's branch so each one prunes. A query bounded on a table's time column also reads the
  * ingest days that window can reach. A latest-wins or deduped read keeps the newest row per key over
  * every version at once, and pushes only a bound on its fixed-per-key column. A table with a `tenantField` refuses, before sending, any query
- * that does not filter it with `=` and bound the time column on both sides, and every query is checked
- * against the SQL Basin refuses.
+ * that does not filter it with `=` and bound the time column on both sides, unless the query names one
+ * of `systemJobs` with `.$systemJob(name)`, and every query is checked against the SQL Basin refuses.
  */
 export function createBasin<const T extends readonly Table[]>(options: BasinOptions<T>): Basin<T> {
   const targets = readTargets(options.tables, options.versions);
+  const jobs = new SystemJobs(parseSystemJobs(options.systemJobs));
   const client = isClient(options.sql) ? options.sql : createSqlClient(options.sql);
   const missing = new MissingTables();
   const results = new WeakMap<QueryId, SqlResult>();
@@ -171,15 +179,18 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
       columnTypes,
       resultTypes,
       results,
+      systemJobOf: (node) => jobs.jobOf(node),
       ...(options.onQuery === undefined ? {} : { onQuery: options.onQuery }),
     }),
     plugins: [
+      jobs.reader,
       new CamelCasePlugin({ maintainNestedObjectKeys: true }),
-      ...(Object.keys(guarded).length === 0 ? [] : [new RequiredPredicatePlugin({ tables: guarded })]),
+      ...(Object.keys(guarded).length === 0 ? [] : [jobs.guard(guarded)]),
       ...(options.plugins ?? []),
       new ResultTypesPlugin({ targets, results: resultTypes }),
       new VersionUnionPlugin({ targets, isMissing: (table) => missing.has(table) }),
       new UnsupportedSyntaxPlugin({ nonNullableColumns: nonNullable }),
+      jobs.recorder,
       new CamelCaseResults({ maintainNestedObjectKeys: true }),
     ],
   });
@@ -218,6 +229,13 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
         throw new BasinError(
           "refused",
           `materialize ${definition.name}: ${missing.name} is not a table this Basin was given. Nothing was written, final.`,
+          { retryable: false },
+        );
+      }
+      if (definition.systemJob !== undefined && !jobs.has(definition.systemJob)) {
+        throw new BasinError(
+          "refused",
+          `materialize ${definition.name}: "${definition.systemJob}" is not a system job this Basin declares. Declare it on createBasin({ systemJobs }). Nothing was written, final.`,
           { retryable: false },
         );
       }

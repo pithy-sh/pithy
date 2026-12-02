@@ -244,6 +244,26 @@ describe("no BasinError or BasinSqlError escapes the surface", () => {
     ).toEqual({ code: "lakehouse/query_refused", escaped: false });
   });
 
+  test("a system job the Basin does not declare is lakehouse/query_refused, not a sync to run", async () => {
+    const fake = fakeFetch();
+    const query = surfaceWith(fake)
+      .db.selectFrom("pageViews")
+      .select("sessionId")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .$systemJob("session-closure");
+    const error = await rejection(() => query.execute());
+    expect(failureOf(error)).toEqual({
+      code: "lakehouse/query_refused",
+      escaped: false,
+    });
+    // The lakehouse builds its Basin with no systemJobs, so the refusal must not advise declaring one.
+    const detail = error instanceof PithyError ? String(error.payload.detail) : "";
+    expect(detail).toContain("It declares none.");
+    expect(detail).not.toContain("createBasin");
+    expect(fake.requests).toEqual([]);
+  });
+
   test("Basin's own refusal is lakehouse/query_refused, and its edge failure is core/upstream_failed", async () => {
     for (const [failure, code] of [
       [sqlFailures.namedWindow, "lakehouse/query_refused"],

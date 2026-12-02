@@ -9,6 +9,7 @@ import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSynta
 import { bool, DATE_TRUNC_UNITS, dateTrunc, inList } from "kysely-basin/src/portability";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { parseSystemJobs, SystemJobs } from "../read/systemJob";
 import { createSqlClient } from "../sql/client";
 import { defineTable } from "../table/define";
 import { type BasinEmulator, startBasinEmulator } from "./emulator";
@@ -238,5 +239,84 @@ describe("each portability helper compiles for both legs and returns equal resul
     const basin = normalized(await query(basinLeg()).execute());
     expect(basin).toHaveLength(2);
     expect(normalized(await query(localLeg()).execute())).toEqual(basin);
+  });
+});
+
+describe("both legs apply the same system-job rule", () => {
+  const systemJobs = {
+    "session-closure": { tenants: "all" },
+    "site-export": { tenants: "listed", maxTenants: 1 },
+  } as const;
+
+  /** The Basin leg as createBasin builds it: the job reader first, then the guard it relaxes. */
+  function basinJobLeg(): Kysely<Database> {
+    const client = createSqlClient(emulator.sql);
+    const jobs = new SystemJobs(parseSystemJobs(systemJobs));
+    return new Kysely<Database>({
+      dialect: new BasinDialect({ execute: async (text) => ({ rows: [...(await client.query(text)).rows] }) }),
+      plugins: [jobs.reader, jobs.guard(guarded), new UnsupportedSyntaxPlugin({ nonNullableColumns: nonNullable })],
+    });
+  }
+
+  function localJobLeg(): Kysely<Database> {
+    return emulator.kysely<Database>({ tables: guarded, nonNullableColumns: nonNullable, systemJobs });
+  }
+
+  const window = (db: Kysely<Database>) =>
+    db.selectFrom(table).where("occurred_at", ">=", from).where("occurred_at", "<", to) as unknown as Query;
+
+  it("reads every tenant in one time-bounded query under an all job, the same rows on both", async () => {
+    const query = (db: Kysely<Database>) =>
+      window(db)
+        .select(["tenant_id", "kind", "occurred_at"])
+        .orderBy("occurred_at")
+        .orderBy("tenant_id")
+        .$systemJob("session-closure");
+    const basin = normalized(await query(basinJobLeg()).execute());
+    expect(basin).toHaveLength(6);
+    expect(new Set(basin.map((row) => row.tenant_id))).toEqual(new Set(["acme", "other"]));
+    expect(normalized(await query(localJobLeg()).execute())).toEqual(basin);
+  });
+
+  it("reads a listed job's IN list on both, the same rows", async () => {
+    const query = (db: Kysely<Database>) =>
+      window(db).select(["tenant_id", "kind"]).where("tenant_id", "in", ["other"]).$systemJob("site-export");
+    const basin = await query(basinJobLeg()).execute();
+    expect(basin).toEqual([{ tenant_id: "other", kind: "view" }]);
+    expect(await query(localJobLeg()).execute()).toEqual(basin);
+  });
+
+  const refused: [string, (db: Kysely<Database>) => { execute(): Promise<unknown> }][] = [
+    ["an ordinary query with an IN list", (db) => window(db).select("kind").where("tenant_id", "in", ["acme"])],
+    ["an ordinary query with no tenant filter", (db) => window(db).select("kind")],
+    [
+      "an all job with no upper time bound",
+      (db) => db.selectFrom(table).select("kind").where("occurred_at", ">=", from).$systemJob("session-closure"),
+    ],
+    ["a listed job with no tenant filter", (db) => window(db).select("kind").$systemJob("site-export")],
+    [
+      "a listed job with an empty list",
+      (db) => window(db).select("kind").where("tenant_id", "in", []).$systemJob("site-export"),
+    ],
+    [
+      "a listed job over its cap",
+      (db) => window(db).select("kind").where("tenant_id", "in", ["acme", "other"]).$systemJob("site-export"),
+    ],
+  ];
+
+  for (const [name, build] of refused) {
+    it(`refuses ${name} on both, with the same missing predicates`, async () => {
+      const basin = await refusal(() => build(basinJobLeg()).execute());
+      const local = await refusal(() => build(localJobLeg()).execute());
+      expect(local.missing).toEqual(basin.missing);
+      expect(local.table).toBe(basin.table);
+      expect(local.message).toBe(basin.message);
+    });
+  }
+
+  it("refuses an undeclared job on both", async () => {
+    for (const db of [basinJobLeg(), localJobLeg()]) {
+      await expect(window(db).select("kind").$systemJob("everything").execute()).rejects.toBeInstanceOf(BasinSqlError);
+    }
   });
 });

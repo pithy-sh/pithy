@@ -181,7 +181,7 @@ A `basin-catalog` sink always partitions `day(__ingest_ts)` and accepts no parti
 
 Rows come back in the shape the Zod object holds: a `timestamp` is a `Date`, inside a list or a struct too, a struct's keys are camelCase, and a `json` value Basin returns as a string is parsed, its keys as written.
 
-Values are inlined as escaped literals: Basin SQL refuses bind parameters. Every query runs through `kysely-basin`'s syntax guard, and a table with a `tenantField` refuses any query that does not filter it with `=` and bound its time field on both sides.
+Values are inlined as escaped literals: Basin SQL refuses bind parameters. Every query runs through `kysely-basin`'s syntax guard, and a table with a `tenantField` refuses any query that does not filter it with `=` and bound its time field on both sides. A declared system job may read several tenants in one query, still bounded in time: [example J](#j-a-cross-tenant-system-job).
 
 ### Pruning by ingest day
 
@@ -564,7 +564,7 @@ async function tenants(env: Env): Promise<string[]> {
 Any scheduler works the same way: a Workflow, a queue consumer, or a job outside Cloudflare. Scheduling is yours.
 
 - **A rerun is harmless.** The commit replaces the target's rows in `[from, to)` for that tenant, every page and day of it, in one snapshot. Run one window twice and reads see one row per tenant, page and day. A window the query now finds empty is cleared. After the target's schema changes, a run also empties the window in its older versions, since reads union every version. That takes a commit per version after the newest one's, so it is not one snapshot: a failure partway leaves the window counted twice, never empty, and the failure says so. Run the window again to settle it.
-- **The window names its tenant.** A target with a `tenantField` refuses a window without `tenant`, since that run would replace every tenant's rows in `[from, to)` and write back only the ones its query returned. A run that reads every tenant returns `allTenants: true` from `window()` instead.
+- **The window names its tenant.** A target with a `tenantField` refuses a window without `tenant`, since that run would replace every tenant's rows in `[from, to)` and write back only the ones its query returned. A run that reads every tenant returns `allTenants: true` from `window()` instead, and a query that reads a guarded table across tenants names a declared system job with `systemJob` on the materialization, as [example J](#j-a-cross-tenant-system-job) says.
 - **Rows are validated first.** Each row is held to the target's Zod object and to the window before anything is written. One that fails, or one outside `[from, to)` or the tenant, which a rerun could never replace, fails the run with nothing written.
 - **It never writes through a pipeline.** A sink cannot target an existing table and ingest only appends, a minute or two later. The Parquet goes to R2 with the credentials the catalog vends, and the commit asserts the snapshot it was built on, staging again on a fresh one when another run lands first.
 - **The result** is `{ rowsWritten, rowsReplaced, bytesScanned, durationMs }`. `bytesScanned` is what the query cost.
@@ -573,6 +573,75 @@ Any scheduler works the same way: a Workflow, a queue consumer, or a job outside
 The write token needs Basin Catalog Edit and R2 Storage Edit; the query token, Basin SQL Read. In a Worker, the hysnappy alias above is what lets icebird load, as for a [delete](#in-a-worker). A Worker that only queries and inserts never loads icebird: `createBasin` does not import it, and only `createCatalogWriter` does.
 
 Locally, pass `writer: emulator.writer` instead: [the local Basin](#a-local-basin) creates derived tables at `sync()` and replaces a window in one transaction.
+
+### J. A cross-tenant system job
+
+A job that runs every five minutes closes the sessions that went quiet, for every tenant. The tenant guard holds every query to one tenant, so the job would send one query per tenant per run, and a sink partitions only by ingest day, so each of those scans the whole window. The bill grows with tenants times runs times the window. Declare the job once on the Basin and name it on its query, and one query per run scans the window once.
+
+```ts
+// sessionClosure.ts
+import { createBasin } from "@pithy-sh/basin/src/basin";
+import { HOUR, MINUTE } from "@pithy-sh/basin/src/table/define";
+import { parseManifest } from "@pithy-sh/basin/src/versions/manifest";
+import versions from "./basin.versions.json";
+import { pageViews, sessions } from "./tables";
+
+interface Env {
+  CLOUDFLARE_ACCOUNT_ID: string;
+  BASIN_SQL_TOKEN: string;
+  SESSIONS_STREAM: { send(records: readonly Record<string, unknown>[]): Promise<void> };
+}
+
+export default {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const basin = createBasin({
+      tables: [pageViews, sessions],
+      versions: parseManifest(versions),
+      sql: { accountId: env.CLOUDFLARE_ACCOUNT_ID, bucket: "analytics", token: env.BASIN_SQL_TOKEN },
+      ingest: { bindings: { sessions: env.SESSIONS_STREAM } },
+      systemJobs: { "session-closure": { tenants: "all" } },
+      onQuery: ({ systemJob, bytesScanned }) => console.log({ systemJob, bytesScanned }),
+    });
+    const now = controller.scheduledTime;
+    const quiet = await basin.db
+      .selectFrom("pageViews")
+      .select((eb) => [
+        "tenantId",
+        "sessionId",
+        eb.fn.min<Date>("occurredAt").as("startedAt"),
+        eb.fn.max<Date>("occurredAt").as("closedAt"),
+        eb.fn.countAll<number>().as("pageViews"),
+      ])
+      .where("occurredAt", ">=", new Date(now - 2 * HOUR))
+      .where("occurredAt", "<", new Date(now))
+      .groupBy(["tenantId", "sessionId"])
+      .having((eb) => eb.fn.max("occurredAt"), "<", new Date(now - 30 * MINUTE))
+      .$systemJob("session-closure")
+      .execute();
+    await basin.insert("sessions", quiet.map((session) => ({ ...session, exitPage: null })));
+  },
+};
+```
+
+`sessions` is [example C](#c-sessions-where-the-latest-row-wins)'s latest-wins table, so a session a later run closes again, after a late view, replaces its earlier row in reads.
+
+The same query without `.$systemJob("session-closure")` is refused before it is sent, and the refusal names the opt-in. So is the opt-in query with no time bound: a system job relaxes the tenant filter and nothing else.
+
+```ts
+await basin.db.selectFrom("pageViews").select("sessionId").where("occurredAt", ">=", from).where("occurredAt", "<", to).execute();
+// BasinSqlError: Refused a query on page_views: a reference to it is missing a tenant_id = ? filter. … names a system job declared on createBasin({ systemJobs }) with .$systemJob(name).
+
+await basin.db.selectFrom("pageViews").select("sessionId").$systemJob("session-closure").execute();
+// BasinSqlError: Refused a query on page_views under system job session-closure: a reference to it is missing a lower bound on occurred_at and an upper bound on occurred_at. …
+```
+
+- **Declared once, named per query.** `systemJobs` maps each kebab-case name to its mode. A query unlocks with `.$systemJob(name)`, and a name the Basin does not declare is refused. A Basin with no `systemJobs` never reads across tenants. Grep either end to find every cross-tenant read.
+- **The mode is part of the declaration.** `{ tenants: "all" }` takes no tenant filter. `{ tenants: "listed", maxTenants }` takes `tenantField IN (…)`, a JS array or `inList()`, with 1 to `maxTenants` values (default 1000), or `tenantField = ?`. A `listed` job refuses an empty list, a list over its cap, a subquery, and a query with no tenant filter.
+- **Time bounds stay.** Every reference to a guarded table is still bounded on its time field from below and above, so the derived `__ingest_ts` bound is still emitted in every version branch, and raw SQL that names a guarded table is still refused.
+- **One query, and all of it.** Name the job on the outermost query: it covers that query's CTEs, subqueries and union branches. Kysely checks a subquery built on `basin.db` as it is embedded, so name the job on that subquery too, or build it on the expression builder (`(eb) => eb.selectFrom(…)`). A job named on a subquery alone is refused, as is a query naming two jobs.
+- **Reported.** `onQuery` carries `systemJob` for every query a job runs.
+- **Latest wins per tenant.** A latest-wins or deduped key leads with the tenant, so a cross-tenant read keeps the newest row per tenant and key.
+- **Rollups too.** A materialization names a job with `systemJob`, and a run whose window is `allTenants` then reads its guarded source across tenants under it. A run for one tenant does not. Without a job, an `allTenants` rollup over a guarded table is refused.
 
 ## A local Basin
 
@@ -646,7 +715,7 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 - `stream(table)` is a stand-in for a Worker's stream binding, for tests that run in Node: pass it as `ingest: { bindings: { pageViews: emulator.stream("pageViews") } }`.
 - `deleter` makes each deletion example D makes on Basin: pass it as `createDeletes({ deleter: emulator.deleter })`. Rows go at once.
 - `sync(tables)` creates a derived table at once, with no stream, as Basin Catalog does, and `writer` replaces a window of it in one transaction: pass it as `createBasin({ writer: emulator.writer })` and `materialize()` runs as example I runs on Basin.
-- `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
+- `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. Pass it `systemJobs` as `createBasin` takes them, and a query naming one with `.$systemJob(name)` is relaxed by the same rule. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
 
 It is not Iceberg. There are no data files, no snapshots and no partitions, so a delete removes rows at once and leaves nothing to expire. `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
 

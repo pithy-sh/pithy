@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { dateTrunc } from "kysely-basin/src/portability";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { createBasin } from "../basin";
 import { BasinError } from "../error";
 import { defineMaterialization, type TableWriter } from "../materialize/materialize";
@@ -31,7 +33,7 @@ const view = (tenantId: string, sessionId: string, page: string, occurredAt: Dat
 });
 
 /** The emulator with page views for two tenants over two days, each sent at its own time. */
-async function seeded() {
+async function seeded(systemJobs?: Parameters<typeof createBasin>[0]["systemJobs"]) {
   let now = NOV_1;
   const emulator = await startBasinEmulator({ ephemeral: true, now: () => now });
   running = emulator;
@@ -43,6 +45,7 @@ async function seeded() {
     ingest: { token: emulator.token },
     writer: emulator.writer,
     now: () => now,
+    ...(systemJobs === undefined ? {} : { systemJobs }),
   });
   const at = (day: Date, hour: number) => new Date(day.getTime() + hour * 3_600_000);
   for (const [day, views] of [
@@ -351,6 +354,47 @@ describe("materialize on the local Basin", () => {
     });
     expect(run.rowsReplaced).toBe(1);
     expect(await rollupRows(basin, "other")).toEqual([]);
+  });
+
+  it("rolls up every tenant from the guarded source in one query under a system job, and refuses it without one", async () => {
+    const { basin } = await seeded({ "daily-rollup": { tenants: "all" } });
+    const definition = (systemJob?: string) =>
+      defineMaterialization({
+        name: "everyTenantRollup",
+        tables: [pageViews],
+        params: z.object({ from: z.date().describe("From."), to: z.date().describe("To.") }).describe("A window."),
+        window: ({ from, to }) => ({ from, to, allTenants: true }),
+        query: (db, { from, to }) =>
+          db
+            .selectFrom("pageViews")
+            .select((eb) => [
+              "tenantId",
+              "page",
+              dateTrunc("day", eb.ref("occurredAt")).as("day"),
+              eb.fn.countAll<number>().as("views"),
+              eb.fn.count<number>("sessionId").distinct().as("sessions"),
+            ])
+            .where("occurredAt", ">=", from)
+            .where("occurredAt", "<", to)
+            .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
+        ...(systemJob === undefined ? {} : { systemJob }),
+      });
+    await expect(
+      basin.materialize(definition(), { into: pageViewsDaily, params: { from: NOV_1, to: NOV_3 } }),
+    ).rejects.toMatchObject({ kind: "refused", retryable: false });
+    const run = await basin.materialize(definition("daily-rollup"), {
+      into: pageViewsDaily,
+      params: { from: NOV_1, to: NOV_3 },
+    });
+    expect(run.rowsWritten).toBe(4);
+    expect(await rollupRows(basin, "acme")).toEqual([
+      { tenantId: "acme", page: "/", day: NOV_1, views: 2, sessions: 2 },
+      { tenantId: "acme", page: "/pricing", day: NOV_1, views: 1, sessions: 1 },
+      { tenantId: "acme", page: "/docs", day: NOV_2, views: 1, sessions: 1 },
+    ]);
+    expect(await rollupRows(basin, "other")).toEqual([
+      { tenantId: "other", page: "/", day: NOV_1, views: 1, sessions: 1 },
+    ]);
   });
 
   it("answers a write to a table it does not hold as Basin's not found", async () => {

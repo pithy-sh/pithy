@@ -36,6 +36,11 @@ export interface Materialization<P extends z.ZodObject = z.ZodObject, T extends 
   window(params: z.output<P>): MaterializeWindow;
   /** The query. Every value goes in through Kysely, which inlines it as an escaped literal. */
   query(db: Kysely<BasinDatabase<T>>, params: z.output<P>): Compilable<unknown>;
+  /**
+   * A system job the Basin declares. A run whose window is `allTenants` runs its query under it, so the
+   * query may read a guarded table across tenants, still bounded in time. A run for one tenant does not.
+   */
+  readonly systemJob?: string;
 }
 
 /** How {@link defineMaterialization} is called. */
@@ -153,6 +158,15 @@ function final(name: string, message: string, kind: "refused" | "invalid_row" = 
   return new BasinError(kind, `materialize ${name}: ${message} Nothing was written, final.`, { retryable: false });
 }
 
+/** The query, run under a system job. Only a select built with Kysely can name one. */
+function underSystemJob(name: string, query: Compilable<unknown>, job: string): Compilable<unknown> {
+  const select = query as Compilable<unknown> & { $systemJob?: (job: string) => Compilable<unknown> };
+  if (typeof select.$systemJob !== "function") {
+    throw final(name, `it names system job ${job}, so its query must be a select built with Kysely.`);
+  }
+  return select.$systemJob(job);
+}
+
 function validDate(value: unknown): value is Date {
   return value instanceof Date && !Number.isNaN(value.getTime());
 }
@@ -237,7 +251,9 @@ export async function runMaterialization<P extends z.ZodObject>(
 
   let result: { rows: unknown[]; bytesScanned: number };
   try {
-    result = await context.execute(definition.query(context.db as never, params));
+    const query = definition.query(context.db as never, params);
+    const job = window.allTenants === true ? definition.systemJob : undefined;
+    result = await context.execute(job === undefined ? query : underSystemJob(name, query, job));
   } catch (error) {
     throw runFailure(name, "query", error);
   }

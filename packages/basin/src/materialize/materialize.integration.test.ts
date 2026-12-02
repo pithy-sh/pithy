@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 import { randomBytes } from "node:crypto";
+import { BasinSqlError } from "kysely-basin/src/error";
 import { dateTrunc } from "kysely-basin/src/portability";
 import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createBasin } from "../basin";
 import { type CatalogClient, createCatalogClient, partitioningProblem } from "../catalog/client";
+import type { QueryEvent } from "../read/driver";
 import { createSqlClient, type SqlClient } from "../sql/client";
 import { sync } from "../sync/sync";
 import { DAY, defineTable } from "../table/define";
@@ -212,6 +214,52 @@ describe.skipIf(!live)("live Basin, derived tables", () => {
       .where("occurredAt", "<", NOV_4)
       .execute();
     expect(Number(counted?.rows)).toBe(30);
+  });
+
+  it("reads every tenant of the guarded source in one time-bounded query under a system job, and refuses it without one", async () => {
+    const table = versions.tables.pithyGlobalBasinProbeViews?.versions[0]?.tableName as string;
+    const second = seedRows()
+      .slice(0, 4)
+      .map((row) => ({ ...row, tenant_id: "t2" }));
+    const written = await writer().replaceWindow(
+      NAMESPACE,
+      table,
+      { timeColumn: "occurred_at", from: NOV_1, to: NOV_4, equals: { tenant_id: "t2" } },
+      second,
+    );
+    expect(written.writtenRows).toBe(4);
+    const events: QueryEvent[] = [];
+    const basin = createBasin({
+      tables: [views, daily],
+      versions,
+      sql: sqlClient,
+      systemJobs: { "probe-closure": { tenants: "all" } },
+      onQuery: (event) => events.push(event),
+    });
+    const perTenant = () =>
+      basin.db
+        .selectFrom("pithyGlobalBasinProbeViews")
+        .select(["tenantId", (eb) => eb.fn.countAll<number>().as("rows")])
+        .where("occurredAt", ">=", NOV_1)
+        .where("occurredAt", "<", NOV_4)
+        .groupBy("tenantId")
+        .orderBy("tenantId");
+    const rows = await perTenant().$systemJob("probe-closure").execute();
+    expect(rows.map((row) => ({ tenantId: row.tenantId, rows: Number(row.rows) }))).toEqual([
+      { tenantId: "t1", rows: 30 },
+      { tenantId: "t2", rows: 4 },
+    ]);
+    expect(events).toHaveLength(1);
+    expect(events[0]?.systemJob).toBe("probe-closure");
+    expect(events[0]?.bytesScanned).toBeGreaterThan(0);
+    await expect(perTenant().execute()).rejects.toBeInstanceOf(BasinSqlError);
+    expect(events).toHaveLength(1);
+    await writer().replaceWindow(
+      NAMESPACE,
+      table,
+      { timeColumn: "occurred_at", from: NOV_1, to: NOV_4, equals: { tenant_id: "t2" } },
+      [],
+    );
   });
 
   it("materializes a daily per-tenant, per-page rollup, and a rerun of the window leaves one row per grain", async () => {

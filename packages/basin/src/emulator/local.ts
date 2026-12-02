@@ -15,10 +15,11 @@ import {
   type QueryResult,
 } from "kysely";
 import { BasinIntrospector } from "kysely-basin";
-import { type GuardedTable, RequiredPredicatePlugin } from "kysely-basin/src/guard/requiredPredicate";
+import type { GuardedTable } from "kysely-basin/src/guard/requiredPredicate";
 import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
 import type { DuckDbDialect } from "kysely-duckdb";
 import { BasinError, classifyFailure } from "../error";
+import { parseSystemJobs, SystemJobs, type SystemJobsOptions } from "../read/systemJob";
 import { QueryRefused } from "./failure";
 import type { BasinStore } from "./store";
 import { localRow } from "./values";
@@ -130,19 +131,24 @@ export interface LocalDbOptions {
   readonly nonNullableColumns?: readonly string[];
   /** More plugins, run before the guards. */
   readonly plugins?: readonly KyselyPlugin[];
+  /** The system jobs a query may name with `.$systemJob(name)`, as `createBasin({ systemJobs })` takes them. */
+  readonly systemJobs?: SystemJobsOptions;
 }
 
 /**
  * A Kysely instance over the emulator's DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s
- * guards installed: it refuses what Basin refuses, before DuckDB sees the query.
+ * guards installed: it refuses what Basin refuses, before DuckDB sees the query. A query naming one of
+ * `systemJobs` is relaxed as `createBasin` relaxes it.
  */
 export function createLocalDb<DB>(store: BasinStore, options: LocalDbOptions = {}): Kysely<DB> {
   const tables = options.tables ?? {};
+  const jobs = new SystemJobs(parseSystemJobs(options.systemJobs));
   return new Kysely<DB>({
     dialect: new LocalBasinDialect(store),
     plugins: [
+      jobs.reader,
       ...(options.plugins ?? []),
-      ...(Object.keys(tables).length === 0 ? [] : [new RequiredPredicatePlugin({ tables })]),
+      ...(Object.keys(tables).length === 0 ? [] : [jobs.guard(tables)]),
       new UnsupportedSyntaxPlugin(
         options.nonNullableColumns === undefined ? {} : { nonNullableColumns: options.nonNullableColumns },
       ),

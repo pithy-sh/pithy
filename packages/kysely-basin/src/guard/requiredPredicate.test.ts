@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { type Compilable, Kysely, type RawBuilder, sql } from "kysely";
+import { type Compilable, Kysely, type QueryId, type RawBuilder, sql } from "kysely";
 import { describe, expect, it } from "vitest";
 import { BasinDialect } from "../dialect";
 import { BasinSqlError } from "../error";
-import { dateTrunc } from "../portability";
+import { dateTrunc, inList } from "../portability";
 import { qualify } from "../qualify";
-import { RequiredPredicatePlugin } from "./requiredPredicate";
+import { RequiredPredicatePlugin, type TenantRelaxation } from "./requiredPredicate";
 
 interface Event {
   tenant_id: string;
@@ -728,5 +728,230 @@ describe("RequiredPredicatePlugin guards every statement kind", () => {
           .thenInsertValues((eb) => ({ page: eb.ref("pv.page_type"), title: "x" })),
       ).table,
     ).toBe("analytics.page_views");
+  });
+});
+
+describe("RequiredPredicatePlugin under a tenant relaxation", () => {
+  const relaxed = (relaxation: TenantRelaxation | undefined, tenantHint?: string) =>
+    new Kysely<Database>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [
+        new RequiredPredicatePlugin({
+          tables: { "analytics.page_views": guarded, clicks: guarded },
+          relaxation: () => relaxation,
+          ...(tenantHint === undefined ? {} : { tenantHint }),
+        }),
+      ],
+    });
+  const any: TenantRelaxation = { tenants: "any", name: "session-closure" };
+  const list: TenantRelaxation = { tenants: "list", maxValues: 3, name: "per-site-export" };
+  const bounded = (on: Kysely<Database>) =>
+    on
+      .selectFrom("analytics.page_views")
+      .select("session_id")
+      .where("occurred_at", ">=", from)
+      .where("occurred_at", "<", to);
+  const caught = (run: () => unknown): BasinSqlError => {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof BasinSqlError) return error;
+      throw error;
+    }
+    throw new Error("expected the guard to refuse the query");
+  };
+
+  it("asks for the relaxation once per query, by the id Kysely gave that query", () => {
+    const asked: QueryId[] = [];
+    const on = new Kysely<Database>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [
+        new RequiredPredicatePlugin({
+          tables: { "analytics.page_views": guarded },
+          relaxation: (queryId) => {
+            asked.push(queryId);
+            return any;
+          },
+        }),
+      ],
+    });
+    const compiled = bounded(on).compile();
+    expect(asked).toEqual([compiled.queryId]);
+  });
+
+  describe("any", () => {
+    it("passes a time-bounded query with no tenant filter, and one with an IN list of any length", () => {
+      const on = relaxed(any);
+      expect(() => bounded(on).compile()).not.toThrow();
+      expect(() => bounded(on).where("tenant_id", "in", ["a", "b", "c", "d", "e"]).compile()).not.toThrow();
+    });
+
+    it("covers every branch, CTE, subquery and join of the query", () => {
+      const on = relaxed(any);
+      expect(() =>
+        on
+          .with("recent", (q) =>
+            q
+              .selectFrom("analytics.page_views")
+              .select("session_id")
+              .where("occurred_at", ">=", from)
+              .where("occurred_at", "<", to),
+          )
+          .selectFrom("recent")
+          .innerJoin("analytics.clicks as c", (join) =>
+            join
+              .onRef("c.session_id", "=", "recent.session_id")
+              .on("c.occurred_at", ">=", from)
+              .on("c.occurred_at", "<", to),
+          )
+          .select("recent.session_id")
+          .where((eb) =>
+            eb.exists(
+              eb
+                .selectFrom("analytics.page_views as p")
+                .select("p.session_id")
+                .whereRef("p.session_id", "=", "recent.session_id")
+                .where("p.occurred_at", ">=", from)
+                .where("p.occurred_at", "<", to),
+            ),
+          )
+          .union((eb) =>
+            eb
+              .selectFrom("analytics.page_views")
+              .select("session_id")
+              .where("occurred_at", ">=", from)
+              .where("occurred_at", "<", to),
+          )
+          .compile(),
+      ).not.toThrow();
+    });
+
+    it("still refuses a reference with no lower or no upper time bound, naming the relaxation", () => {
+      const on = relaxed(any);
+      const noUpper = caught(() =>
+        on.selectFrom("analytics.page_views").select("session_id").where("occurred_at", ">=", from).compile(),
+      );
+      expect(noUpper.missing).toEqual(["upper time bound"]);
+      expect(noUpper.message).toContain("under session-closure");
+      expect(noUpper.message).toContain("must still bound occurred_at from below and above");
+      const noLower = caught(() =>
+        on.selectFrom("analytics.page_views").select("session_id").where("occurred_at", "<", to).compile(),
+      );
+      expect(noLower.missing).toEqual(["lower time bound"]);
+    });
+
+    it("still refuses one union branch with no time bound", () => {
+      const on = relaxed(any);
+      const error = caught(() =>
+        bounded(on)
+          .unionAll((eb) => eb.selectFrom("analytics.page_views").select("session_id"))
+          .compile(),
+      );
+      expect(error.missing).toEqual(["lower time bound", "upper time bound"]);
+    });
+
+    it("still refuses raw SQL that names a guarded table", () => {
+      const on = relaxed(any);
+      expect(
+        caught(() =>
+          bounded(on).where(sql<boolean>`session_id in (select session_id from analytics.page_views)`).compile(),
+        ).table,
+      ).toBe("analytics.page_views");
+    });
+  });
+
+  describe("list", () => {
+    it("passes an IN list of 1 to maxValues values, as an array, as values with expressions, or through inList()", () => {
+      const on = relaxed(list);
+      expect(() => bounded(on).where("tenant_id", "in", ["a"]).compile()).not.toThrow();
+      expect(() => bounded(on).where("tenant_id", "in", ["a", "b", "c"]).compile()).not.toThrow();
+      expect(() =>
+        bounded(on)
+          .where((eb) => eb("tenant_id", "in", [eb.val("a"), eb.val("b")]))
+          .compile(),
+      ).not.toThrow();
+      expect(() =>
+        bounded(on)
+          .where("tenant_id", "in", inList(["a", "b"]))
+          .compile(),
+      ).not.toThrow();
+    });
+
+    it("passes tenant = ?, which reads one tenant", () => {
+      expect(() => bounded(relaxed(list)).where("tenant_id", "=", "a").compile()).not.toThrow();
+    });
+
+    it("refuses an empty list", () => {
+      const error = caught(() => bounded(relaxed(list)).where("tenant_id", "in", []).compile());
+      expect(error.missing).toEqual(["tenant"]);
+      expect(error.message).toContain("under per-site-export");
+      expect(error.message).toContain("list is empty");
+    });
+
+    it("refuses a list over maxValues, saying how long it was", () => {
+      const error = caught(() => bounded(relaxed(list)).where("tenant_id", "in", ["a", "b", "c", "d"]).compile());
+      expect(error.missing).toEqual(["tenant"]);
+      expect(error.message).toContain("holds 4 values, over the 3 per-site-export allows");
+      const raw = caught(() =>
+        bounded(relaxed(list))
+          .where("tenant_id", "in", inList(["a", "b", "c", "d"]))
+          .compile(),
+      );
+      expect(raw.missing).toEqual(["tenant"]);
+    });
+
+    it("refuses a query with no tenant filter, naming the list it needs", () => {
+      const error = caught(() => bounded(relaxed(list)).compile());
+      expect(error.missing).toEqual(["tenant"]);
+      expect(error.message).toContain("tenant_id IN (…) filter of 1 to 3 values");
+    });
+
+    it("refuses an IN list that reads a column, a subquery, a NOT IN, and a list under OR", () => {
+      const on = relaxed(list);
+      const cases = [
+        () => bounded(on).where((eb) => eb("tenant_id", "in", [eb.ref("session_id")])),
+        () =>
+          bounded(on).where((eb) =>
+            eb("tenant_id", "in", [eb.val("a"), eb.selectFrom("analytics.titles").select(sql<string>`'b'`.as("t"))]),
+          ),
+        () => bounded(on).where((eb) => eb("tenant_id", "in", [sql<string>`'a'`])),
+        () => bounded(on).where("tenant_id", "in", (eb) => eb.selectFrom("analytics.titles").select("page")),
+        () => bounded(on).where("tenant_id", "not in", ["a"]),
+        () => bounded(on).where((eb) => eb.or([eb("tenant_id", "in", ["a"]), eb("page_type", "=", "x")])),
+        () => bounded(on).where(sql<boolean>`tenant_id in ('a')`),
+      ];
+      for (const build of cases) expect(caught(() => build().compile()).missing).toEqual(["tenant"]);
+    });
+
+    it("still refuses a reference with no time bound", () => {
+      const on = relaxed(list);
+      const error = caught(() =>
+        on.selectFrom("analytics.page_views").select("session_id").where("tenant_id", "in", ["a"]).compile(),
+      );
+      expect(error.missing).toEqual(["lower time bound", "upper time bound"]);
+    });
+  });
+
+  describe("none", () => {
+    it("refuses an IN list or no tenant filter as before, with the hint it was given", () => {
+      const on = relaxed(undefined, "Name a system job.");
+      const list = caught(() => bounded(on).where("tenant_id", "in", ["a"]).compile());
+      expect(list.missing).toEqual(["tenant"]);
+      expect(list.message).toContain("tenant_id = ? filter");
+      expect(list.message).toContain("Name a system job.");
+      expect(caught(() => bounded(on).compile()).message).toContain("Name a system job.");
+    });
+
+    it("adds no hint to a refusal for a time bound alone", () => {
+      const on = relaxed(undefined, "Name a system job.");
+      const error = caught(() =>
+        on.selectFrom("analytics.page_views").select("session_id").where("tenant_id", "=", "a").compile(),
+      );
+      expect(error.message).not.toContain("Name a system job.");
+    });
+
+    it("adds no hint when none was given", () => {
+      expect(caught(() => bounded(relaxed(undefined)).compile()).message).toMatch(/below and above\.$/);
+    });
   });
 });
