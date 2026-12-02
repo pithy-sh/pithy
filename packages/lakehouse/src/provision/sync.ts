@@ -1,0 +1,342 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import type { CatalogClient } from "@pithy-sh/basin/src/catalog/client";
+import type { PipelinesClient, Sink } from "@pithy-sh/basin/src/pipelines/client";
+import { sync as basinSync, type SyncAction, type SyncOptions, type SyncResult } from "@pithy-sh/basin/src/sync/sync";
+import { type PermissionKey, resolvePermissionKeys } from "@pithy-sh/cloudflare/src/tokens/permissions";
+import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
+import { type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
+import { isBasinError, translated } from "../error/wrap";
+import { type LakehouseLock, type Lockfile, lockEntry, withLockEntry, withoutLockEntry } from "../lock/lockfile";
+import { LAKEHOUSE_WRITER_PERMISSIONS } from "../secret/registry";
+
+/** What a sync reaches Cloudflare through. The CLI wires the live clients; a test wires fakes. */
+export interface LakehouseSyncSeams {
+  /** Create the R2 bucket when it is missing. Answers whether it was created. */
+  ensureBucket(name: string): Promise<boolean>;
+  /** Basin Catalog on one bucket, with the operator's credential. */
+  catalog(bucket: string): CatalogClient;
+  /** Basin Pipelines on the account, with the operator's credential. */
+  readonly pipelines: PipelinesClient;
+  /** The id of the account's token of this name, or `null` when it holds none. */
+  tokenId(name: string): Promise<string | null>;
+  /**
+   * Mint the named account token with these permissions, or roll its value when it exists, and return its id and value.
+   * A roll keeps the token's id and its permissions.
+   */
+  mintToken(name: string, permissions: readonly PermissionKey[]): Promise<{ id: string; value: string }>;
+  /** Delete the named account token. A token already gone counts as deleted. */
+  deleteToken(name: string): Promise<void>;
+  /** `@pithy-sh/basin`'s `sync()`, replaceable in tests. */
+  readonly sync?: (options: SyncOptions) => Promise<SyncResult>;
+  /** Wait this many milliseconds before a retry. A timer by default; a test passes one that returns at once. */
+  readonly wait?: (ms: number) => Promise<void>;
+}
+
+/** How one lakehouse is synced in one environment. */
+export interface SyncLakehouseOptions {
+  readonly project: string;
+  readonly env: string;
+  readonly accountId: string;
+  /** The operator's credential: the session or the account token. */
+  readonly token: string;
+  readonly definition: LakehouseDefinition;
+  readonly lock: Lockfile;
+  /** Whether a superseded version's stream, sink and pipeline are deleted once the new one is live. Default true. */
+  readonly retire?: boolean;
+  readonly seams: LakehouseSyncSeams;
+}
+
+/** One table's write path after a sync: the binding a Worker writes it through, and the stream that binding names. */
+export interface SyncedTable {
+  readonly table: string;
+  readonly binding: string;
+  readonly stream: string;
+  /** The newest version's physical table, `<table>__<hash>`. */
+  readonly tableName: string;
+}
+
+/** What syncing one lakehouse did. */
+export interface LakehouseSyncReport {
+  readonly lakehouse: string;
+  readonly bucket: string;
+  readonly bucketCreated: boolean;
+  readonly catalogEnabled: boolean;
+  /** Every action `sync()` took. An unchanged run takes none. */
+  readonly actions: readonly SyncAction[];
+  readonly tables: readonly SyncedTable[];
+}
+
+/** `productTelemetry` → `product-telemetry`. */
+function kebabCase(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+}
+
+/** The bucket a lakehouse lives in: `<project>-<env>-lakehouse-<name>`. */
+export function lakehouseBucket(project: string, env: string, lakehouse: string): string {
+  return resourceNames(project)
+    .env(env)
+    .r2(`lakehouse-${kebabCase(lakehouse)}`);
+}
+
+/** What starts every stream, sink and pipeline name of a lakehouse in an environment: `<project>_<env>_<name>`. */
+export function lakehousePrefix(project: string, env: string, lakehouse: string): string {
+  return `${project}_${env}_${kebabCase(lakehouse)}`.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+}
+
+/** The token a sink writes its table with, named for the sink so a retired version takes its token with it. */
+export function sinkTokenName(project: string, env: string, sink: string): string {
+  return resourceNames(project).env(env).apiToken(`lakehouse-${sink}`);
+}
+
+/** The token a lakehouse catalog's maintenance runs with. */
+export function maintenanceTokenName(project: string, env: string, lakehouse: string): string {
+  return resourceNames(project)
+    .env(env)
+    .apiToken(`lakehouse-${kebabCase(lakehouse)}-maintenance`);
+}
+
+/**
+ * How long a sink is retried while the token minted for it propagates: Basin checks a new sink's token against the
+ * catalog, and for some seconds after the mint the catalog answers 403 for a token Cloudflare already verifies.
+ */
+export const SINK_TOKEN_RETRY = { attempts: 13, intervalMs: 5_000 } as const;
+
+/** Basin refusing a sink because the catalog check behind it got a 403 for the sink's token. */
+function catalogRefusedSinkToken(error: unknown): boolean {
+  return (
+    isBasinError(error) &&
+    error.message.includes("failed to validate Basin Catalog table") &&
+    /\b403\b/.test(error.message)
+  );
+}
+
+const timer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Basin Pipelines with two changes: each sink is created with a token of its own, minted for it and held only by the
+ * sink, and a deleted sink deletes that token. A sink Basin refuses while its fresh token propagates is retried for
+ * {@link SINK_TOKEN_RETRY} with the same token. The operator's credential is never handed to a sink: a session expires,
+ * and a sink keeps the token it was made with. A sink's token is named for the sink, so a sink this run has not listed
+ * is looked up by id before it is deleted: a sync that only retires, as the one after `--keep-superseded` does, lists
+ * nothing else.
+ */
+function sinkTokens(
+  pipelines: PipelinesClient,
+  mint: (sink: string) => Promise<{ value: string }>,
+  drop: (sink: string) => Promise<void>,
+  wait: (ms: number) => Promise<void>,
+) {
+  const names = new Map<string, string>();
+  const remember = (sinks: readonly Sink[]) => {
+    for (const sink of sinks) names.set(sink.id, sink.name);
+    return sinks;
+  };
+  const client: PipelinesClient = {
+    ...pipelines,
+    listSinks: async () => [...remember(await pipelines.listSinks())],
+    createSink: async (sink) => {
+      const catalogToken = (await mint(sink.name)).value;
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          const created = await pipelines.createSink({ ...sink, catalogToken });
+          remember([created]);
+          return created;
+        } catch (error) {
+          if (attempt >= SINK_TOKEN_RETRY.attempts || !catalogRefusedSinkToken(error)) throw error;
+          await wait(SINK_TOKEN_RETRY.intervalMs);
+        }
+      }
+    },
+    deleteSink: async (id) => {
+      if (!names.has(id)) remember(await pipelines.listSinks());
+      await pipelines.deleteSink(id);
+      const name = names.get(id);
+      if (name !== undefined) await drop(name);
+    },
+  };
+  return client;
+}
+
+/**
+ * Make sure the bucket's Basin Catalog is on. Answers whether this call turned it on, and whether the catalog holds a
+ * maintenance credential.
+ */
+async function ensureCatalog(catalog: CatalogClient): Promise<{ enabled: boolean; credentialStored: boolean }> {
+  const found = await catalog.get().catch((error: unknown) => {
+    if (isBasinError(error) && error.kind === "not_found") return undefined;
+    throw error;
+  });
+  if (found?.status === "active") return { enabled: false, credentialStored: found.credential_status === "present" };
+  await catalog.enable();
+  return { enabled: true, credentialStored: false };
+}
+
+function samePermissions(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && [...a].sort().every((key, index) => key === [...b].sort()[index]);
+}
+
+/**
+ * Keep the catalog's maintenance credential on a live token carrying the writer set, and return what the lockfile
+ * records of it. The catalog never says which token it holds, so the lockfile does: the token's id and the Cloudflare
+ * permission groups the writer keys resolved to, written only once the catalog has stored it. When the catalog holds a
+ * credential, the account holds a token of the name, and both match the record, nothing is minted. Otherwise the token
+ * is deleted and minted afresh, so a failed store leaves a token the record does not name, and the next run replaces
+ * it; a writer set that resolves to other groups since the mint, whether a key or its groups changed, gets a token with
+ * the new groups, since a roll keeps the old ones.
+ */
+async function ensureMaintenanceToken(
+  seams: LakehouseSyncSeams,
+  catalog: CatalogClient,
+  name: string,
+  credentialStored: boolean,
+  recorded: LakehouseLock["maintenance"],
+): Promise<NonNullable<LakehouseLock["maintenance"]>> {
+  const groups = resolvePermissionKeys([...LAKEHOUSE_WRITER_PERMISSIONS]);
+  const held = await seams.tokenId(name);
+  if (
+    credentialStored &&
+    held !== null &&
+    recorded?.tokenId === held &&
+    samePermissions(recorded.permissions, groups)
+  ) {
+    return recorded;
+  }
+  if (held !== null) await seams.deleteToken(name);
+  const minted = await seams.mintToken(name, LAKEHOUSE_WRITER_PERMISSIONS);
+  await catalog.storeCredential(minted.value);
+  return { tokenId: minted.id, permissions: groups };
+}
+
+/**
+ * Bring one lakehouse in one environment in line with its tables, and return the new lockfile and what was done.
+ *
+ * It makes the bucket `<project>-<env>-lakehouse-<name>` and turns its Basin Catalog on when either is missing, then
+ * runs `@pithy-sh/basin`'s `sync()` against the lockfile's last manifest: a table whose schema changed gets a new
+ * stream, sink, pipeline and table, a superseded version's write path is retired, and an unchanged table is left as it
+ * is, so a second run does nothing. Every sink writes with a token of its own; a catalog whose tables declare
+ * maintenance stores one more for compaction, minted only when the catalog holds no credential or the token the
+ * lockfile records is gone or carries other permission groups, so a rerun mints nothing. Every Basin failure is a
+ * `PithyError`.
+ */
+export async function syncLakehouse(
+  options: SyncLakehouseOptions,
+): Promise<{ lock: Lockfile; report: LakehouseSyncReport }> {
+  const { project, env, definition, seams } = options;
+  return translated(async () => {
+    const bucket = lakehouseBucket(project, env, definition.name);
+    const prefix = lakehousePrefix(project, env, definition.name);
+    const previous = lockEntry(options.lock, env, definition.name);
+
+    const bucketCreated = await seams.ensureBucket(bucket);
+    const catalog = seams.catalog(bucket);
+    const { enabled: catalogEnabled, credentialStored } = await ensureCatalog(catalog);
+    const maintenance = definition.tables.some((table) => table.maintenance !== undefined)
+      ? await ensureMaintenanceToken(
+          seams,
+          catalog,
+          maintenanceTokenName(project, env, definition.name),
+          credentialStored,
+          previous?.maintenance,
+        )
+      : undefined;
+
+    const pipelines = sinkTokens(
+      seams.pipelines,
+      (sink) => seams.mintToken(sinkTokenName(project, env, sink), LAKEHOUSE_WRITER_PERMISSIONS),
+      (sink) => seams.deleteToken(sinkTokenName(project, env, sink)),
+      seams.wait ?? timer,
+    );
+    const result = await (seams.sync ?? basinSync)({
+      tables: definition.tables,
+      ...(previous === undefined ? {} : { versions: previous.versions }),
+      accountId: options.accountId,
+      bucket,
+      token: options.token,
+      prefix,
+      ...(options.retire === undefined ? {} : { retire: options.retire }),
+      pipelines,
+      catalog,
+    });
+
+    const entry: LakehouseLock = {
+      accountId: options.accountId,
+      bucket,
+      prefix,
+      versions: result.versions,
+      ...(maintenance === undefined ? {} : { maintenance }),
+    };
+    const tables = definition.tables.flatMap((table): SyncedTable[] => {
+      const newest = result.versions.tables[table.name]?.versions.at(-1);
+      if (newest?.streamId === undefined || newest.streamId === null) return [];
+      return [
+        {
+          table: table.name,
+          binding: streamBindingName(definition.name, table.name),
+          stream: newest.streamId,
+          tableName: newest.tableName,
+        },
+      ];
+    });
+    return {
+      lock: withLockEntry(options.lock, env, definition.name, entry),
+      report: { lakehouse: definition.name, bucket, bucketCreated, catalogEnabled, actions: result.actions, tables },
+    };
+  }, "sync");
+}
+
+/** What tearing one lakehouse down in one environment removed. */
+export interface LakehouseTeardownReport {
+  readonly lakehouse: string;
+  readonly bucket: string | null;
+  /** The streams, sinks and pipelines deleted, by id. */
+  readonly deleted: readonly string[];
+}
+
+/**
+ * Remove one lakehouse's write path from one environment: every live version's pipeline, sink and stream, each sink's
+ * token, the maintenance token, and its lockfile entry. The bucket and its tables stay: R2 refuses to delete a bucket
+ * that holds objects, and the rows are the adopter's to delete. Safe to rerun: a resource already gone counts as
+ * deleted.
+ */
+export async function teardownLakehouse(options: {
+  readonly project: string;
+  readonly env: string;
+  readonly lakehouse: string;
+  readonly lock: Lockfile;
+  readonly seams: Pick<LakehouseSyncSeams, "pipelines" | "deleteToken">;
+}): Promise<{ lock: Lockfile; report: LakehouseTeardownReport }> {
+  const { project, env, lakehouse, seams } = options;
+  return translated(async () => {
+    const entry = lockEntry(options.lock, env, lakehouse);
+    const deleted: string[] = [];
+    const gone = async (work: () => Promise<void>) =>
+      work().catch((error: unknown) => {
+        if (!(isBasinError(error) && error.kind === "not_found")) throw error;
+      });
+    for (const table of Object.values(entry?.versions.tables ?? {})) {
+      for (const version of table.versions) {
+        if (version.pipelineId !== null) {
+          await gone(() => seams.pipelines.deletePipeline(version.pipelineId as string));
+          deleted.push(version.pipelineId);
+        }
+        if (version.sinkId !== null) {
+          await gone(() => seams.pipelines.deleteSink(version.sinkId as string));
+          deleted.push(version.sinkId);
+          if (version.streamName !== null)
+            await seams.deleteToken(sinkTokenName(project, env, version.streamName.replace(/_stream$/, "_sink")));
+        }
+        if (version.streamId !== null) {
+          await gone(() => seams.pipelines.deleteStream(version.streamId as string));
+          deleted.push(version.streamId);
+        }
+      }
+    }
+    await seams.deleteToken(maintenanceTokenName(project, env, lakehouse));
+    return {
+      lock: withoutLockEntry(options.lock, env, lakehouse),
+      report: { lakehouse, bucket: entry?.bucket ?? null, deleted },
+    };
+  }, "sync");
+}

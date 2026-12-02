@@ -49,6 +49,7 @@ import type { WorkflowSpecMap } from "../workflow/spec";
 import { BindingSpec, type BindingSpecInput } from "./bindings";
 import type { ClientProjection, ClientProjectionContext } from "./client";
 import type { ErasureRecords } from "./erasure";
+import type { LakehouseFactories } from "./lakehouse";
 import { assertPurgeContributions, type PurgeContribution } from "./purge";
 import type { CapabilitySettings } from "./settings";
 import { assertVectorIndexContributions, type VectorIndexContribution } from "./vectorIndex";
@@ -179,6 +180,12 @@ export interface PithyVars {
    * Inside a capability, cast to `WorkflowDispatcher<YourParams>`.
    */
   workflows: unknown;
+  /**
+   * Per-request lakehouse registry: each named lakehouse a composed capability declares, built on first read
+   * (`c.var.lakehouse.analytics.pageViews`). Loosely `unknown` here; `createBackend`'s return types it from
+   * the composed capabilities' {@link Capability.lakehouses}.
+   */
+  lakehouse: unknown;
 }
 
 /** The Hono env. `Bindings` and `Variables` are the base seam; `createBackend` returns a precisely-typed env. */
@@ -779,6 +786,12 @@ export interface Capability<
    * coexist; no central schema file.
    */
   databases?: Databases;
+  /**
+   * Named lakehouses this capability serves, each a factory building its surface from the request's `env`.
+   * `createBackend` serves each on `c.var.lakehouse.<name>`, built on first read, and refuses a name two
+   * capabilities both declare. `@pithy-sh/lakehouse` declares them; core knows nothing of the surface.
+   */
+  lakehouses?: LakehouseFactories;
   /**
    * Named KV namespaces this capability registers (namespace name → {@link KvNamespaceSpec}). Each
    * namespace is a binding holding named typed stores; `createBackend` merges them and serves each

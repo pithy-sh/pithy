@@ -11,7 +11,14 @@ import { TypedKv } from "@pithy-sh/core/src/kv/kv";
 import { composeKv, type MergedKvNamespaces } from "@pithy-sh/core/src/kv/namespaces";
 import { FEATURE_ENVIRONMENT, LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import type { ResolvedSeedSet } from "@pithy-sh/core/src/seed/compose";
-import type { D1SeedGroup, KvSeedGroup, MediaSeedItem, R2SeedItem, SeedArtifact } from "@pithy-sh/core/src/seed/seed";
+import type {
+  D1SeedGroup,
+  KvSeedGroup,
+  LakehouseSeedGroup,
+  MediaSeedItem,
+  R2SeedItem,
+  SeedArtifact,
+} from "@pithy-sh/core/src/seed/seed";
 import { collectSeededRows, type SeededRows } from "@pithy-sh/core/src/seed/seededRows";
 import { seedD1Group } from "@pithy-sh/core/src/seed/writeD1";
 import { seedKvGroup } from "@pithy-sh/core/src/seed/writeKv";
@@ -45,6 +52,7 @@ import {
   type SeedDriver,
   type StreamFactory,
 } from "./drivers";
+import { type LakehouseSeeder, lakehouseSeeder } from "./lakehouse";
 import { type MediaFs, type MediaUploader, type SeedMediaResult, seedMediaItem } from "./media";
 import { buildDryRunPlan, type SeedPlanMediaAction, type SeedPlanSet } from "./plan";
 import { devSecretReader, readDevPreferences, seedHostOrigin, writeSeedArtifact } from "./prepare";
@@ -156,6 +164,8 @@ export interface SeedProjectOptions {
   mediaFs?: MediaFs;
   /** Test seam: the byte uploader media seeding mints through, overriding the driver-built default. */
   mediaUploader?: MediaUploader;
+  /** Seam: write one lakehouse seed group. Defaults to HTTP ingest through `@pithy-sh/lakehouse`, with the account. */
+  lakehouse?: LakehouseSeeder;
   /**
    * Seam: read the developer's machine-local preferences, handed to every prepared set. Defaults to
    * `<pithy config dir>/<project>/dev.json` — `~/.config/pithy/<project>/dev.json` on POSIX. Read once per
@@ -803,7 +813,15 @@ async function writeWorker(
     for (const resolved of entry.sets) {
       // Safety layer 1, re-asserted at the write site: a set can never land in a disallowed env.
       assertSetAllowedForEnv(resolved.set, options.env);
-      const setReport: SeedPlanSet = { name: resolved.key, d1: [], kv: [], r2: [], media: [] };
+      const lakehouseWrites: NonNullable<SeedPlanSet["lakehouse"]> = [];
+      const setReport: SeedPlanSet = {
+        name: resolved.key,
+        d1: [],
+        kv: [],
+        r2: [],
+        media: [],
+        ...(resolved.set.lakehouse === undefined ? {} : { lakehouse: lakehouseWrites }),
+      };
 
       // Late-bound fixtures, computed against this run before anything of this set is written. The groups
       // it returns go through the identical validated path below — a prepared row is not a privileged row.
@@ -874,6 +892,14 @@ async function writeWorker(
         startStep(`Seeding ${item.key} on ${item.binding} for ${worker}`);
         const written = await writeR2Object(driver.r2(item.binding), item);
         setReport.r2.push({ binding: item.binding, key: item.key, written });
+      }
+
+      const writeLakehouse =
+        options.lakehouse ??
+        lakehouseSeeder({ projectDir: options.projectDir, env: options.env, account: options.account });
+      for (const group of resolved.set.lakehouse ?? ([] as readonly LakehouseSeedGroup[])) {
+        startStep(`Seeding ${group.lakehouse}.${group.table} for ${worker}`);
+        lakehouseWrites.push(await writeLakehouse(entry.worker.capabilities, group));
       }
 
       // Relative media paths resolve against the set's own module dir; the project root is the fallback.

@@ -64,6 +64,7 @@ const COMMANDS = {
   storage: { group: "Capabilities", load: () => import("./commands/storage").then((m) => m.default) },
   support: { group: "Capabilities", load: () => import("./commands/support").then((m) => m.default) },
   testers: { group: "Capabilities", load: () => import("./commands/testers").then((m) => m.default) },
+  lakehouse: { group: "Capabilities", load: () => import("./commands/lakehouse").then((m) => m.default) },
   turnstile: { group: "Capabilities", load: () => import("./commands/turnstile").then((m) => m.default) },
   vector: { group: "Capabilities", load: () => import("./commands/vector").then((m) => m.default) },
 

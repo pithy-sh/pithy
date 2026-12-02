@@ -12,6 +12,21 @@ function resolved(key: string, set: ReturnType<typeof defineSeed>): ResolvedSeed
 }
 
 describe("buildDryRunPlan", () => {
+  test("counts lakehouse rows per table, and says nothing of lakehouse for a set that declares none", () => {
+    const set = defineSeed({
+      name: "events",
+      order: 900,
+      environments: ["staging"],
+      lakehouse: [{ lakehouse: "analytics", table: "pageViews", rows: [{ page: "/" }, { page: "/pricing" }] }],
+    });
+    const plan = buildDryRunPlan("staging", [resolved("0900_app_events", set)]);
+    expect(plan.sets[0]?.lakehouse).toEqual([{ lakehouse: "analytics", table: "pageViews", rows: 2 }]);
+    const none = buildDryRunPlan("staging", [
+      resolved("0100_app_demo", defineSeed({ name: "demo", order: 100, environments: ["staging"] })),
+    ]);
+    expect(none.sets[0]).not.toHaveProperty("lakehouse");
+  });
+
   test("counts D1 rows, KV entries, and R2 objects per set, never writing", () => {
     const set = defineSeed({
       name: "demo",

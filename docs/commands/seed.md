@@ -168,6 +168,9 @@ $ pithy seed --env dev --dry-run --json
 | `workers[].sets[].kv[].entries` | integer | The entries the fixture carries for that store: what the run planned. |
 | `workers[].sets[].kv[].written` | integer, optional | A real run only: the entries put. An existing key is left alone, so a re-run reports `0`. Absent on a dry run. |
 | `workers[].sets[].r2[].written` | boolean, optional | A real run only: whether the object was put. An existing key is left alone, so a re-run reports `false`. Absent on a dry run. |
+| `workers[].sets[].lakehouse` | object[], optional | Present only for a set that declares lakehouse rows: one entry per table, with `lakehouse`, `table` and the `rows` the fixture carries. |
+| `workers[].sets[].lakehouse[].written` | integer, optional | A real run only: the rows the stream accepted. A lakehouse table is append-only, so a re-run writes them again. Absent on a dry run. |
+| `workers[].sets[].lakehouse[].skipped` | `"not_synced"`, optional | A real run only: the environment has no synced version of the table, so nothing was written. Run `pithy lakehouse sync --env <env>` first. |
 | `workers[].skippedByEnv` | string[] | The sets the registry carries that this environment disallows — surfaced, never silently dropped. |
 | `workers[].shared` | string[] | The sets an earlier Worker in the fan-out already wrote to the same store. Two Workers sharing a binding share one store, so the fixture runs once and the second says so rather than double-counting. |
 | `reset` | object[] | Present only with `--redo`: one entry per physical database whose schema was, or would be, reset. |

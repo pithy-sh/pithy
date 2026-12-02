@@ -65,6 +65,20 @@ export interface SeedPlanMediaEntry {
   id?: string;
 }
 
+/** One lakehouse table a set writes rows into. */
+export interface SeedPlanLakehouseEntry {
+  /** The lakehouse, as `defineLakehouse` names it. */
+  lakehouse: string;
+  /** The table, as `defineTable` names it. */
+  table: string;
+  /** How many rows the fixture holds. */
+  rows: number;
+  /** Rows the stream accepted. Absent from a dry-run plan. */
+  written?: number;
+  /** Why nothing was written: the environment has no synced version of the table. */
+  skipped?: "not_synced";
+}
+
 /** One set's slice of the plan: its namespaced name and the writes it would make, per backend. */
 export interface SeedPlanSet {
   /** The set's namespaced, order-prefixed key (`NNNN_<capability>_<name>`). */
@@ -77,6 +91,8 @@ export interface SeedPlanSet {
   r2: SeedPlanR2Entry[];
   /** The media assets this set would upload. */
   media: SeedPlanMediaEntry[];
+  /** The lakehouse tables this set would write rows into. Absent when the set declares no lakehouse rows. */
+  lakehouse?: SeedPlanLakehouseEntry[];
 }
 
 /** The complete dry-run plan for one environment. Serialized verbatim as the `--json` output. */
@@ -129,6 +145,15 @@ export function buildDryRunPlan(
         entries: group.entries.length,
       })),
       r2: (resolved.set.r2 ?? []).map((item) => ({ binding: item.binding, key: item.key })),
+      ...(resolved.set.lakehouse === undefined
+        ? {}
+        : {
+            lakehouse: resolved.set.lakehouse.map((group) => ({
+              lakehouse: group.lakehouse,
+              table: group.table,
+              rows: group.rows.length,
+            })),
+          }),
       media: (resolved.set.media ?? []).map((item) => {
         const state = resolveMedia(item);
         return {

@@ -30,6 +30,10 @@
       "package": "@pithy-sh/i18n"
     },
     {
+      "name": "lakehouse",
+      "package": "@pithy-sh/lakehouse"
+    },
+    {
       "name": "leaderboard",
       "package": "@pithy-sh/leaderboard"
     },
@@ -557,6 +561,31 @@
         "--billing-subject",
         "--billingSubject",
         "--dir",
+        "--json",
+        "--no-json"
+      ]
+    },
+    {
+      "path": "lakehouse",
+      "flags": []
+    },
+    {
+      "path": "lakehouse sync",
+      "flags": [
+        "--env",
+        "--keep-superseded",
+        "--keepSuperseded",
+        "--no-keep-superseded",
+        "--json",
+        "--no-json"
+      ]
+    },
+    {
+      "path": "lakehouse teardown",
+      "flags": [
+        "--env",
+        "--confirm-reset",
+        "--confirmReset",
         "--json",
         "--no-json"
       ]
@@ -1889,6 +1918,38 @@
       "exit": 2,
       "retryable": false,
       "remedy": "Fix the call"
+    },
+    {
+      "code": "lakehouse/invalid_config",
+      "status": 500,
+      "exitClass": "failed",
+      "exit": 1,
+      "retryable": false,
+      "remedy": "Read the error"
+    },
+    {
+      "code": "lakehouse/invalid_row",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
+      "code": "lakehouse/not_synced",
+      "status": 503,
+      "exitClass": "precondition",
+      "exit": 3,
+      "retryable": false,
+      "remedy": "Run the `fix` command"
+    },
+    {
+      "code": "lakehouse/query_refused",
+      "status": 500,
+      "exitClass": "failed",
+      "exit": 1,
+      "retryable": false,
+      "remedy": "Read the error"
     },
     {
       "code": "leaderboard/board_immutable",

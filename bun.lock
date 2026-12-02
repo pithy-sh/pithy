@@ -193,6 +193,7 @@
         "@pithy-sh/basin": "workspace:*",
         "@pithy-sh/consent": "workspace:*",
         "@pithy-sh/i18n": "workspace:*",
+        "@pithy-sh/lakehouse": "workspace:*",
         "@pithy-sh/leaderboard": "workspace:*",
         "@pithy-sh/ledger": "workspace:*",
         "@pithy-sh/matchmaking": "workspace:*",
@@ -400,6 +401,36 @@
       },
       "peerDependencies": {
         "kysely": "^0.29.0",
+      },
+    },
+    "packages/lakehouse": {
+      "name": "@pithy-sh/lakehouse",
+      "version": "0.0.0",
+      "dependencies": {
+        "kysely-basin": "^0.1.0",
+      },
+      "devDependencies": {
+        "@pithy-sh/basin": "workspace:*",
+        "@pithy-sh/cloudflare": "workspace:*",
+        "@pithy-sh/core": "workspace:*",
+        "@pithy-sh/secrets": "workspace:*",
+        "@pithy-sh/tsconfig": "workspace:*",
+        "@types/node": "^22.15.0",
+        "@vitest/coverage-v8": "^4.1.0",
+        "hono": "^4.13.2",
+        "kysely": "^0.29.0",
+        "tsdown": "^0.23.0",
+        "typescript": "^7.0.2",
+        "vitest": "^4.1.0",
+        "zod": "^4.4.0",
+      },
+      "peerDependencies": {
+        "@pithy-sh/basin": "^0.0.0 || ^0.1.0",
+        "@pithy-sh/cloudflare": "^0.12.0",
+        "@pithy-sh/core": "^0.28.0",
+        "@pithy-sh/secrets": "^0.7.0",
+        "kysely": "^0.29.0",
+        "zod": "^4.4.0",
       },
     },
     "packages/leaderboard": {
@@ -1113,6 +1144,7 @@
         "@pithy-sh/core": "workspace:*",
         "@pithy-sh/email": "workspace:*",
         "@pithy-sh/i18n": "workspace:*",
+        "@pithy-sh/lakehouse": "workspace:*",
         "@pithy-sh/leaderboard": "workspace:*",
         "@pithy-sh/ledger": "workspace:*",
         "@pithy-sh/matchmaking": "workspace:*",
@@ -1813,6 +1845,8 @@
     "@pithy-sh/email": ["@pithy-sh/email@workspace:packages/email"],
 
     "@pithy-sh/i18n": ["@pithy-sh/i18n@workspace:packages/i18n"],
+
+    "@pithy-sh/lakehouse": ["@pithy-sh/lakehouse@workspace:packages/lakehouse"],
 
     "@pithy-sh/leaderboard": ["@pithy-sh/leaderboard@workspace:packages/leaderboard"],
 

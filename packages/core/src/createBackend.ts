@@ -15,6 +15,12 @@ import type {
   PithyVars,
 } from "./capability/capability";
 import { recordComposition } from "./capability/composition";
+import {
+  buildLakehouseRegistry,
+  composeLakehouses,
+  type LakehouseRegistry,
+  type MergedLakehouses,
+} from "./capability/lakehouse";
 import { validateBindings } from "./capability/validateBindings";
 import { pithyCommandOf } from "./cli/command";
 import { isControlPlaneCapability } from "./controlPlane/capability";
@@ -93,7 +99,8 @@ export interface CreateBackendOptions<Caps extends readonly Capability[], App ex
 /** The Hono env `createBackend` returns — `db`/`kv`/`workflows` typed precisely from the merged capabilities. */
 type BackendEnv<Caps extends readonly Capability[]> = {
   Bindings: Record<string, unknown>;
-  Variables: Omit<PithyVars, "db" | "kv" | "workflows"> & {
+  Variables: Omit<PithyVars, "db" | "kv" | "workflows" | "lakehouse"> & {
+    lakehouse: LakehouseRegistry<MergedLakehouses<Caps>>;
     db: DbRegistry<MergedDatabases<Caps>>;
     kv: KvRegistry<MergedKvNamespaces<Caps>>;
     workflows: WorkflowDispatcher<MergedWorkflowParams<Caps>>;
@@ -246,6 +253,7 @@ export function createBackend<
   // so it could never be rotated. The refusal names the store, the field and D1.
   refuseEncryptedKvStores(all);
   const workflows = composeWorkflows(all);
+  const lakehouses = composeLakehouses(all);
 
   // Each named database implies its D1 binding; each KV namespace implies its KV binding; each
   // registered job implies its Workflow binding. Derive them so the fail-fast check covers every
@@ -349,6 +357,7 @@ export function createBackend<
     if (c.get("publicIdentity") === undefined) c.set("publicIdentity", noPublicIdentity);
     if (c.get("db") === undefined) c.set("db", buildDbRegistry(env, databases));
     if (c.get("kv") === undefined) c.set("kv", buildKvRegistry(env, namespaces, c.var.log));
+    if (c.get("lakehouse") === undefined) c.set("lakehouse", buildLakehouseRegistry(env, lakehouses));
     if (c.get("workflows") === undefined) c.set("workflows", buildWorkflowDispatcher(env, workflows, c.var.log));
 
     // Auto access-log: one record per request carrying the response `status` and `elapsed`, resolved

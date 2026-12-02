@@ -133,6 +133,12 @@ export const CATALOG: readonly CatalogEntry[] = [
       "Enable it when your app serves readers in more than one language. It adds a translator seam every screen, error and email renders through, negotiates each reader's locale from the URL, their account, a cookie and Accept-Language, and formats dates, numbers and currency with Intl. Ships Spanish; add your own catalogs a sentence at a time.",
   },
   {
+    name: "lakehouse",
+    package: "@pithy-sh/lakehouse",
+    whenToEnable:
+      "Your event and telemetry tables — page views, clicks, game events, request spans — declared once as Zod objects, written through a stream binding and queried with typed SQL, on Cloudflare Basin in your own account.",
+  },
+  {
     name: "turnstile",
     package: "@pithy-sh/turnstile",
     whenToEnable:

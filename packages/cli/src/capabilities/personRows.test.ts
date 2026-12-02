@@ -20,6 +20,7 @@ import { privacyInventory } from "@pithy-sh/core/src/privacy/inventory";
 import { effectiveProcessing } from "@pithy-sh/core/src/processing/composed";
 import { email } from "@pithy-sh/email/src/capability";
 import { i18n } from "@pithy-sh/i18n/src/capability";
+import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
 import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { ledger } from "@pithy-sh/ledger/src/capability";
 import { matchmaking } from "@pithy-sh/matchmaking/src/capability";
@@ -86,6 +87,7 @@ const KIT: Record<string, () => Capability> = {
   core: () => controlplane(),
   email: () => email({ fromAddress: "noreply@acme.test", baseUrl: "https://api.acme.test" }),
   i18n: () => i18n(),
+  lakehouse: () => lakehouse(),
   leaderboard: () => leaderboard({ boards: [{ key: "weekly", direction: "desc" }] }),
   ledger: () => ledger({ currencies: [{ code: "coins", name: "Coins" }] }),
   matchmaking: () => matchmaking({ games: [{ key: "duel", snapshot: { kind: "connect-n", rules: {} } }] }),

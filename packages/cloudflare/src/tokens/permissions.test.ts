@@ -135,3 +135,23 @@ describe("OAUTH_SCOPES — the third column (#759)", () => {
     expect(() => oauthScopesFor(["d1:destroy"])).toThrow(PithyError);
   });
 });
+
+describe("the Basin keys", () => {
+  test("each maps to its permission group and to the OAuth scope Cloudflare names after that group", () => {
+    expect(
+      resolvePermissionKeys(["basin-sql:read", "basin-catalog:write", "pipelines:send", "pipelines:write"]),
+    ).toEqual(["Workers R2 SQL Read", "Workers R2 Data Catalog Write", "Pipelines Send", "Pipelines Write"]);
+    expect(oauthScopesFor(["basin-sql:read", "basin-catalog:write", "pipelines:send", "pipelines:write"])).toEqual([
+      "r2-catalog-sql.read",
+      "r2-catalog.write",
+      "pipelines.send",
+      "pipelines.write",
+    ]);
+  });
+
+  test("every Basin group is account-scoped", () => {
+    for (const key of ["basin-sql:read", "basin-catalog:write", "pipelines:send", "pipelines:write"]) {
+      expect(isZoneScopedPermission(key), key).toBe(false);
+    }
+  });
+});

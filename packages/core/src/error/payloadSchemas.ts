@@ -1988,6 +1988,56 @@ function build() {
     })
     .describe("The artifacts configuration is invalid (400).");
 
+  // --- @pithy-sh/lakehouse: typed Basin tables behind `c.var.lakehouse` ---
+
+  const LakehouseInvalidRowPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/invalid_row")
+        .describe(
+          "A row its table's Zod object refuses, caught before anything was sent. One refused row refuses the batch, because a row the stream schema refuses is accepted at ingest and dropped later, silently.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("A lakehouse row failed its table's schema, and nothing was sent (400).");
+
+  const LakehouseQueryRefusedPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/query_refused")
+        .describe(
+          "A query Basin SQL cannot run: refused by the guard before sending, by Basin's own guard, parser or planner, or cut off at the byte guard. The query is the Worker's own, so resending it changes nothing.",
+        ),
+      status: z.literal(500).describe("Internal Server Error — the query is this Worker's."),
+      ...publicFields,
+    })
+    .describe("A lakehouse query Basin cannot run (500).");
+
+  const LakehouseNotSyncedPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/not_synced")
+        .describe(
+          "A lakehouse or table this environment has no synced version of, or a write to a table whose Zod object changed after the last sync, which nothing was sent for. `pithy lakehouse sync` makes the missing version.",
+        ),
+      status: z.literal(503).describe("Service Unavailable — the lakehouse is not set up in this environment."),
+      ...publicFields,
+    })
+    .describe("The lakehouse is not synced in this environment (503).");
+
+  const LakehouseInvalidConfigPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/invalid_config")
+        .describe(
+          "The capability's configuration or its lockfile cannot be honored: a lakehouse or table name outside the rule, two tables with one name, or a lockfile that does not parse. Raised at boot or at sync.",
+        ),
+      status: z.literal(500).describe("Internal Server Error — the configuration is malformed."),
+      ...publicFields,
+    })
+    .describe("The lakehouse configuration is invalid (500).");
+
   // --- @pithy-sh/support: inbound inbox, taxonomy, and classification codes ---
 
   const SupportNotFoundPublic = z
@@ -2348,6 +2398,10 @@ function build() {
       ArtifactsInvalidNamePublic,
       ArtifactsNameTakenPublic,
       ArtifactsInvalidConfigPublic,
+      LakehouseInvalidRowPublic,
+      LakehouseQueryRefusedPublic,
+      LakehouseNotSyncedPublic,
+      LakehouseInvalidConfigPublic,
       SupportNotFoundPublic,
       SupportInvalidCategoryPublic,
       SupportUnparseableMessagePublic,
@@ -2866,6 +2920,19 @@ function build() {
     ArtifactsInvalidConfigPublic.description ?? "",
   );
 
+  const LakehouseInvalidRow = LakehouseInvalidRowPublic.extend(internalFields).describe(
+    LakehouseInvalidRowPublic.description ?? "",
+  );
+  const LakehouseQueryRefused = LakehouseQueryRefusedPublic.extend(internalFields).describe(
+    LakehouseQueryRefusedPublic.description ?? "",
+  );
+  const LakehouseNotSynced = LakehouseNotSyncedPublic.extend(internalFields).describe(
+    LakehouseNotSyncedPublic.description ?? "",
+  );
+  const LakehouseInvalidConfig = LakehouseInvalidConfigPublic.extend(internalFields).describe(
+    LakehouseInvalidConfigPublic.description ?? "",
+  );
+
   const SupportNotFound = SupportNotFoundPublic.extend(internalFields).describe(
     SupportNotFoundPublic.description ?? "",
   );
@@ -3055,6 +3122,10 @@ function build() {
       ArtifactsInvalidName,
       ArtifactsNameTaken,
       ArtifactsInvalidConfig,
+      LakehouseInvalidRow,
+      LakehouseQueryRefused,
+      LakehouseNotSynced,
+      LakehouseInvalidConfig,
       SupportNotFound,
       SupportInvalidCategory,
       SupportUnparseableMessage,

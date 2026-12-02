@@ -1,0 +1,37 @@
+{
+  "name": "lakehouse",
+  "package": "@pithy-sh/lakehouse",
+  "requiredBindings": [],
+  "testBindings": [],
+  "peerCapabilities": ["secrets"],
+  "optionalCapabilities": [],
+  "secrets": [
+    {
+      "name": "RUNTIME_CF_API_TOKEN",
+      "origin": {
+        "kind": "helped",
+        "issuer": "cloudflare",
+        "needs": {
+          "cloudflare": ["basin-sql:read", "r2:read", "pipelines:send"]
+        },
+        "documentation": "https://developers.cloudflare.com/fundamentals/api/get-started/create-token/"
+      },
+      "rotation": {
+        "kind": "provider",
+        "issuer": "cloudflare",
+        "documentation": "https://developers.cloudflare.com/api/resources/user/subresources/tokens/methods/update/"
+      }
+    }
+  ],
+  "whenToEnable": "Your event and telemetry tables: page views, clicks, game events, request spans, ledger history. Append-only, high-volume, read by range and aggregate, which is the wrong shape for D1. Declare each table once as a Zod object, and one sync builds the Iceberg table, the stream and the sink behind it on Cloudflare Basin, in your own account. A Worker writes typed rows through a stream binding and reads typed queries through Basin SQL on `c.var`, and every query is refused before it is sent when Basin would refuse it. A stream's schema cannot change, so a changed Zod object becomes a new table version and reads union every version: no backfill, no downtime, nothing lost. Queries use the application's one runtime token, read through @pithy-sh/secrets, so the secrets capability is required.",
+  "scaffold": [
+    "Declare each table with `defineTable` from `@pithy-sh/basin/src/table/define`: one Zod object, a `namespace`, and the `timeField` reads are bounded on. Add a `tenantField` and every query must filter it.",
+    "Group them with `defineLakehouse({ name: \"analytics\", tables: [pageViews] })` from `@pithy-sh/lakehouse/src/index`, in a module of your Worker's own `src/`.",
+    "Ensure the secrets capability is provisioned (`pithy add secrets` then `pithy secrets provision`). Queries read the application's one runtime token through it, and lakehouse adds Basin SQL Read, R2 Read and Pipelines Send to that token: run `pithy token rotate runtime --env <env>` for an environment whose token predates lakehouse.",
+    "Sign in again with `pithy cloudflare connect`. A project composing lakehouse asks for the Basin scopes, and `pithy lakehouse sync` needs them.",
+    "Run `pithy lakehouse sync --env <env>`. It makes the bucket, turns on its catalog, builds each table's stream, sink and pipeline, writes each table's `LAKEHOUSE_<LAKEHOUSE>_<TABLE>` stream binding into this Worker's wrangler.jsonc, and records every version in lakehouse.lock.json at the project root. Commit the lockfile.",
+    "Pass the lakehouses and the lockfile to the capability: `lakehouse({ lakehouses: [analytics], lock })`, with `import lock from \"../../lakehouse.lock.json\" with { type: \"json\" }` and `\"resolveJsonModule\": true` in this Worker's tsconfig.json. Then deploy.",
+    "Write with `c.var.lakehouse.analytics.pageViews.insert(rows)`, and read with `c.var.lakehouse.analytics.pageViews.query()`. A row is queryable about two minutes after it is accepted."
+  ],
+  "configOptions": []
+}

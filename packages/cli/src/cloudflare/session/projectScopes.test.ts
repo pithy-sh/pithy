@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { SESSION_BASE_SCOPES } from "@pithy-sh/cloudflare/src/oauth/scopes";
 import { resolveTokenProfiles, type TokenProfile } from "@pithy-sh/cloudflare/src/tokens/profiles";
 import { defineCapability } from "@pithy-sh/core/src/capability/capability";
+import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
 import { media } from "@pithy-sh/media/src/capability";
 import { turnstile } from "@pithy-sh/turnstile/src/capability";
 import { describe, expect, test } from "vitest";
@@ -179,5 +180,37 @@ describe("turnstile joins the one runtime token (#731)", () => {
     const profiles = resolveTokenProfiles([media({}), turnstile({})]);
     expect(Object.keys(profiles).sort()).toEqual(["ci-system", "runtime"]);
     expect(profiles.runtime?.permissions).toEqual(["images:write", "stream:write", "analytics:read"]);
+  });
+});
+
+describe("the Basin scopes join a sign-in only where lakehouse is composed", () => {
+  const BASIN_SCOPES = ["r2-catalog-sql.read", "r2-catalog.write", "pipelines.send", "pipelines.write"];
+  const scopesFor = (capabilities: Parameters<typeof resolveTokenProfiles>[0]) =>
+    deriveSessionScopes({
+      environments: ["dev", "staging", "prod"],
+      profilesFor: () => resolveTokenProfiles(capabilities),
+      declaresDomain: () => false,
+      routesInbound: () => false,
+      override: () => undefined,
+    });
+
+  test("a project composing lakehouse asks for all four, so its session can mint what sync and the Worker need", () => {
+    const scopes = scopesFor([lakehouse({})]);
+    for (const scope of BASIN_SCOPES) expect(scopes, scope).toContain(scope);
+  });
+
+  test("a project that does not compose lakehouse asks for none of them", () => {
+    for (const capabilities of [[], [media({})], [turnstile({})]]) {
+      const scopes = scopesFor(capabilities);
+      for (const scope of BASIN_SCOPES) expect(scopes, scope).not.toContain(scope);
+    }
+  });
+
+  test("ci-system carries the write half and runtime the read half, each in the profile that mints it", () => {
+    const profiles = resolveTokenProfiles([lakehouse({})]);
+    expect(profiles["ci-system"]?.permissions).toEqual(
+      expect.arrayContaining(["basin-catalog:write", "pipelines:write", "pipelines:send", "r2:write"]),
+    );
+    expect(profiles.runtime?.permissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
   });
 });

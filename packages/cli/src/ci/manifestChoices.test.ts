@@ -60,6 +60,7 @@ const CONFIG_SCHEMAS: Record<string, { module: string; export: string } | { none
   email: { module: "@pithy-sh/email/src/capability", export: "EmailConfig" },
   artifacts: { module: "@pithy-sh/artifacts/src/config/config", export: "ArtifactsConfig" },
   i18n: { none: "Its options are the catalog and the default locale, typed as an interface, not a Zod object." },
+  lakehouse: { module: "@pithy-sh/lakehouse/src/config/config", export: "LakehouseConfig" },
   leaderboard: { module: "@pithy-sh/leaderboard/src/config/config", export: "LeaderboardConfig" },
   ledger: { module: "@pithy-sh/ledger/src/config/config", export: "LedgerConfig" },
   matchmaking: { module: "@pithy-sh/matchmaking/src/config/config", export: "MatchmakingConfig" },
