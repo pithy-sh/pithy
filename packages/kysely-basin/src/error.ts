@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * The error codes Basin SQL documents, with what each means.
+ * Basin SQL's error codes, named by what each means live.
  *
- * `80001` is the one worth retrying. The other two are the query's fault, and resending it changes
- * nothing.
+ * Cloudflare's docs give `40003` and `40004` the other way round. These names follow what Basin sends.
+ * `80001` is the one worth retrying. The others are the query's fault, and resending it changes nothing.
  */
 export const BASIN_SQL_ERROR_CODES = {
-  /** The SQL did not parse. */
-  syntax: "40003",
-  /** Basin understood the SQL and will not run it: an unsupported construct, an unknown column, a type mismatch. */
-  unsupported: "40004",
+  /** Basin's feature guard refused the query. Its message starts `invalid SQL:`. HTTP 400. */
+  featureGuard: "40003",
+  /** The parser or planner refused it: a syntax error, an unknown column or function, a placeholder, an unsupported plan. Its message starts `invalid query:`. HTTP 400. */
+  parserOrPlanner: "40004",
+  /** The table does not exist: `iceberg table not found`. HTTP 404. */
+  tableNotFound: "40010",
+  /** The namespace does not exist: `iceberg namespace not found`. HTTP 404. */
+  namespaceNotFound: "40014",
   /** Something failed at the edge. Retry. */
   edge: "80001",
 } as const;
@@ -68,7 +72,7 @@ function asCode(value: unknown): string | undefined {
   return typeof value === "string" && CODE.test(value) ? value : undefined;
 }
 
-/** The first `{ code, message }` Basin reported, looked for where a REST client is likely to have put it. */
+/** The first `{ code, message }` Basin reported, looked for where a client is likely to have put it. */
 function findReported(value: unknown, depth = 0): { code: string; message?: string } | undefined {
   if (!isRecord(value) || depth > 4) return undefined;
 
@@ -98,9 +102,10 @@ function describe(value: unknown): string {
 /**
  * Turn whatever an execute function threw into a {@link BasinSqlError}, keeping Basin's code.
  *
- * The response body Basin sends on failure is not documented, so the code is looked for in the places
- * a client is likely to leave it: a `code` property, a Cloudflare `errors` array, either under `body`,
- * or down the `cause` chain. When none is there, `code` stays unset rather than guessed.
+ * Basin's failure body is `{ success: false, result: null, errors: [{ code, message }], messages }`, and
+ * the code is read from its first error. The body may be what was thrown, or sit under `body` or down
+ * the `cause` chain; a `code` property on what was thrown counts too. When none is there, `code` stays
+ * unset rather than guessed.
  */
 export function toBasinSqlError(thrown: unknown, sql: string): BasinSqlError {
   if (thrown instanceof BasinSqlError) return thrown;

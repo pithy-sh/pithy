@@ -2,7 +2,41 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, it } from "vitest";
-import { BasinSqlError, toBasinSqlError } from "./error";
+import { BASIN_SQL_ERROR_CODES, BasinSqlError, toBasinSqlError } from "./error";
+
+/** Basin's failure bodies, as a live probe received them. */
+const failures = {
+  "40003": {
+    result: null,
+    success: false,
+    errors: [{ code: 40003, message: "invalid SQL: expected a single SQL statement, got 2 instead" }],
+    messages: ["[40003] invalid SQL: expected a single SQL statement, got 2 instead"],
+  },
+  "40004": {
+    result: null,
+    success: false,
+    errors: [{ code: 40004, message: "invalid query: FETCH clause is not supported yet" }],
+    messages: ["[40004] invalid query: FETCH clause is not supported yet"],
+  },
+  "40010": {
+    result: null,
+    success: false,
+    errors: [{ code: 40010, message: 'iceberg table not found "information_schema.tables"' }],
+    messages: ['[40010] iceberg table not found "information_schema.tables"'],
+  },
+} as const;
+
+describe("BASIN_SQL_ERROR_CODES", () => {
+  it("names each code by what it means live, which is the reverse of Basin's docs for 40003 and 40004", () => {
+    expect(BASIN_SQL_ERROR_CODES).toEqual({
+      featureGuard: "40003",
+      parserOrPlanner: "40004",
+      tableNotFound: "40010",
+      namespaceNotFound: "40014",
+      edge: "80001",
+    });
+  });
+});
 
 describe("BasinSqlError", () => {
   it("is a real Error with its own name", () => {
@@ -42,6 +76,16 @@ describe("toBasinSqlError", () => {
     expect(error.code).toBe(code);
     expect(error.sql).toBe(sql);
     expect(error.cause).toBe(thrown);
+  });
+
+  it.each(Object.entries(failures))("reads %s from errors[0].code of Basin's failure body", (code, body) => {
+    const error = toBasinSqlError(body, sql);
+    expect(error.code).toBe(code);
+    expect(error.message).toBe(`Basin SQL failed with ${code}: ${body.errors[0].message}`);
+  });
+
+  it.each(Object.entries(failures))("reads %s from a failure body a client threw beside its status", (code, body) => {
+    expect(toBasinSqlError({ status: code === "40010" ? 404 : 400, body }, sql).code).toBe(code);
   });
 
   it("leaves code unset when the failure carries none", () => {

@@ -61,6 +61,27 @@ describe("BasinDriver", () => {
     expect((failure as BasinSqlError).sql).toBe(`select "n" from "events"`);
   });
 
+  it("keeps Basin's code from its real failure body, thrown with the status as the README's execute does", async () => {
+    const body = {
+      result: null,
+      success: false,
+      errors: [{ code: 40010, message: 'iceberg table not found "default.events"' }],
+      messages: ['[40010] iceberg table not found "default.events"'],
+    };
+    const execute = async () => {
+      throw { status: 404, body };
+    };
+    const db = new Kysely<Database>({ dialect: new BasinDialect({ execute }) });
+    const failure = await db
+      .selectFrom("events")
+      .select("n")
+      .execute()
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(BasinSqlError);
+    expect((failure as BasinSqlError).code).toBe("40010");
+    expect((failure as BasinSqlError).message).toContain("iceberg table not found");
+  });
+
   it("refuses a transaction, which Basin SQL does not have", async () => {
     const { db } = stub();
     await expect(db.transaction().execute(async () => undefined)).rejects.toThrow(BasinSqlError);
