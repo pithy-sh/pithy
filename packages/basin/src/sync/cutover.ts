@@ -24,7 +24,7 @@ export interface CutoverProbe {
 export interface CutoverProbeOptions {
   readonly accountId: string;
   readonly bucket: string;
-  /** A token with Basin Pipelines Send, to send the marker, and Basin SQL Read, to see it land. */
+  /** A token with Pipelines Send, to send the marker, and Workers R2 SQL Read with Workers R2 Storage Read, to see it land. */
   readonly token: string;
   readonly fetch?: Fetch;
   /** A SQL client to look with, in place of one built from the account, bucket and token. */

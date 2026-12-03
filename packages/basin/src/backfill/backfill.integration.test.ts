@@ -18,7 +18,7 @@ import { EMPTY_MANIFEST, type VersionManifest } from "../versions/manifest";
 /**
  * Backfill against a real Basin account, into a table its sink is writing, then again after a schema change, into
  * a day its first version holds. It runs only when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the
- * token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read and Basin Pipelines Edit and Send. Every resource it makes is named
+ * token needs Workers R2 Storage Write, Workers R2 Data Catalog Write, Workers R2 SQL Read and Pipelines Write and Send. Every resource it makes is named
  * `pithy-global-basin-probe-*` (the bucket) or `pithy_global_basin_probe_*`, and every one is deleted at the
  * end, the bucket last, with any incomplete multipart upload a sink left aborted first.
  */

@@ -48,7 +48,7 @@ export const pageViews = defineTable({
 });
 ```
 
-Sync it from your deploy, with a token holding Basin Pipelines Edit and Send, Basin Catalog Edit and Basin SQL Read, on a bucket with Basin Catalog enabled. A schema change sends a marker row through the stream and reads it back, which is what Send and SQL Read are for:
+Sync it from your deploy, with a token holding Pipelines Write and Pipelines Send, Workers R2 Data Catalog Write, Workers R2 SQL Read and Workers R2 Storage Read, on a bucket with Basin Catalog enabled. A schema change sends a marker row through the stream and reads it back, which is what Send and SQL Read are for:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… \
@@ -111,7 +111,7 @@ export default {
 };
 ```
 
-Outside a Worker, pass `ingest: { token }` with a Basin Pipelines Send token instead, and `insert()` posts to the stream's HTTP endpoint.
+Outside a Worker, pass `ingest: { token }` with a Pipelines Send token instead, and `insert()` posts to the stream's HTTP endpoint.
 
 ### A batch over one request
 
@@ -389,7 +389,7 @@ const { deletedRows, versions: perVersion } = await deletes.erase("pageViews", {
 
 A value no version's column type can hold, such as a number for a column that is a string in every version, is refused before anything is sent, since it could never match. Each delete reaches every version of the table, retired ones too. A version that lacks a column the delete matches on is passed over, since every row there reads it as `NULL`. So is one where that column's type cannot hold the value, after a type change minted a new version, and one whose table a sink has not made yet. The report says what went from each version.
 
-The token needs Basin Catalog Edit and R2 Storage Edit: the catalog vends S3 credentials carrying the token's own R2 permissions, and the delete reads and writes the table's files with them.
+The token needs Workers R2 Data Catalog Write and Workers R2 Storage Write: the catalog vends S3 credentials carrying the token's own R2 permissions, and the delete reads and writes the table's files with them.
 
 #### How a delete runs
 
@@ -640,7 +640,7 @@ Any scheduler works the same way: a Workflow, a queue consumer, or a job outside
 - **The result** is `{ rowsWritten, rowsReplaced, bytesScanned, durationMs }`. `bytesScanned` is what the query cost.
 - **A failure says whether to retry.** `BasinError.retryable` is true, and the message says `retryable`, for Basin's `80001` or a 5xx after the SQL client's own retries, for no answer, and for a commit refused on every attempt. A query Basin or the guard refused, a row the target refuses and bad parameters are `final`: running the window again fails the same way.
 
-The write token needs Basin Catalog Edit and R2 Storage Edit; the query token, Basin SQL Read. In a Worker, the hysnappy alias above is what lets icebird load, as for a [delete](#in-a-worker). A Worker that only queries and inserts never loads icebird: `createBasin` does not import it, and only `createCatalogWriter` does.
+The write token needs Workers R2 Data Catalog Write and Workers R2 Storage Write; the query token, Workers R2 SQL Read and Workers R2 Storage Read. In a Worker, the hysnappy alias above is what lets icebird load, as for a [delete](#in-a-worker). A Worker that only queries and inserts never loads icebird: `createBasin` does not import it, and only `createCatalogWriter` does.
 
 Locally, pass `writer: emulator.writer` instead: [the local Basin](#a-local-basin) creates derived tables at `sync()` and replaces a window in one transaction.
 
@@ -760,7 +760,7 @@ const day = await basin.db
 - **A failure says what landed.** Days commit one at a time, so a failure partway names the days already committed, and a failed older-version commit or read names that version. A dry run that fails says nothing landed. On a keyed table rerun the whole batch; on an append, rerun only the days that did not land. `BasinError.retryable` is true for an edge failure, no answer, and a table that moved under every attempt.
 - **JSON in.** `rowFromJson(table, value)` from `src/backfill/backfill` turns the ISO timestamps of a row read from JSON, such as a line of an NDJSON export, into the `Date`s the Zod object takes.
 
-The write token needs Basin Catalog Edit and R2 Storage Edit, as for a [rollup](#i-a-daily-rollup-from-a-cron-trigger); the runtime's query token keeps R2 Read. `createBasin` never imports icebird; only `createCatalogWriter` does, and in a Worker it needs the hysnappy alias a [delete](#in-a-worker) needs.
+The write token needs Workers R2 Data Catalog Write and Workers R2 Storage Write, as for a [rollup](#i-a-daily-rollup-from-a-cron-trigger); the runtime's query token keeps Workers R2 Storage Read. `createBasin` never imports icebird; only `createCatalogWriter` does, and in a Worker it needs the hysnappy alias a [delete](#in-a-worker) needs.
 
 Locally, pass `writer: emulator.writer`: [the local Basin](#a-local-basin) stores each row's `__ingest_ts` as its own time, so a local read of a past window sees backfilled rows as Basin's does, and clears each day's written keys from older versions as Basin does. Like Basin, it refuses a version whose table no row has reached yet. Start it with `backfillMakesTables: true` and that backfill makes the table instead, which a local store seeded with history before any live row needs.
 
@@ -880,11 +880,11 @@ A query `kysely-basin` refuses before sending throws its `BasinSqlError`.
 
 ## Tests against a real account
 
-`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, reads a synced table with no rows yet as empty, retires the old write path, runs a row delete and a partition drop on the sink-fed table and checks the pipeline still writes after them, then deletes everything it made.
+`bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs Workers R2 Storage Write, Workers R2 Data Catalog Write, Workers R2 SQL Read, and Pipelines Write and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, reads a synced table with no rows yet as empty, retires the old write path, runs a row delete and a partition drop on the sink-fed table and checks the pipeline still writes after them, then deletes everything it made.
 
 `src/stable.integration.test.ts` needs the same token plus Workers Scripts Edit, since it deploys a throwaway Worker. It syncs a union table holding every field type a stable stream carries, inserts rows and reads them back typed, sends a bad value, a row missing a required field, a click without its variant's field and a bare row, and checks the pipeline keeps writing. It deploys a Worker with a stream binding to a stable table's stream and writes through it with `insert()`: the wrapped row lands and a bare row is dropped. Then it cuts a second table over to a new version while a writer keeps sending, checks the stream id held, and reads every row exactly once, with no marker row. It deletes the Worker with everything else it made.
 
-`src/materialize/materialize.integration.test.ts` needs only R2 Storage Edit, Basin Catalog Edit and Basin SQL Read. It syncs two derived tables, writes three days of rows into one through Basin Catalog, materializes their daily rollup into the other, runs one window twice and reads one row per grain, checks Basin SQL reads the catalog-created table and that a one-day query reads one day's file of three, then deletes the bucket.
+`src/materialize/materialize.integration.test.ts` needs only Workers R2 Storage Write, Workers R2 Data Catalog Write and Workers R2 SQL Read. It syncs two derived tables, writes three days of rows into one through Basin Catalog, materializes their daily rollup into the other, runs one window twice and reads one row per grain, checks Basin SQL reads the catalog-created table and that a one-day query reads one day's file of three, then deletes the bucket.
 
 `src/backfill/backfill.integration.test.ts` needs the same token as the live suite. It syncs a table, lets its sink make the table, backfills three past days while the pipeline keeps writing, reads one past day bounded on its time field and gets exactly its rows, reruns the backfill and reads one copy, checks rows sent after it still land and the pipeline has not failed, then syncs a schema change, lets the new version's sink make its table, cuts over and backfills the same day again with new values: a dry run reports the rows the first version would lose, and a plain read of the day returns one copy per key, the newest values. Then it deletes everything it made, aborting any incomplete multipart upload a sink left.
 

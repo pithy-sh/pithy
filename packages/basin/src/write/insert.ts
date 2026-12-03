@@ -20,7 +20,7 @@ export interface StreamBinding {
 export interface IngestOptions {
   /** A stream binding per table name, each pointing at the newest version's stream: a stable table's one stream. */
   readonly bindings?: Readonly<Record<string, StreamBinding>>;
-  /** A token with Basin Pipelines Send, for HTTP ingest. */
+  /** A token with Pipelines Send, for HTTP ingest. */
   readonly token?: string;
   readonly fetch?: Fetch;
 }

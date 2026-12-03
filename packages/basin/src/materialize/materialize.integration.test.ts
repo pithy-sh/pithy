@@ -18,8 +18,8 @@ import { defineMaterialization } from "./materialize";
 
 /**
  * The live suite for derived tables, against a real Basin account. It runs only when
- * `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the token needs R2 Storage Edit, Basin Catalog
- * Edit and Basin SQL Read. It makes no stream, sink or pipeline. Its bucket is named
+ * `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the token needs Workers R2 Storage Write, Workers R2
+ * Data Catalog Write and Workers R2 SQL Read. It makes no stream, sink or pipeline. Its bucket is named
  * `pithy-global-basin-probe-*` and its namespace `pithy_global_basin_probe_*`, and both are deleted at
  * the end, the bucket last.
  */

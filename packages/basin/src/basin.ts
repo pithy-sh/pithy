@@ -59,7 +59,7 @@ export interface BasinOptions<T extends readonly Table[]> {
   readonly tables: T;
   /** The version manifest `sync()` returned. */
   readonly versions: VersionManifest;
-  /** A SQL client, or what to build one from: account, bucket and a token with Basin SQL Read. */
+  /** A SQL client, or what to build one from: account, bucket and a token with Workers R2 SQL Read and Workers R2 Storage Read. */
   readonly sql: SqlClient | SqlClientOptions;
   /** Where `insert()` sends rows. */
   readonly ingest?: IngestOptions;

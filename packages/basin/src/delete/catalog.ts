@@ -17,8 +17,8 @@ export interface CatalogDeleterOptions extends CatalogClientOptions {
 
 /**
  * Deletes rows on Basin: copy-on-write through Basin Catalog's Iceberg REST endpoint, with the table's
- * files read and written on R2 through the credentials the catalog vends. The token needs Basin Catalog
- * Edit and R2 Storage Edit, since the vended credentials carry the token's own R2 permissions.
+ * files read and written on R2 through the credentials the catalog vends. The token needs Workers R2 Data
+ * Catalog Write and Workers R2 Storage Write, since the vended credentials carry the token's own R2 permissions.
  */
 export function createCatalogDeleter(options: CatalogDeleterOptions): RowDeleter {
   const catalog = basinIcebergCatalog(createCatalogClient(options), options.fetch);
