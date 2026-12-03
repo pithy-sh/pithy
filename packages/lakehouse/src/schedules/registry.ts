@@ -7,9 +7,10 @@ import { ForbiddenError } from "@pithy-sh/core/src/error/pithyError";
 import type { Kysely } from "kysely";
 import { type LakehouseAuditAction, LakehouseAuditActions, recordScheduleAction } from "../audit/actions";
 import type { SavedQueryRecord } from "../data/records";
-import { isOwner, ScheduleArguments, type ScheduleRecord } from "../data/schedule";
+import { isOwner, isSystemSchedule, ScheduleArguments, type ScheduleRecord } from "../data/schedule";
 import type { ScheduleStore } from "../data/scheduleStore";
 import type { SavedQueryStore } from "../data/store";
+import { namedSystemJob, SYSTEM_JOB_REFUSAL } from "../define/systemJobs";
 import {
   LakehouseInvalidScheduleError,
   LakehouseQueryNotFoundError,
@@ -80,7 +81,8 @@ function boundId(caller: QueryCaller): string {
  * The schedule registry. Every check lives here, so code in the Worker calling it with an agent principal is held to
  * exactly what an HTTP caller is. Creating and resuming take the saved query's power; pausing and deleting take the
  * power or being the owner. A schedule belongs to the organization it was created in, and a caller acting for another
- * gets the 404 a missing one gets.
+ * gets the 404 a missing one gets. A schedule declared in code is none of theirs: no caller creates one, and every
+ * read, pause, resume, delete and stats of one is the 404 a missing one gets.
  */
 export function createSchedules(options: SchedulesOptions): Schedules {
   const now = options.now ?? (() => new Date());
@@ -127,6 +129,7 @@ export function createSchedules(options: SchedulesOptions): Schedules {
     const schedule = await options.schedules.get(id);
     const missing = (why: string) => new LakehouseScheduleNotFoundError({ detail: `${id}: ${why}` });
     if (schedule === undefined) throw missing("no such schedule");
+    if (isSystemSchedule(schedule)) throw missing("declared in code, owned by the system");
     if (schedule.organizationId !== caller.organizationId) throw missing("in another organization");
     const record = await options.queries.get(schedule.queryName);
     const holds = record !== undefined && caller.roleAllows(record.power);
@@ -144,6 +147,13 @@ export function createSchedules(options: SchedulesOptions): Schedules {
 
   return {
     async create(input, caller) {
+      const named = namedSystemJob(input);
+      if (named !== undefined) {
+        throw new LakehouseInvalidScheduleError({
+          message: SYSTEM_JOB_REFUSAL,
+          detail: `${caller.principal.kind} ${caller.principal.id} asked to create a schedule naming ${named}`,
+        });
+      }
       const organizationId = organizationOf(caller, "create a schedule");
       const record = await options.queries.get(input.query);
       if (record === undefined || !(caller.roleAllows(record.power) || caller.roleAllows(options.authorPower))) {
@@ -185,6 +195,9 @@ export function createSchedules(options: SchedulesOptions): Schedules {
         pausedReason: null,
         pausedAt: null,
         nextWindowStart: first,
+        materialization: null,
+        systemJob: null,
+        lakehouse: null,
         createdAt: at,
         updatedAt: at,
       };

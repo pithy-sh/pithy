@@ -93,6 +93,14 @@ It is gated like `pithy seed --redo` ([`docs/CLI.md`](../CLI.md) §8.5): `dev` i
 
 Runs one materialization a lakehouse declares on `defineLakehouse({ materializations })`, by name: its query for the window its parameters name, then the rows written into its derived table, replacing what that window held, in one commit. A rerun of a window leaves one result. `--params` is validated by the materialization's Zod object before any store is opened or query sent: refused parameters exit 2 having run no query and written nothing. In `dev` the rows go into the local store; elsewhere the query runs on Basin SQL and the write commits through Basin Catalog, both with the CLI's credential. The derived table is created by `sync`, since it is one of the lakehouse's tables. A scheduler runs the same code by name.
 
+A materialization whose window is `allTenants` reads every tenant in one query when it names a system job, `systemJob` on `defineMaterialization`, that the Worker declares in `lakehouse({ systemJobs })`. Each job names the tables it reads and the tenants it covers. The run is held to every time bound, and its query reads across tenants only in the job's tables: any other tenant-guarded table it reads still takes `tenantId = ?`. A materialization naming a job the Worker does not declare is refused when the config loads, and an `allTenants` window with no job is refused before any query is sent, in `dev` and on Basin alike. Two Workers that compose one lakehouse with different jobs are refused, since the command would run under either.
+
+```sh
+$ pithy lakehouse materialize allTenantsPages --params '{"from":"2026-11-01","to":"2026-11-02"}' --env staging
+allTenantsPages: 1840 row(s) into analytics.pageViewsDaily, 0 replaced.
+Done.
+```
+
 ## What `delete` does
 
 Runs one of `@pithy-sh/basin`'s deletes on a table, in every version it has, retired ones included:
@@ -189,8 +197,8 @@ $ pithy lakehouse delete purge --table pageViews --tenant acme --env staging --d
 | Code | Exit | When |
 |---|---|---|
 | `core/precondition_failed` | 3 | No Worker composes a lakehouse. Run `pithy add lakehouse` and declare one with `defineLakehouse()` |
-| `validation/invalid_input` | 2 | Two Workers declare one lakehouse with different tables. For `backfill`: a file that cannot be read or holds a line that is not JSON, or a table no lakehouse declares, or two do without `--lakehouse` |
-| `lakehouse/invalid_config` | 1 | A lockfile that does not parse, a table that moved namespace, a materialization or table the lakehouse does not declare, or a delete the table cannot take, such as a `purge` of a table with no `tenantField`. For `backfill`: a table with no key without `--append`, a newest version that predates the Zod object, or, on Basin, one whose table the sink has not made yet |
+| `validation/invalid_input` | 2 | Two Workers declare one lakehouse with different tables or different system jobs, or schedule it with different `lakehouse({ schedules })`. For `backfill`: a file that cannot be read or holds a line that is not JSON, or a table no lakehouse declares, or two do without `--lakehouse` |
+| `lakehouse/invalid_config` | 1 | A lockfile that does not parse, a table that moved namespace, a materialization or table the lakehouse does not declare, a system job naming a table its lakehouse does not declare, a materialization naming a job the Worker does not or reading a table its job does not name, an `allTenants` window with no declared job, or a delete the table cannot take, such as a `purge` of a table with no `tenantField`. For `backfill`: a table with no key without `--append`, a newest version that predates the Zod object, or, on Basin, one whose table the sink has not made yet |
 | `lakehouse/invalid_row` | 2 | `backfill`: a row the table's Zod object refuses, or one newer than now less `maxLateness`. Nothing was written |
 | `lakehouse/not_synced` | 3 | `backfill` into an environment `sync` has not reached |
 | `core/upstream_failed` | 4 | Basin refused or failed a call. The `fix` line names the sign-in when the session lacks the Basin scopes |

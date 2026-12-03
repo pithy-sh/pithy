@@ -873,6 +873,40 @@ describe("system jobs", () => {
       }),
     ).toThrow(/systemJobs is refused/);
   });
+
+  it("relaxes only the tables a job names, and holds every other table to tenantId = ?", async () => {
+    const stand = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const { db } = createBasin({
+      tables: [pageViews, sessions],
+      versions: manifest,
+      sql: stand.client,
+      systemJobs: { "daily-rollup": { tables: ["pageViews"], tenants: "all" } },
+    });
+    stand.land("page_views__11111111", [view("acme", "/", "10:00"), view("globex", "/pricing", "11:00")]);
+    expect(await views(db).$systemJob("daily-rollup").execute()).toHaveLength(2);
+    const sessionsRead = db
+      .selectFrom("sessions")
+      .select("sessionId")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .$systemJob("daily-rollup");
+    const refusal = await sessionsRead.execute().catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(BasinSqlError);
+    expect((refusal as BasinSqlError).missing).toEqual(["tenant"]);
+    expect((refusal as BasinSqlError).message).toContain("system job daily-rollup does not cover sessions");
+    expect(stand.queries).toHaveLength(1);
+  });
+
+  it("refuses a job naming a table this Basin does not hold", () => {
+    expect(() =>
+      createBasin({
+        tables: [pageViews],
+        versions: manifest,
+        sql: { query: async () => never() },
+        systemJobs: { "daily-rollup": { tables: ["sessions"], tenants: "all" } },
+      }),
+    ).toThrow(/daily-rollup names sessions, which this Basin does not hold/);
+  });
 });
 
 describe("createBasin backfill", () => {

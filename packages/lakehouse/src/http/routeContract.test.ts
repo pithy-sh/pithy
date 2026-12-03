@@ -4,6 +4,7 @@
 import { pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing/exampleTables";
 import type { PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
 import { pathParams, uncoveredParamRoutes } from "@pithy-sh/core/src/http/routeContract";
+import { appTools } from "@pithy-sh/core/src/mcp/tools";
 import {
   addressedParameters,
   openApiDocument,
@@ -96,5 +97,22 @@ describe("route contract: every route is described for the OpenAPI contract", ()
     })(app);
     expect(app.routes.some((route) => route.path.includes("/schedules"))).toBe(false);
     expect(savedQueryRouteTable("/lakehouse").some((route) => route.path.includes("/schedules"))).toBe(false);
+  });
+});
+
+describe("agent tools: none can create or name a system job", () => {
+  test("every tool's input names no system job, and every body a tool sends, and the query in it, refuses a key it does not declare", () => {
+    const tools = appTools([{ tag: "lakehouse", routes: composed().routes }]);
+    expect(tools.map((tool) => tool.operation)).toEqual(
+      expect.arrayContaining(["schedules.create", "schedules.get", "schedules.list", "queries.save"]),
+    );
+    for (const tool of tools) {
+      expect(JSON.stringify(tool.inputSchema), tool.name).not.toMatch(/systemJob/i);
+      const body = (tool.inputSchema as { properties?: { body?: Record<string, unknown> } }).properties?.body;
+      if (body === undefined) continue;
+      expect(body.additionalProperties, tool.name).toBe(false);
+      const query = (body.properties as Record<string, Record<string, unknown>> | undefined)?.query;
+      if (query?.properties !== undefined) expect(query.additionalProperties, `${tool.name} query`).toBe(false);
+    }
   });
 });

@@ -17,6 +17,7 @@ import { lakehouseDatabase } from "../data/tables";
 import { defineLakehouse } from "../define/lakehouse";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { queryRuns } from "../queries/runLog";
 import { createLakehouse } from "../runtime/createLakehouse";
 import { sqliteD1 } from "../testing/d1";
@@ -87,6 +88,7 @@ beforeEach(async () => {
   const connection = new DatabaseSync(":memory:");
   const d1 = sqliteD1(connection);
   await lakehouse_0001_init.up(lakehouseDatabase(d1) as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(lakehouseDatabase(d1) as unknown as Kysely<unknown>);
   const runs: unknown[] = [];
   const events: AuditEventInput[] = [];
   const powers: string[] = [];
@@ -292,5 +294,27 @@ describe("the saved-query routes", () => {
     })(anonymous);
     const response = await anonymous.request("/lakehouse/queries/top-pages/run", { method: "POST", body: "{" });
     expect(response.status).toBe(401);
+  });
+});
+
+describe("no saved-query route names a system job", () => {
+  test("saving, changing, running and both ad-hoc routes refuse a body naming one, and nothing is sent or stored", async () => {
+    world.powers.push("analytics:author");
+    const job = { systemJob: "daily-rollup" };
+    expect((await post("/lakehouse/queries", { ...save, ...job })).status).toBe(400);
+    expect((await post("/lakehouse/queries", { ...save, query: { ...save.query, ...job } })).status).toBe(400);
+    expect((await post("/lakehouse/queries", save)).status).toBe(201);
+    const { name: _name, ...fields } = save;
+    expect((await send("/lakehouse/queries/top-pages", "PUT", { ...fields, ...job })).status).toBe(400);
+    expect((await post("/lakehouse/queries/top-pages/run", { arguments: window, ...job })).status).toBe(400);
+    const adHoc = { query: save.query, parameters: save.parameters, arguments: window };
+    for (const path of ["/lakehouse/adhoc/run", "/lakehouse/adhoc/estimate"]) {
+      expect((await post(path, { ...adHoc, ...job })).status, path).toBe(400);
+      expect((await post(path, { ...adHoc, query: { ...save.query, ...job } })).status, path).toBe(400);
+    }
+    expect(world.sql).toEqual([]);
+    expect(world.runs).toEqual([]);
+    const stored = (await (await get("/lakehouse/queries/top-pages")).json()) as { query: object };
+    expect(JSON.stringify(stored)).not.toContain("systemJob");
   });
 });

@@ -9,6 +9,7 @@ import type { Table } from "@pithy-sh/basin/src/table/define";
 import { type InsertResult, insertRows, type StreamBinding } from "@pithy-sh/basin/src/write/insert";
 import type { Compilable, CompiledQuery, Kysely, SelectQueryBuilder } from "kysely";
 import { type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
+import { basinSystemJobs } from "../define/systemJobs";
 import { LakehouseNotSyncedError, syncAction } from "../error/errors";
 import { shielded, translated } from "../error/wrap";
 import { type LakehouseLock, type Lockfile, lockEntry, streamTakes } from "../lock/lockfile";
@@ -159,6 +160,7 @@ export function createLakehouse<const T extends readonly Table[]>(
       versions: entry.versions,
       sql: lazyClient,
       ingest: { bindings },
+      systemJobs: basinSystemJobs(definition),
       ...(options.onQuery === undefined ? {} : { onQuery: options.onQuery }),
       ...(options.now === undefined ? {} : { now: options.now }),
     });

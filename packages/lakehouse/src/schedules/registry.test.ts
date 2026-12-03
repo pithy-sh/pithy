@@ -194,3 +194,41 @@ describe("pausing, resuming and deleting", () => {
     expect(await registry.list(stranger)).toEqual([]);
   });
 });
+
+describe("a schedule declared in code", () => {
+  const owner = scheduleCaller(["analytics:read", "analytics:author"]);
+
+  test("cannot be created by any caller: input naming a system job is refused, and nothing is written", async () => {
+    for (const named of [{ systemJob: "daily-rollup" }, { systemJobs: { "daily-rollup": {} } }]) {
+      expect(await code(() => registry.create({ ...input, ...named } as CreateScheduleInput, owner))).toBe(
+        "lakehouse/invalid_schedule",
+      );
+    }
+    expect(await schedules.list("org-1")).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test("is none of a caller's: list leaves it out, and every read and act on it is the 404", async () => {
+    const created = await registry.create(input, owner);
+    const system = {
+      ...created,
+      id: "0b6f7c1e-5f0e-4c8e-9a51-1c2f3a4b5cff",
+      ownerKind: "system" as const,
+      ownerId: "system",
+      materialization: "allTenantsPages",
+      systemJob: "daily-rollup",
+    };
+    await schedules.putSystem(system);
+    expect((await registry.list(owner)).map((each) => each.id)).toEqual([created.id]);
+    for (const act of [
+      () => registry.get(system.id, owner),
+      () => registry.pause(system.id, owner),
+      () => registry.resume(system.id, owner),
+      () => registry.remove(system.id, owner),
+      () => registry.stats(system.id, {}, owner),
+    ]) {
+      expect(await code(act)).toBe("lakehouse/schedule_not_found");
+    }
+    expect(await schedules.get(system.id)).toEqual(system);
+  });
+});

@@ -172,7 +172,8 @@ function isClient(value: SqlClient | SqlClientOptions): value is SqlClient {
  */
 export function createBasin<const T extends readonly Table[]>(options: BasinOptions<T>): Basin<T> {
   const targets = readTargets(options.tables, options.versions);
-  const jobs = new SystemJobs(parseSystemJobs(options.systemJobs));
+  const jobsDeclared = parseSystemJobs(options.systemJobs);
+  const jobs = new SystemJobs(jobsDeclared);
   const client = isClient(options.sql) ? options.sql : createSqlClient(options.sql);
   const missing = new MissingTables();
   const results = new WeakMap<QueryId, SqlResult>();
@@ -181,6 +182,17 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
     [...targets.values()].flatMap((target) => target.versions.map((version) => version.tableName)),
   );
 
+  const held = new Set(options.tables.map((table) => table.name));
+  for (const [name, job] of Object.entries(jobsDeclared)) {
+    const missingTable = job.tables?.find((table) => !held.has(table));
+    if (missingTable !== undefined) {
+      throw new BasinError(
+        "refused",
+        `systemJobs is refused at ${name}: ${name} names ${missingTable}, which this Basin does not hold. Name one of ${[...held].join(", ")}.`,
+      );
+    }
+  }
+  const owners = Object.fromEntries([...targets.values()].map((target) => [target.key, target.table.name]));
   const guarded = Object.fromEntries(
     [...targets.values()]
       .filter((target) => target.table.tenantColumn !== undefined)
@@ -221,7 +233,7 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
     plugins: [
       jobs.reader,
       new CamelCasePlugin({ maintainNestedObjectKeys: true }),
-      ...(Object.keys(guarded).length === 0 ? [] : [jobs.guard(guarded)]),
+      ...(Object.keys(guarded).length === 0 ? [] : [jobs.guard(guarded, owners)]),
       ...(options.plugins ?? []),
       new ResultTypesPlugin({ targets, results: resultTypes }),
       union,

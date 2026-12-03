@@ -11,12 +11,16 @@ import { pithyErrorHandler } from "@pithy-sh/core/src/error/http";
 import { noopLogger } from "@pithy-sh/core/src/logger/logger";
 import { Hono } from "hono";
 import { beforeEach, describe, expect, test } from "vitest";
-import { SavedQueriesConfig } from "../config/config";
+import { SavedQueriesConfig, SystemSchedulesConfig } from "../config/config";
+import { scheduleStore } from "../data/scheduleStore";
+import { type D1Binding, lakehouseDatabase } from "../data/tables";
 import { defineLakehouse } from "../define/lakehouse";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
 import { queryRuns } from "../queries/runLog";
 import { createLakehouse } from "../runtime/createLakehouse";
+import { reconcileSystemSchedules, resolveSystemSchedules, systemScheduleId } from "../schedules/system";
 import { scheduleDatabase } from "../testing/schedules";
+import { servedRollupLakehouse } from "../testing/systemJobs";
 import { DeletedSchedule, ScheduleList, ScheduleStatsView, ScheduleView } from "./responses";
 import { registerSavedQueryRoutes } from "./routes";
 
@@ -209,5 +213,44 @@ describe("reading, pausing, resuming and deleting", () => {
       rowsWritten: 9,
     });
     expect(world.sql.at(-1)).toContain(`"schedule_id" = '${schedule.id}'`);
+  });
+});
+
+describe("no schedule route creates, changes or names a system job", () => {
+  test("creating a schedule that names a system job is refused, and nothing is created", async () => {
+    for (const named of [{ systemJob: "daily-rollup" }, { systemJobs: {} }, { materialization: "allTenantsPages" }]) {
+      const response = await send("POST", "/lakehouse/schedules", { ...create, ...named });
+      expect(response.status, JSON.stringify(named)).toBe(400);
+    }
+    const list = ScheduleList.parse(await (await send("GET", "/lakehouse/schedules")).json());
+    expect(list.schedules).toEqual([]);
+    expect(world.events).toEqual([]);
+  });
+
+  test("a schedule declared in code is never listed, read, paused, resumed, deleted or counted over a route", async () => {
+    const store = scheduleStore(lakehouseDatabase(world.env.DB as D1Binding));
+    const mine = await created();
+    const [system] = resolveSystemSchedules(
+      SystemSchedulesConfig.parse({
+        "daily-pages": { materialization: "allTenantsPages", cadence: { every: "daily" } },
+      }),
+      servedRollupLakehouse,
+    );
+    await reconcileSystemSchedules(store, [system as NonNullable<typeof system>], new Date());
+    const id = await systemScheduleId("analytics", "daily-pages");
+    const list = ScheduleList.parse(await (await send("GET", "/lakehouse/schedules")).json());
+    expect(list.schedules.map((each) => each.id)).toEqual([mine.id]);
+    for (const [method, path] of [
+      ["GET", `/lakehouse/schedules/${id}`],
+      ["POST", `/lakehouse/schedules/${id}/pause`],
+      ["POST", `/lakehouse/schedules/${id}/resume`],
+      ["DELETE", `/lakehouse/schedules/${id}`],
+      ["GET", `/lakehouse/schedules/${id}/stats`],
+    ] as const) {
+      const response = await send(method, path, method === "POST" ? {} : undefined);
+      expect(response.status, `${method} ${path}`).toBe(404);
+      expect(await codeOf(response)).toBe("lakehouse/schedule_not_found");
+    }
+    expect(await store.get(id)).toMatchObject({ ownerKind: "system", status: "active" });
   });
 });

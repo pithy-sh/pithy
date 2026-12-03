@@ -18,6 +18,7 @@ import { lakehouseDatabase } from "../data/tables";
 import { defineLakehouse } from "../define/lakehouse";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { createLakehouse } from "../runtime/createLakehouse";
 import { sqliteD1 } from "../testing/d1";
 import { ParameterDeclarations } from "./declarations";
@@ -138,6 +139,7 @@ describe.skipIf(!live)("live saved queries", () => {
     const connection = new DatabaseSync(":memory:");
     const d1 = lakehouseDatabase(sqliteD1(connection));
     await lakehouse_0001_init.up(d1 as unknown as Kysely<unknown>);
+    await lakehouse_0002_system_schedules.up(d1 as unknown as Kysely<unknown>);
     const events: AuditEventInput[] = [];
     const registry = createSavedQueries({
       store: savedQueryStore(d1),

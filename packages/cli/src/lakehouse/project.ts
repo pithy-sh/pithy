@@ -5,6 +5,7 @@ import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { commandName } from "@pithy-sh/core/src/cli/command";
 import { PreconditionFailedError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { capabilityLoadError } from "../capabilities/loadFailure";
+import { resolveWorkersFor } from "../project/composeFor";
 import { kitImport } from "../project/kitResolve";
 import type { ResolvedWorker } from "../project/workerScope";
 
@@ -68,15 +69,48 @@ function isLakehouse(capability: Capability): capability is LakehouseCapability 
   return capability.name === "lakehouse" && "lakehouseConfig" in capability;
 }
 
+/** The schedules a Worker's tick writes and runs for the lakehouse it schedules, as one comparable string. */
+function scheduleDeclarations(capability: LakehouseCapability): string {
+  return JSON.stringify(
+    (capability.lakehouseSchedules?.systemSchedules ?? []).map((schedule) => ({
+      name: schedule.name,
+      materialization: schedule.declared.materialization.name,
+      into: schedule.declared.into.name,
+      cadence: schedule.cadence,
+      offsetMinutes: schedule.offsetMinutes,
+      window: schedule.window,
+      arguments: schedule.arguments,
+    })),
+  );
+}
+
 /**
  * Every lakehouse composed in the project, by name, with the Workers that compose it. Two Workers naming one lakehouse
  * share it, as two Workers binding one `DB` share a database, so they must declare the same tables: a lakehouse
- * declared differently by two Workers is refused rather than synced as whichever came first.
+ * declared differently by two Workers is refused rather than synced as whichever came first, and so is one two
+ * Workers give different system jobs, since a materialization from the CLI runs under the first Worker's. Two Workers
+ * whose ticks both schedule one lakehouse must declare the same `lakehouse({ schedules })`, since a system schedule's
+ * row is its lakehouse and its name, and each tick rewrites the rows of its lakehouse to its own declaration and runs
+ * only the schedules it declares. Ticks scheduling different lakehouses write different rows, whatever they name them.
  */
 export function composedLakehouses(workers: readonly ResolvedWorker[]): Map<string, ComposedLakehouse> {
   const found = new Map<string, ComposedLakehouse>();
+  const ticking = new Map<string, { worker: ResolvedWorker; declared: string }>();
   for (const worker of workers) {
     for (const capability of worker.capabilities.filter(isLakehouse)) {
+      const scheduled = capability.lakehouseSchedules?.definition.name;
+      if (scheduled !== undefined) {
+        const declared = scheduleDeclarations(capability);
+        const seen = ticking.get(scheduled);
+        if (seen === undefined) ticking.set(scheduled, { worker, declared });
+        else if (seen.declared !== declared) {
+          throw new ValidationError({
+            message: `${seen.worker.name} and ${worker.name} run the ${scheduled} lakehouse's schedules with different lakehouse({ schedules }).`,
+            action:
+              "Declare lakehouse({ schedules }) once, in a module every Worker that composes saved queries on it imports.",
+          });
+        }
+      }
       for (const definition of capability.lakehouseConfig.lakehouses) {
         const seen = found.get(definition.name);
         if (seen === undefined) {
@@ -90,11 +124,34 @@ export function composedLakehouses(workers: readonly ResolvedWorker[]): Map<stri
             action: "Declare the lakehouse once, in a module both Workers import.",
           });
         }
+        if (JSON.stringify(seen.definition.systemJobs ?? {}) !== JSON.stringify(definition.systemJobs ?? {})) {
+          throw new ValidationError({
+            message: `${seen.workers[0]?.name} and ${worker.name} declare the ${definition.name} lakehouse with different system jobs.`,
+            action: "Declare lakehouse({ systemJobs }) once, in a module both Workers import.",
+          });
+        }
         found.set(definition.name, { definition: seen.definition, workers: [...seen.workers, worker] });
       }
     }
   }
   return found;
+}
+
+/**
+ * Refuse a deploy whose Workers compose one lakehouse in ways `composedLakehouses` refuses: different tables, different
+ * system jobs, or ticks declaring different `lakehouse({ schedules })`. Two deployed ticks with different schedules
+ * rewrite the shared rows to their own cadence on every tick and skip the windows between. A project whose Workers
+ * cannot be resolved is left to the deploy's other checks, as the route-table check leaves it.
+ */
+export async function assertLakehousesDeployable(
+  projectDir: string,
+  environment: string,
+  resolve: (projectDir: string) => Promise<readonly ResolvedWorker[]> = (dir) =>
+    resolveWorkersFor(environment, { projectDir: dir }),
+): Promise<void> {
+  const workers = await resolve(projectDir).catch(() => null);
+  if (workers === null) return;
+  composedLakehouses(workers);
 }
 
 /**

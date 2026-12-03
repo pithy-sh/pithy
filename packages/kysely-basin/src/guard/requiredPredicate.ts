@@ -48,11 +48,18 @@ export interface GuardedTable {
 /**
  * How one query may filter a guarded table's tenant column other than with `= ?`. Time bounds are never
  * relaxed. `any` takes no tenant filter at all. `list` takes `tenant IN (…)` with 1 to `maxValues` values,
- * or `tenant = ?`. `name` is what a refusal calls it.
+ * or `tenant = ?`. `name` is what a refusal calls it. `tables`, when given, holds the guarded tables it
+ * covers, keyed as `RequiredPredicateOptions.tables` keys them: every other guarded table in the query is
+ * held to `tenant = ?` as in a query with no relaxation. Without it, it covers every guarded table.
  */
 export type TenantRelaxation =
-  | { readonly tenants: "any"; readonly name: string }
-  | { readonly tenants: "list"; readonly maxValues: number; readonly name: string };
+  | { readonly tenants: "any"; readonly name: string; readonly tables?: readonly string[] }
+  | {
+      readonly tenants: "list";
+      readonly maxValues: number;
+      readonly name: string;
+      readonly tables?: readonly string[];
+    };
 
 /** How a {@link RequiredPredicatePlugin} is configured. */
 export interface RequiredPredicateOptions {
@@ -189,6 +196,7 @@ function missingMessage(
   tenant: TenantFinding,
   relaxation: TenantRelaxation | undefined,
   hint: string | undefined,
+  uncovered: TenantRelaxation | undefined,
 ): string {
   const tenantGap =
     relaxation?.tenants === "list"
@@ -208,7 +216,15 @@ function missingMessage(
         : ` Its ${guard.tenantColumn} IN (…) list holds ${tenant.size} values, over the ${relaxation.maxValues} ${relaxation.name} allows.`;
   const rule =
     relaxation === undefined
-      ? `Every reference to ${guard.key} must filter ${guard.tenantColumn} = ? and bound ${guard.timeColumn} from below and above.${missing.includes("tenant") && hint !== undefined ? ` ${hint}` : ""}`
+      ? `Every reference to ${guard.key} must filter ${guard.tenantColumn} = ? and bound ${guard.timeColumn} from below and above.${
+          !missing.includes("tenant")
+            ? ""
+            : uncovered !== undefined
+              ? ` The query's ${uncovered.name} does not cover ${guard.key}.`
+              : hint !== undefined
+                ? ` ${hint}`
+                : ""
+        }`
       : relaxation.tenants === "list"
         ? `Under ${relaxation.name}, every reference to ${guard.key} must filter ${guard.tenantColumn} IN (…) with 1 to ${relaxation.maxValues} values, or ${guard.tenantColumn} = ?, and bound ${guard.timeColumn} from below and above.`
         : `Under ${relaxation.name}, every reference to ${guard.key} must still bound ${guard.timeColumn} from below and above.`;
@@ -268,7 +284,7 @@ function listSize(node: OperationNode): number | undefined {
  *
  * A query the caller trusts can run under a {@link TenantRelaxation}, which `relaxation` returns for its
  * query id: `any` drops the tenant filter, and `list` takes `tenant IN (…)` with 1 to `maxValues` values,
- * each a value. Either covers the whole query and nothing else; Kysely runs plugins on a subquery as it is
+ * each a value. Either covers the whole query and nothing else, and only the guarded tables its `tables` names when it names any; Kysely runs plugins on a subquery as it is
  * embedded, under that subquery's own id. Time bounds and the raw-SQL refusal hold under both.
  *
  * It protects tenant isolation and the scan bill. A refusal is a {@link BasinSqlError} naming the
@@ -397,10 +413,14 @@ export class RequiredPredicatePlugin implements KyselyPlugin {
 
     const where = conjuncts(statement.where);
     for (const item of items) {
+      const covered =
+        relaxation === undefined || relaxation.tables === undefined || relaxation.tables.includes(item.guard.key);
+      const applied = covered ? relaxation : undefined;
+      const uncovered = covered ? undefined : relaxation;
       for (const scope of item.scopes) {
-        const { missing, tenant } = this.missingFor(item, [...where, ...scope], sources.length === 1, relaxation);
+        const { missing, tenant } = this.missingFor(item, [...where, ...scope], sources.length === 1, applied);
         if (missing.length > 0) {
-          throw new BasinSqlError(missingMessage(item.guard, missing, tenant, relaxation, this.#hint), {
+          throw new BasinSqlError(missingMessage(item.guard, missing, tenant, applied, this.#hint, uncovered), {
             table: item.guard.key,
             missing,
           });

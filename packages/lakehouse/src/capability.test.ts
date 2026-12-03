@@ -31,6 +31,7 @@ import { queryRuns } from "./queries/runLog";
 import { createLakehouse } from "./runtime/createLakehouse";
 import { lakehouseSecretsRegistry } from "./secret/registry";
 import { sqliteD1 } from "./testing/d1";
+import { ROLLUP_JOB, rollupLakehouse } from "./testing/systemJobs";
 import { PACKAGE_VERSION } from "./version.generated";
 
 afterEach(() => {
@@ -218,6 +219,70 @@ describe("c.var.lakehouse through createBackend", () => {
   });
 });
 
+describe("lakehouse({ systemJobs })", () => {
+  const systemJobs = { "daily-rollup": { tables: ["pageViews"], tenants: "all" as const } };
+  const crossTenant = (c: { var: { lakehouse: Record<string, unknown> } }, job: string) =>
+    (c.var.lakehouse.analytics as { db: Kysely<never> }).db
+      .selectFrom("pageViews" as never)
+      .select("page" as never)
+      .where("occurredAt" as never, ">=", new Date("2026-11-01T00:00:00Z") as never)
+      .where("occurredAt" as never, "<", new Date("2026-11-02T00:00:00Z") as never)
+      .$systemJob(job)
+      .execute();
+
+  test("hands each served lakehouse its jobs, and the Basin behind c.var reads across tenants under one", async () => {
+    stubSecrets(lakehouseSecretsRegistry, { [RUNTIME_TOKEN_SECRET]: "runtime-token" });
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      sent.push(String((JSON.parse(String(init.body)) as { query: string }).query));
+      return Response.json({
+        ...querySuccess,
+        result: {
+          ...querySuccess.result,
+          schema: [{ name: "page", descriptor: { type: { name: "string" }, nullable: false } }],
+          rows: [{ page: "/" }],
+        },
+      });
+    });
+    const capability = lakehouse({ lakehouses: [analytics], lock, systemJobs });
+    expect(capability.lakehouseConfig.lakehouses[0]?.systemJobs).toEqual({
+      "daily-rollup": { tables: ["pageViews"], tenants: "all" },
+    });
+    const app = createBackend({ capabilities: [secretsStandIn, capability] });
+    app.get("/all", async (c) => c.json(await crossTenant(c as never, "daily-rollup")));
+    app.get("/undeclared", async (c) => c.json(await crossTenant(c as never, "everything")));
+    expect(await (await app.request("/all", {}, { ENVIRONMENT: "prod" })).json()).toEqual([{ page: "/" }]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toContain('"tenant_id" =');
+    const refused = await app.request("/undeclared", {}, { ENVIRONMENT: "prod" });
+    expect(JSON.stringify(await refused.json())).toContain("lakehouse/query_refused");
+    expect(sent).toHaveLength(1);
+  });
+
+  test("without jobs, a cross-tenant read is refused before anything is sent", async () => {
+    const sent: unknown[] = [];
+    vi.stubGlobal("fetch", async (url: string) => {
+      sent.push(url);
+      return Response.json({});
+    });
+    const app = createBackend({ capabilities: [secretsStandIn, lakehouse({ lakehouses: [analytics], lock })] });
+    app.get("/all", async (c) => c.json(await crossTenant(c as never, "daily-rollup")));
+    const response = await app.request("/all", {}, { ENVIRONMENT: "prod" });
+    expect(JSON.stringify(await response.json())).toContain("lakehouse/query_refused");
+    expect(sent).toEqual([]);
+  });
+
+  test("refuses at config time a job naming a table its lakehouse does not declare", () => {
+    expect(() =>
+      lakehouse({
+        lakehouses: [analytics],
+        lock,
+        systemJobs: { "daily-rollup": { tables: ["visits"], tenants: "all" } },
+      }),
+    ).toThrow(/visits/);
+  });
+});
+
 describe("schedules: true", () => {
   test("a lakehouse that schedules widens the runtime token with Basin Catalog Write and R2 Write", () => {
     const scheduling = defineLakehouse({ name: "analytics", tables: [pageViews], schedules: true });
@@ -265,7 +330,7 @@ describe("lakehouse({ queries })", () => {
     expect(capability.powers).toEqual(["analytics:author"]);
     const app = capability.databases?.app;
     expect(app?.migrationOrder).toBe(LAKEHOUSE_MIGRATION_ORDER);
-    expect(Object.keys(app?.migrations ?? {})).toEqual(["0001_init"]);
+    expect(Object.keys(app?.migrations ?? {})).toEqual(["0001_init", "0002_system_schedules"]);
     expect(Object.keys(app?.tables ?? {})).toEqual([
       "pithyLakehouseSavedQueries",
       "pithyLakehouseSchedules",
@@ -321,12 +386,42 @@ describe("lakehouse({ queries })", () => {
         "DELETE /lakehouse/schedules/:id",
       ]),
     );
-    expect(capability.lakehouseSchedules?.definition).toBe(scheduling);
+    expect(capability.lakehouseSchedules?.definition.tables).toBe(scheduling.tables);
     expect(capability.lakehouseSchedules?.standing()).toBeUndefined();
     const standing = async () => ({ state: "refused" as const, reason: "not_member" as const });
     const org = Object.assign(tenancy(["analytics:author"]), { memberStanding: standing });
     capability.compose?.({ capabilities: [capability, org] } as never);
     expect(capability.lakehouseSchedules?.standing()).toBe(standing);
+  });
+
+  test("hands a run the schedules declared in code, each resolved against the saved-query lakehouse", () => {
+    const capability = lakehouse({
+      lakehouses: [rollupLakehouse],
+      lock,
+      queries,
+      systemJobs: { [ROLLUP_JOB]: { tables: ["pageViews"], tenants: "all" } },
+      schedules: {
+        "daily-pages-all": { materialization: "allTenantsPages", cadence: { every: "daily", at: "02:15" } },
+      },
+    });
+    expect(capability.lakehouseSchedules?.systemSchedules).toEqual([
+      expect.objectContaining({ name: "daily-pages-all", systemJob: ROLLUP_JOB, offsetMinutes: 135 }),
+    ]);
+  });
+
+  test("refuses a schedule declared in code without saved queries, or whose materialization's job is undeclared", () => {
+    const schedules = {
+      "daily-pages-all": { materialization: "allTenantsPages", cadence: { every: "daily" as const } },
+    };
+    expect(() =>
+      lakehouse({
+        lakehouses: [rollupLakehouse],
+        lock,
+        systemJobs: { [ROLLUP_JOB]: { tables: ["pageViews"], tenants: "all" } },
+        schedules,
+      }),
+    ).toThrow(/saved queries are off/);
+    expect(() => lakehouse({ lakehouses: [rollupLakehouse], lock, queries, schedules })).toThrow(/daily-rollup/);
   });
 
   test("refuses a queries lakehouse this Worker does not declare, or one with no run log", () => {

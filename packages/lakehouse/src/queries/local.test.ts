@@ -15,6 +15,7 @@ import { lakehouseDatabase } from "../data/tables";
 import { defineLakehouse } from "../define/lakehouse";
 import { type LocalLakehouses, startLocalLakehouses } from "../local/service";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { createLocalLakehouse } from "../runtime/local";
 import { sqliteD1 } from "../testing/d1";
 import { ParameterDeclarations } from "./declarations";
@@ -94,6 +95,7 @@ beforeEach(async () => {
   ]);
   const d1 = lakehouseDatabase(sqliteD1(new DatabaseSync(":memory:")));
   await lakehouse_0001_init.up(d1 as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(d1 as unknown as Kysely<unknown>);
   const events: AuditEventInput[] = [];
   world = {
     events,

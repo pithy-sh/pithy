@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 import type { WorkflowBinding } from "@pithy-sh/core/src/workflow/spec";
+import { isSystemSchedule } from "../data/schedule";
 import type { ScheduleStore } from "../data/scheduleStore";
 import type { OpenWindow, WindowLedger } from "../data/windowLedger";
 import { catchUpStart, dueWindows, runInstanceId } from "./cadence";
 import { ScheduleRunParams } from "./specs";
+import { declaredFor, reconcileSystemSchedules, type SystemSchedule } from "./system";
 
 /** Whether a run was started, or its instance was already there. */
 export type StartResult = "started" | "exists";
@@ -16,6 +18,11 @@ export interface TickDeps {
   readonly windows: WindowLedger;
   /** Start one run under its instance id. A taken id is `exists`: another tick started that claim. */
   readonly start: (id: string, params: ScheduleRunParams) => Promise<StartResult>;
+  /**
+   * The schedules declared in code, written as system rows before the tick reads which schedules are due. Absent, the
+   * tick leaves system rows as they are.
+   */
+  readonly system?: readonly SystemSchedule[];
   readonly now?: () => Date;
 }
 
@@ -47,22 +54,32 @@ interface Due {
 }
 
 /**
- * Start every running schedule's owed runs, through the window ledger. One step reads which schedules have work: a
- * window newly due, or one in the ledger not yet settled. Then one step per schedule opens a ledger row for each newly
- * due window — the periods older than the catch-up limit as one span to record as skipped — and moves the schedule's
- * next window past them in the same D1 batch, only from where the first step read it, so a retried or stale step
- * opens nothing twice. It claims every open window by a compare-and-set on its attempt, one older than the limit as a
- * skip, and starts one Workflow instance per claimed window, under an id naming the schedule, the window and the
- * claim's attempt. A tick that fires twice, or two that overlap, start each claim once; a claim whose start failed is
- * started by a later tick, and a run that finds its window fallen behind the limit records it as skipped.
+ * Start every running schedule's owed runs, through the window ledger. A first step writes the schedules declared in
+ * code as rows owned by the system. One step reads which schedules have work: a window newly due, or one in the ledger
+ * not yet settled, among every schedule a request created and the system schedules this Worker declares. Then one step
+ * per schedule opens a ledger row for each newly due window — the periods older than the catch-up limit as one span to
+ * record as skipped — and moves the schedule's next window past them in the same D1 batch, only from where the first
+ * step read it, so a retried or stale step opens nothing twice. It claims every open window by a compare-and-set on its
+ * attempt, one older than the limit as a skip, and starts one Workflow instance per claimed window, under an id naming
+ * the schedule, the window and the claim's attempt. A tick that fires twice, or two that overlap, start each claim
+ * once; a claim whose start failed is started by a later tick, and a run that finds its window fallen behind the limit
+ * records it as skipped.
  */
 export async function tickSchedules(deps: TickDeps, step: TickStep): Promise<TickOutcome> {
   const now = deps.now ?? (() => new Date());
+  const declared = deps.system;
+  if (declared !== undefined) {
+    await step.do("system schedules", async () => {
+      await reconcileSystemSchedules(deps.schedules, declared, now());
+      return null;
+    });
+  }
   const due = await step.do("due", async (): Promise<Due[]> => {
     const at = now();
     const owing = new Set(await deps.windows.owing());
     const found: Due[] = [];
     for (const schedule of await deps.schedules.active()) {
+      if (isSystemSchedule(schedule) && declaredFor(declared ?? [], schedule) === undefined) continue;
       const windows = dueWindows({
         cadence: schedule.cadence,
         offset: schedule.offsetMinutes,
