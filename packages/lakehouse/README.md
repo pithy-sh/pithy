@@ -87,7 +87,7 @@ try {
 
 Accepted is not queryable. A row is visible to queries about two minutes after `insert` returns. `late` and `early` name the rows whose time sits far from now: they are stored, and reached only by a query on `ingestTs` or one with no time bound.
 
-History does not go through `insert`: every row would land in today's ingest day, where a read of a past window never looks. `pithy lakehouse backfill <table> --file <rows.ndjson> --env <env>` writes each row into its own day, one Basin Catalog commit per day, and a rerun into a table with a latest-wins or dedupe key leaves one copy. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the command.
+History does not go through `insert`: every row would land in today's ingest day, where a read of a past window never looks. `pithy lakehouse backfill <table> --file <rows.ndjson> --env <env>` writes each row into its own day, one Basin Catalog commit per day into the newest version, and a rerun into a table with a latest-wins or dedupe key leaves one copy. After a schema change that holds across versions: each day's keys are also cleared from every older version, so a plain read of the day counts each row once. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the command.
 
 ## The read path
 
