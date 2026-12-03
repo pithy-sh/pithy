@@ -362,6 +362,7 @@ describe("createBasin", () => {
       bytesScanned: 14243,
       cached: false,
     });
+    expect(events[0]).not.toHaveProperty("answeredLocally");
     expect(events[0]?.durationMs).toBeGreaterThanOrEqual(0);
   });
 
@@ -925,7 +926,7 @@ describe("createBasin backfill", () => {
 describe("a table with no rows yet", () => {
   const when = new Date("2026-11-01T10:00:00.000Z");
   /** Both tables synced, and only page views' table created, as a sink creates one with its first rows. */
-  function fresh() {
+  function fresh(onQuery?: (event: QueryEvent) => void) {
     const engine = sqliteBasin(
       { format: 1, tables: { pageViews: manifest.tables.pageViews } as typeof manifest.tables },
       () => new DatabaseSync(":memory:"),
@@ -947,6 +948,7 @@ describe("a table with no rows yet", () => {
       versions: manifest,
       sql: engine.client,
       systemJobs: { "site-export": { tenants: "all" } },
+      ...(onQuery === undefined ? {} : { onQuery }),
     });
     return { engine, b };
   }
@@ -996,6 +998,44 @@ describe("a table with no rows yet", () => {
       )
       .execute();
     expect(notFound).toEqual([{ page: "/pricing" }]);
+  });
+
+  it("answers a bare EXISTS on it false and NOT EXISTS true, with no request", async () => {
+    const { engine, b } = fresh();
+    await countGames(b).execute();
+    const sent = engine.queries.length;
+    const games = b.db.selectFrom("gameEvents").select("playerId");
+    expect(await b.db.selectNoFrom((eb) => eb.exists(games).as("found")).execute()).toEqual([{ found: false }]);
+    expect(await b.db.selectNoFrom((eb) => eb.not(eb.exists(games)).as("missing")).execute()).toEqual([
+      { missing: true },
+    ]);
+    expect(engine.queries).toHaveLength(sent);
+  });
+
+  it("reports a query answered without Basin to onQuery once, with nothing scanned and answeredLocally set", async () => {
+    const events: QueryEvent[] = [];
+    const { b } = fresh((event) => events.push(event));
+    await views(b).select("page").execute();
+    expect(events).toHaveLength(1);
+    expect(events[0]).not.toHaveProperty("answeredLocally");
+
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const compiled = countGames(b).compile();
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const local = { sql: compiled.sql, requestId: "", bytesScanned: 0, durationMs: 0, cached: false };
+    expect(events.slice(1)).toEqual([
+      { ...local, answeredLocally: true },
+      { ...local, answeredLocally: true },
+    ]);
+
+    await b.db
+      .selectFrom("conversions")
+      .select(["tenantId", "goal"])
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .$systemJob("site-export")
+      .execute();
+    expect(events.at(-1)).toMatchObject({ bytesScanned: 0, answeredLocally: true, systemJob: "site-export" });
   });
 
   it("asks Basin once per version, then sends nothing for it, answering a query that reads only it with no request", async () => {

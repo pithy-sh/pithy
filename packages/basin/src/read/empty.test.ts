@@ -253,6 +253,99 @@ describe("emptyAnswer", () => {
     expect(answer(noFrom(false))).toEqual([]);
   });
 
+  it("answers an EXISTS over an empty table false and NOT EXISTS true, wherever it is evaluated", () => {
+    const games = db.selectFrom("gameEvents").select("playerId");
+    expect(answer(db.selectNoFrom((eb) => eb.exists(games).as("found")))).toEqual([{ found: false }]);
+    expect(answer(db.selectNoFrom((eb) => eb.not(eb.exists(games)).as("missing")))).toEqual([{ missing: true }]);
+    expect(answer(db.selectNoFrom((eb) => eb.unary("not exists", games).as("missing")))).toEqual([{ missing: true }]);
+    expect(
+      answer(
+        db.selectNoFrom((eb) => [
+          eb.exists(eb.selectFrom("gameEvents").select("playerId").where("score", ">", 1)).as("filtered"),
+          eb.exists(db.selectNoFrom(sql<number>`1`.as("one"))).as("row"),
+        ]),
+      ),
+    ).toEqual([{ filtered: false, row: true }]);
+    expect(answer(db.selectNoFrom(sql<number>`1`.as("one")).where((eb) => eb.exists(games)))).toEqual([]);
+    expect(
+      answer(
+        db
+          .selectFrom("gameEvents")
+          .select((eb) => [eb.fn.countAll<number>().as("n"), eb.exists(games).as("found")])
+          .having((eb) => eb.not(eb.exists(games))),
+      ),
+    ).toEqual([{ n: 0, found: false }]);
+  });
+
+  it("answers an IN over a subquery with no rows false and NOT IN true, NULL on the left included", () => {
+    const games = db.selectFrom("gameEvents").select("playerId");
+    const score = db.selectFrom("gameEvents").select("score");
+    expect(
+      answer(
+        db.selectNoFrom((eb) => [
+          eb(sql<unknown>`1`, "in", games).as("member"),
+          eb(sql<unknown>`1`, "not in", games).as("outside"),
+          eb(score, "in", games).as("nullin"),
+          eb(score, "not in", games).as("nullout"),
+        ]),
+      ),
+    ).toEqual([{ member: false, outside: true, nullin: false, nullout: true }]);
+    expect(() =>
+      answer(db.selectNoFrom((eb) => eb(sql<number>`1`, "in", db.selectNoFrom(sql<number>`1`.as("one"))).as("x"))),
+    ).toThrow(/an in over a subquery with rows/);
+  });
+
+  it("evaluates the left of an IN over no rows, so it refuses there what it refuses elsewhere", () => {
+    const games = db.selectFrom("gameEvents").select("playerId");
+    expect(() => answer(db.selectNoFrom((eb) => eb(eb.fn<unknown>("upper", [sql`'a'`]), "in", games).as("x")))).toThrow(
+      /cannot evaluate a RawNode/,
+    );
+    expect(() =>
+      answer(db.selectNoFrom((eb) => eb(eb.fn<unknown>("upper", [sql`'a'`]), "not in", games).as("x"))),
+    ).toThrow(/cannot evaluate a RawNode/);
+    expect(() => answer(db.selectNoFrom((eb) => eb(sql<unknown>`1/0`, "in", games).as("x")))).toThrow(BasinError);
+    expect(() => answer(db.selectNoFrom((eb) => eb(sql<unknown>`1 / 0`, "not in", games).as("x")))).toThrow(BasinError);
+  });
+
+  it("compares two booleans for equality, and refuses ordering them", () => {
+    const games = db.selectFrom("gameEvents").select("playerId");
+    expect(
+      answer(
+        db.selectNoFrom((eb) => [
+          eb(eb.exists(games), "=", false).as("equal"),
+          eb(eb.exists(games), "<>", true).as("differ"),
+          eb(eb.exists(games), "!=", false).as("same"),
+          eb(eb.exists(games), "==", true).as("unequal"),
+        ]),
+      ),
+    ).toEqual([{ equal: true, differ: true, same: false, unequal: false }]);
+    expect(() => answer(db.selectNoFrom((eb) => eb(eb.exists(games), "<", true).as("x")))).toThrow(
+      /a comparison of boolean and boolean/,
+    );
+    expect(() => answer(db.selectNoFrom((eb) => eb(eb.exists(games), "=", sql<boolean>`1`).as("x")))).toThrow(
+      /a comparison of boolean and number/,
+    );
+  });
+
+  it("evaluates NOT, a negation and IS on the one row there is, NULL propagating as Basin's does", () => {
+    const score = db.selectFrom("gameEvents").select("score");
+    const count = db.selectFrom("gameEvents").select((eb) => eb.fn.countAll<number>().as("n"));
+    expect(
+      answer(
+        db.selectNoFrom((eb) => [
+          eb.not(score).as("nots"),
+          eb.neg(score).as("negs"),
+          eb.neg(count).as("negated"),
+          eb(score, "is", null).as("absent"),
+          eb(count, "is not", null).as("present"),
+          eb(eb.exists(score), "is", false).as("untrue"),
+        ]),
+      ),
+    ).toEqual([{ nots: null, negs: null, negated: 0, absent: true, present: true, untrue: true }]);
+    expect(() => answer(db.selectNoFrom((eb) => eb.not(count).as("n")))).toThrow(/a not of number/);
+    expect(() => answer(db.selectNoFrom((eb) => eb(count, "is", sql<number>`1`).as("n")))).toThrow(/an is of number/);
+  });
+
   it("keeps no row where every join side that keeps rows has none, and refuses a join that keeps a row", () => {
     const counted = db.with("counted", (w) =>
       w.selectFrom("gameEvents").select((eb) => eb.fn.countAll<number>().as("n")),
