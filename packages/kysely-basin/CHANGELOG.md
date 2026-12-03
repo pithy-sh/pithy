@@ -1,5 +1,11 @@
 # kysely-basin
 
+## 0.2.0
+
+### Minor Changes
+
+- [#1104](https://github.com/pithy-sh/pithy/pull/1104) [`5b2482d`](https://github.com/pithy-sh/pithy/commit/5b2482d97f8436da674ddaeb5328e47e9497947e) Thanks [@kingmesal](https://github.com/kingmesal)! - A declared system job can read every tenant in one time-bounded Basin query, so a cross-tenant job scans its window once instead of once per tenant.
+
 ## 0.1.0
 
 ### Minor Changes

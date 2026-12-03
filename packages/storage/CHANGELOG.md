@@ -1,5 +1,14 @@
 # @pithy-sh/storage
 
+## 0.8.1
+
+### Patch Changes
+
+- Updated dependencies [[`35a2f5d`](https://github.com/pithy-sh/pithy/commit/35a2f5dabe6a1280ac6a17577155bafe6983fc87), [`58b2a2e`](https://github.com/pithy-sh/pithy/commit/58b2a2e8d4fa0cf0211fcd5fff9f67e67e637463), [`6129ec7`](https://github.com/pithy-sh/pithy/commit/6129ec7ab4bb4d3c85eda1e0b8c7fdc7f1205664), [`57c5d31`](https://github.com/pithy-sh/pithy/commit/57c5d3164f9b64ae67968ee67ceed2f1cdfbcd5b), [`2ab1d46`](https://github.com/pithy-sh/pithy/commit/2ab1d46c415c5ef10c2b0406424de5dc56b38fe1)]:
+  - @pithy-sh/core@0.29.0
+  - @pithy-sh/cloudflare@0.13.0
+  - @pithy-sh/secrets@0.7.1
+
 ## 0.8.0
 
 ### Minor Changes
