@@ -1,5 +1,11 @@
 # kysely-basin
 
+## 0.3.0
+
+### Minor Changes
+
+- [#1121](https://github.com/pithy-sh/pithy/pull/1121) [`80223dd`](https://github.com/pithy-sh/pithy/commit/80223dd21c3797c323e5d7e06643286be2791246) Thanks [@kingmesal](https://github.com/kingmesal)! - A system job can name its tables. A query under it reads only those across tenants, and every other tenant-guarded table still takes `tenantField = ?`.
+
 ## 0.2.0
 
 ### Minor Changes

@@ -129,13 +129,13 @@
     },
     "packages/basin": {
       "name": "@pithy-sh/basin",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "bin": {
         "basin": "./dist/bin/basin.js",
       },
       "dependencies": {
         "icebird": "0.9.11",
-        "kysely-basin": "^0.2.0",
+        "kysely-basin": "^0.3.0",
       },
       "devDependencies": {
         "@cloudflare/vitest-plugin": "^1.4.2",
@@ -163,7 +163,7 @@
     },
     "packages/cli": {
       "name": "@pithy-sh/cli",
-      "version": "0.32.0",
+      "version": "0.33.0",
       "bin": {
         "pithy": "./dist/bin.js",
       },
@@ -390,7 +390,7 @@
     },
     "packages/kysely-basin": {
       "name": "kysely-basin",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "devDependencies": {
         "@pithy-sh/tsconfig": "workspace:*",
         "@types/node": "^22.15.0",
@@ -406,9 +406,9 @@
     },
     "packages/lakehouse": {
       "name": "@pithy-sh/lakehouse",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
-        "kysely-basin": "^0.2.0",
+        "kysely-basin": "^0.3.0",
       },
       "devDependencies": {
         "@duckdb/node-api": "1.5.6-r.2",
@@ -429,7 +429,7 @@
       },
       "peerDependencies": {
         "@duckdb/node-api": "^1.5.6-r.2",
-        "@pithy-sh/basin": "^0.1.0",
+        "@pithy-sh/basin": "^0.2.0",
         "@pithy-sh/cloudflare": "^0.13.0",
         "@pithy-sh/core": "^0.29.0",
         "@pithy-sh/secrets": "^0.7.1",

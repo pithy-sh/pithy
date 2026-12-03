@@ -1,5 +1,27 @@
 # @pithy-sh/basin
 
+## 0.2.0
+
+### Minor Changes
+
+- [#1121](https://github.com/pithy-sh/pithy/pull/1121) [`80223dd`](https://github.com/pithy-sh/pithy/commit/80223dd21c3797c323e5d7e06643286be2791246) Thanks [@kingmesal](https://github.com/kingmesal)! - A system job can name its tables. A query under it reads only those across tenants, and every other tenant-guarded table still takes `tenantField = ?`.
+
+- [#1120](https://github.com/pithy-sh/pithy/pull/1120) [`deebf8d`](https://github.com/pithy-sh/pithy/commit/deebf8df7231886f5c19035c6b57f0a725e62442) Thanks [@kingmesal](https://github.com/kingmesal)! - `pithy lakehouse sync` now turns on snapshot expiration, so a row you erase leaves R2 after about a week, once Basin's maintenance runs. When it runs is Cloudflare's schedule, not Pithy's. A table can keep its snapshots longer, or opt out. Run it once in each environment after you upgrade, then commit the lockfile and redeploy: until the sync an erase says the bytes may stay, and until the redeploy the account purge's attestation does too.
+
+### Patch Changes
+
+- [#1124](https://github.com/pithy-sh/pithy/pull/1124) [`0455db5`](https://github.com/pithy-sh/pithy/commit/0455db5a9a1989417c49ae69afaa285e07492d9d) Thanks [@kingmesal](https://github.com/kingmesal)! - A backfill rerun after a schema change now replaces the day in every version, so a plain read counts each row once.
+
+- [#1126](https://github.com/pithy-sh/pithy/pull/1126) [`39c2786`](https://github.com/pithy-sh/pithy/commit/39c27864d6cba80c57a67375ca3a2ccf3d3f6203) Thanks [@kingmesal](https://github.com/kingmesal)! - The README and `basin sync`'s help name each token permission as Cloudflare does, and say a query token needs Workers R2 Storage Read beside Workers R2 SQL Read.
+
+- [#1123](https://github.com/pithy-sh/pithy/pull/1123) [`68afbee`](https://github.com/pithy-sh/pithy/commit/68afbee5bc35e5ac2a406be509825fe6f956e725) Thanks [@kingmesal](https://github.com/kingmesal)! - Over tables with no rows, a bare EXISTS answers false, and onQuery reports every query.
+
+- [#1122](https://github.com/pithy-sh/pithy/pull/1122) [`2fe4016`](https://github.com/pithy-sh/pithy/commit/2fe4016191b0f534298d41f0af0c6750ac002c1e) Thanks [@kingmesal](https://github.com/kingmesal)! - A local stream binding now follows a schema change, so rows written after the cutover keep their new fields.
+
+- [#1116](https://github.com/pithy-sh/pithy/pull/1116) [`553dec7`](https://github.com/pithy-sh/pithy/commit/553dec7f2355163b344951ba76f0e4557c913a10) Thanks [@kingmesal](https://github.com/kingmesal)! - A large insert that fails part-way over HTTP now says which rows landed and which to send again, so a retry writes each row once.
+- Updated dependencies [[`80223dd`](https://github.com/pithy-sh/pithy/commit/80223dd21c3797c323e5d7e06643286be2791246)]:
+  - kysely-basin@0.3.0
+
 ## 0.1.0
 
 ### Minor Changes

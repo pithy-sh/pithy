@@ -1,6 +1,6 @@
 {
   "name": "@pithy-sh/lakehouse",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Event and telemetry tables on Cloudflare Basin, typed from one Zod object, behind c.var.lakehouse.",
   "license": "MIT",
   "repository": {
@@ -36,11 +36,11 @@
     "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
-    "kysely-basin": "^0.2.0"
+    "kysely-basin": "^0.3.0"
   },
   "peerDependencies": {
     "@duckdb/node-api": "^1.5.6-r.2",
-    "@pithy-sh/basin": "^0.1.0",
+    "@pithy-sh/basin": "^0.2.0",
     "@pithy-sh/cloudflare": "^0.13.0",
     "@pithy-sh/core": "^0.29.0",
     "@pithy-sh/secrets": "^0.7.1",

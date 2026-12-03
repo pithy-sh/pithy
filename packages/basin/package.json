@@ -1,6 +1,6 @@
 {
   "name": "@pithy-sh/basin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Typed Cloudflare Basin tables from one Zod object: provisioned streams and sinks, validated inserts, and typed queries that read across every schema version.",
   "keywords": [
     "cloudflare",
@@ -49,7 +49,7 @@
   },
   "dependencies": {
     "icebird": "0.9.11",
-    "kysely-basin": "^0.2.0"
+    "kysely-basin": "^0.3.0"
   },
   "peerDependencies": {
     "@duckdb/node-api": "^1.5.6-r.2",
