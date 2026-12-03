@@ -15,9 +15,11 @@ import {
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
+import { DEFAULT_SNAPSHOT_EXPIRATION } from "../define/expiration";
 import { defineLakehouse } from "../define/lakehouse";
 import { isBasinError } from "../error/wrap";
 import { EMPTY_LOCKFILE, lockEntry, withLockEntry } from "../lock/lockfile";
+import { queryRuns } from "../queries/runLog";
 import { LAKEHOUSE_WRITER_PERMISSIONS } from "../secret/registry";
 import {
   type LakehouseSyncSeams,
@@ -129,13 +131,17 @@ describe("syncLakehouse", () => {
       "create-sink",
       "create-pipeline",
       "mint-version",
+      "maintenance-waits-for-table",
     ]);
     const sinkBody = account.writes().find((request) => request.url.endsWith("/pipelines/v1/sinks"))?.body as
       | { name: string; config: { token: string } }
       | undefined;
     const sinkName = sinkBody?.name ?? "";
     expect(sinkName.startsWith("shop_prod_product_telemetry_telemetry_spans__")).toBe(true);
-    expect(minted).toEqual([sinkTokenName("shop", "prod", sinkName)]);
+    expect(minted).toEqual([
+      maintenanceTokenName("shop", "prod", "productTelemetry"),
+      sinkTokenName("shop", "prod", sinkName),
+    ]);
     expect(sinkBody?.config.token).toBe(`value-of-${sinkTokenName("shop", "prod", sinkName)}`);
 
     const entry = lockEntry(lock, "prod", "productTelemetry");
@@ -156,11 +162,15 @@ describe("syncLakehouse", () => {
     const first = await syncLakehouse({ ...base, definition: telemetry, seams });
     const writes = account.writes().length;
     const second = await syncLakehouse({ ...base, lock: first.lock, definition: telemetry, seams });
-    expect(second.report.actions).toEqual([]);
+    expect(second.report.actions.map((action) => action.action)).toEqual(["maintenance-waits-for-table"]);
     expect(second.report.bucketCreated).toBe(false);
     expect(second.lock).toEqual(first.lock);
     expect(account.writes()).toHaveLength(writes);
-    expect(minted).toHaveLength(1);
+    expect(minted).toHaveLength(2);
+    account.land();
+    const landed = await syncLakehouse({ ...base, lock: second.lock, definition: telemetry, seams });
+    const third = await syncLakehouse({ ...base, lock: landed.lock, definition: telemetry, seams });
+    expect(third.report.actions).toEqual([]);
   });
 
   test("a schema change keeps a stable-stream table's stream, so the binding the report names does not change", async () => {
@@ -238,7 +248,7 @@ describe("syncLakehouse", () => {
     });
     expect(report.actions.map((action) => action.action)).toContain("create-sink");
     expect(lockEntry(lock, "prod", "productTelemetry")?.versions.tables.spans?.versions).toHaveLength(1);
-    expect(minted).toHaveLength(1);
+    expect(minted).toHaveLength(2);
     expect(tokensSeen).toHaveLength(3);
     expect(new Set(tokensSeen).size).toBe(1);
     expect(waits).toEqual([SINK_TOKEN_RETRY.intervalMs, SINK_TOKEN_RETRY.intervalMs]);
@@ -322,7 +332,7 @@ describe("syncLakehouse", () => {
     expect(attempts).toBe(1);
   });
 
-  test("a catalog whose tables declare maintenance stores a maintenance token", async () => {
+  test("every catalog stores a maintenance token, which snapshot expiration runs with", async () => {
     const { seams, minted } = harness();
     const stored: string[] = [];
     const catalog = seams.catalog;
@@ -526,6 +536,157 @@ describe("syncLakehouse", () => {
     expect(failure).toBeInstanceOf(PithyError);
     expect(isBasinError(failure)).toBe(false);
     expect((failure as PithyError).payload.code).toBe("lakehouse/invalid_config");
+  });
+});
+
+describe("snapshot expiration", () => {
+  const catalogMaintenance = (account: ReturnType<typeof fakeAccount>) =>
+    account.writes().filter((request) => request.url.endsWith(`/r2-catalog/${BUCKET}/maintenance-configs`));
+  const expiring = (age: string, keep: number) => ({
+    snapshot_expiration: { state: "enabled", max_snapshot_age: age, min_snapshots_to_keep: keep },
+  });
+
+  test("turns it on for the catalog after storing the maintenance credential, reports it, and a rerun leaves it", async () => {
+    const { account, seams } = harness();
+    const first = await syncLakehouse({ ...base, definition: telemetry, seams });
+    expect(first.report.snapshotExpirationEnabled).toBe(true);
+    const writes = account.writes().map((request) => request.url);
+    const stored = writes.findIndex((url) => url.endsWith("/credential"));
+    const enabled = writes.findIndex((url) => url.endsWith(`/r2-catalog/${BUCKET}/maintenance-configs`));
+    expect(stored).toBeGreaterThanOrEqual(0);
+    expect(enabled).toBeGreaterThan(stored);
+    expect(catalogMaintenance(account).map((request) => request.body)).toEqual([expiring("7d", 1)]);
+
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition: telemetry, seams });
+    expect(second.report.snapshotExpirationEnabled).toBe(false);
+    expect(catalogMaintenance(account)).toHaveLength(1);
+  });
+
+  test("turns the catalog's back on when it was turned off since", async () => {
+    const { account, seams } = harness();
+    const first = await syncLakehouse({ ...base, definition: telemetry, seams });
+    account.catalogExpiry = false;
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition: telemetry, seams });
+    expect(second.report.snapshotExpirationEnabled).toBe(true);
+    expect(account.catalogExpiry).toBe(true);
+  });
+
+  test("brings a catalog whose expiration is on at another age or count to seven days and one kept", async () => {
+    const { account, seams } = harness();
+    account.catalogExpiry = true;
+    account.catalogExpiryAge = "30d";
+    account.catalogExpiryKeep = 5;
+    const first = await syncLakehouse({ ...base, definition: telemetry, seams });
+    expect(first.report.snapshotExpirationEnabled).toBe(true);
+    expect(catalogMaintenance(account).map((request) => request.body)).toEqual([expiring("7d", 1)]);
+    expect([account.catalogExpiryAge, account.catalogExpiryKeep]).toEqual(["7d", 1]);
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition: telemetry, seams });
+    expect(second.report.snapshotExpirationEnabled).toBe(false);
+    expect(catalogMaintenance(account)).toHaveLength(1);
+  });
+
+  test("every table, the run log included, expires snapshots after seven days, keeping one", async () => {
+    const { account, seams } = harness();
+    const definition = defineLakehouse({ name: "productTelemetry", tables: [spans, queryRuns] });
+    const first = await syncLakehouse({ ...base, definition, seams });
+    account.land();
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition, seams });
+    expect(second.report.actions.filter((action) => action.action === "set-maintenance").map((a) => a.table)).toEqual([
+      "spans",
+      "queryRuns",
+    ]);
+    expect(DEFAULT_SNAPSHOT_EXPIRATION).toEqual({ maxSnapshotAge: "7d", minSnapshotsToKeep: 1 });
+    expect([...account.maintenance.values()]).toEqual([expiring("7d", 1), expiring("7d", 1)]);
+    const third = await syncLakehouse({ ...base, lock: second.lock, definition, seams });
+    expect(third.report.actions).toEqual([]);
+  });
+
+  test("records each table's expiration in the lockfile only once every version of it has its own", async () => {
+    const { account, seams } = harness();
+    const keeping = defineTable({
+      name: "traces",
+      namespace: "telemetry",
+      schema: Span,
+      timeField: "occurredAt",
+      maintenance: { snapshotExpiration: false },
+    });
+    const definition = defineLakehouse({ name: "productTelemetry", tables: [spans, keeping] });
+    const first = await syncLakehouse({ ...base, definition, seams });
+    expect(lockEntry(first.lock, "prod", "productTelemetry")?.snapshotExpiration).toEqual({});
+    account.land();
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition, seams });
+    expect(lockEntry(second.lock, "prod", "productTelemetry")?.snapshotExpiration).toEqual({
+      spans: DEFAULT_SNAPSHOT_EXPIRATION,
+      traces: null,
+    });
+
+    const widened = defineLakehouse({
+      name: "productTelemetry",
+      tables: [
+        defineTable({ name: "spans", namespace: "telemetry", schema: SpanWithRoute, timeField: "occurredAt" }),
+        keeping,
+      ],
+    });
+    const third = await syncLakehouse({ ...base, lock: second.lock, definition: widened, seams });
+    expect(lockEntry(third.lock, "prod", "productTelemetry")?.snapshotExpiration).toEqual({
+      spans: DEFAULT_SNAPSHOT_EXPIRATION,
+      traces: null,
+    });
+    expect(lockEntry(third.lock, "prod", "productTelemetry")?.versions.tables.spans?.versions).toHaveLength(2);
+    const spanTables = [...account.maintenance.entries()].filter(([key]) => key.includes(".spans__"));
+    expect(spanTables.map(([, value]) => value)).toEqual([expiring("7d", 1), expiring("7d", 1)]);
+  });
+
+  test("applies a table's own age and count, and its opt-out, exactly as declared", async () => {
+    const { account, seams } = harness();
+    const definition = defineLakehouse({
+      name: "productTelemetry",
+      tables: [
+        defineTable({
+          name: "spans",
+          namespace: "telemetry",
+          schema: Span,
+          timeField: "occurredAt",
+          maintenance: { snapshotExpiration: { maxSnapshotAge: "30d", minSnapshotsToKeep: 3 } },
+        }),
+        defineTable({
+          name: "traces",
+          namespace: "telemetry",
+          schema: Span,
+          timeField: "occurredAt",
+          maintenance: { compaction: { targetSizeMb: 128 }, snapshotExpiration: false },
+        }),
+      ],
+    });
+    const first = await syncLakehouse({ ...base, definition, seams });
+    account.land();
+    await syncLakehouse({ ...base, lock: first.lock, definition, seams });
+    const byTable = Object.fromEntries(
+      [...account.maintenance.entries()].map(([key, value]) => [key.split(".")[1]?.split("__")[0], value]),
+    );
+    expect(byTable).toEqual({
+      spans: expiring("30d", 3),
+      traces: { compaction: { state: "enabled", target_size_mb: "128" }, snapshot_expiration: { state: "disabled" } },
+    });
+  });
+
+  test("an environment synced before expiration existed picks it up on its next sync, with no other step", async () => {
+    const { account, seams, minted } = harness();
+    const earlier = await syncLakehouse({ ...base, definition: telemetry, seams });
+    const entry = lockEntry(earlier.lock, "prod", "productTelemetry");
+    if (entry === undefined) throw new Error("no lock entry");
+    const { maintenance: _dropped, ...unmaintained } = entry;
+    const lock = withLockEntry(earlier.lock, "prod", "productTelemetry", unmaintained);
+    account.catalogExpiry = false;
+    account.land();
+    const mintedBefore = minted.length;
+
+    const next = await syncLakehouse({ ...base, lock, definition: telemetry, seams });
+    expect(next.report.snapshotExpirationEnabled).toBe(true);
+    expect(minted.slice(mintedBefore)).toEqual([maintenanceTokenName("shop", "prod", "productTelemetry")]);
+    expect(lockEntry(next.lock, "prod", "productTelemetry")?.maintenance).toBeDefined();
+    expect(next.report.actions.map((action) => action.action)).toEqual(["set-maintenance"]);
+    expect([...account.maintenance.values()]).toEqual([expiring("7d", 1)]);
   });
 });
 

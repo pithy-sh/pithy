@@ -25,9 +25,10 @@ export interface TableMaintenance {
   readonly compaction?: { readonly targetSizeMb: number };
   /**
    * Expire snapshots older than `maxSnapshotAge` (such as `"7d"`), always keeping the newest
-   * `minSnapshotsToKeep`. Needs snapshot expiration on at the catalog level too.
+   * `minSnapshotsToKeep`. Needs snapshot expiration on at the catalog level too. `false` turns it off for the
+   * table, which then keeps every snapshot and every file they reference, deleted rows included.
    */
-  readonly snapshotExpiration?: { readonly maxSnapshotAge: string; readonly minSnapshotsToKeep: number };
+  readonly snapshotExpiration?: { readonly maxSnapshotAge: string; readonly minSnapshotsToKeep: number } | false;
 }
 
 type Discriminated = z.ZodDiscriminatedUnion<readonly z.ZodObject[], string>;
@@ -252,6 +253,7 @@ function checkMaintenance(name: string, maintenance: TableMaintenance | undefine
   const expiry = maintenance?.snapshotExpiration;
   if (
     expiry !== undefined &&
+    expiry !== false &&
     (!/^\d+[mhd]$/.test(expiry.maxSnapshotAge) ||
       !Number.isInteger(expiry.minSnapshotsToKeep) ||
       expiry.minSnapshotsToKeep < 1)

@@ -9,6 +9,7 @@ import { dailyPageRollup, pageViews, pageViewsDaily } from "@pithy-sh/basin/src/
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { afterEach, describe, expect, test } from "vitest";
 import { z } from "zod";
+import { LOCAL_BYTES, UNRECORDED_BYTES } from "../define/expiration";
 import { defineLakehouse } from "../define/lakehouse";
 import { checkMaterialize, type LakehouseTarget, reviveParams, runDelete, runMaterialize, tenantValue } from "./run";
 
@@ -160,6 +161,80 @@ describe("runDelete", () => {
       { dryRun: false },
     );
     expect(expired.deletedRows).toBe(0);
+  });
+
+  test("says the erased bytes leave R2 within the age sync applied, and that they stay when the table keeps snapshots", async () => {
+    const local = await target();
+    const erased = await runDelete(
+      { ...local, snapshotExpiration: { pageViews: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } } },
+      analytics,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s3" } },
+      { dryRun: false },
+    );
+    expect(erased.snapshotExpiration).toEqual({ maxSnapshotAge: "7d", minSnapshotsToKeep: 1 });
+    expect(erased.bytes).toBe(
+      "The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them.",
+    );
+
+    const keeping = defineLakehouse({
+      name: "analytics",
+      tables: [{ ...pageViews, maintenance: { snapshotExpiration: false } }, pageViewsDaily],
+    });
+    const kept = await runDelete(
+      { ...local, snapshotExpiration: { pageViews: null } },
+      keeping,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s2" } },
+      { dryRun: false },
+    );
+    expect(kept.deletedRows).toBe(1);
+    expect(kept.snapshotExpiration).toBeNull();
+    expect(kept.bytes).toBe(
+      "The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.",
+    );
+  });
+
+  test("claims no age the lockfile does not record as applied to every version of the table", async () => {
+    const local = await target();
+    const unrecorded = await runDelete(
+      local,
+      analytics,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s3" } },
+      { dryRun: false },
+    );
+    expect(unrecorded.deletedRows).toBe(1);
+    expect(unrecorded.snapshotExpiration).toBeUndefined();
+    expect(unrecorded.bytes).toBe(UNRECORDED_BYTES);
+    expect(unrecorded.bytes).not.toMatch(/leave R2/);
+
+    const otherTable = await runDelete(
+      { ...local, snapshotExpiration: { pageViewsDaily: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } } },
+      analytics,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s2" } },
+      { dryRun: false },
+    );
+    expect(otherTable.bytes).toBe(UNRECORDED_BYTES);
+
+    const applied = await runDelete(
+      { ...local, snapshotExpiration: { pageViews: { maxSnapshotAge: "1d", minSnapshotsToKeep: 1 } } },
+      analytics,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s1" } },
+      { dryRun: true },
+    );
+    expect(applied.bytes).toMatch(/^The bytes leave R2 within about 1 day,/);
+  });
+
+  test("a delete on the local emulator says no R2 holds the bytes, and points at no sync", async () => {
+    const local = await target();
+    const deleted = await runDelete(
+      { ...local, local: true },
+      analytics,
+      { operation: "erase", table: "pageViews", where: { sessionId: "s3" } },
+      { dryRun: false },
+    );
+    expect(deleted.deletedRows).toBe(1);
+    expect(deleted.snapshotExpiration).toBeUndefined();
+    expect(deleted.bytes).toBe(LOCAL_BYTES);
+    expect(deleted.bytes).not.toMatch(/lakehouse sync/);
   });
 
   test("a dry-run expire counts the rows in ingest days before the bound's day", async () => {

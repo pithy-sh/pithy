@@ -236,6 +236,26 @@ describe("defineTable", () => {
     ).toThrow(/64 to 512/);
   });
 
+  it("takes false for snapshot expiration, a table that keeps every snapshot", () => {
+    const table = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: PageView,
+      timeField: "occurredAt",
+      maintenance: { snapshotExpiration: false },
+    });
+    expect(table.maintenance).toEqual({ snapshotExpiration: false });
+    expect(() =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        maintenance: { snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 0 } },
+      }),
+    ).toThrow(/at least one snapshot to keep/);
+  });
+
   it("refuses a namespace or a name Basin cannot carry", () => {
     expect(() =>
       defineTable({ name: "pageViews", namespace: "Analytics", schema: PageView, timeField: "occurredAt" }),

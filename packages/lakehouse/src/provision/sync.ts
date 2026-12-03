@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import type { CatalogClient } from "@pithy-sh/basin/src/catalog/client";
+import type { Catalog, CatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import type { PipelinesClient, Sink } from "@pithy-sh/basin/src/pipelines/client";
 import type { CutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { sync as basinSync, type SyncAction, type SyncOptions, type SyncResult } from "@pithy-sh/basin/src/sync/sync";
 import { type PermissionKey, resolvePermissionKeys } from "@pithy-sh/cloudflare/src/tokens/permissions";
 import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
+import {
+  type AppliedSnapshotExpiration,
+  DEFAULT_SNAPSHOT_EXPIRATION,
+  snapshotExpirationOf,
+  withSnapshotExpiration,
+} from "../define/expiration";
 import { kebabName, type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
 import { isBasinError, translated } from "../error/wrap";
 import { type LakehouseLock, type Lockfile, lockEntry, withLockEntry, withoutLockEntry } from "../lock/lockfile";
@@ -71,6 +77,11 @@ export interface LakehouseSyncReport {
   readonly bucket: string;
   readonly bucketCreated: boolean;
   readonly catalogEnabled: boolean;
+  /**
+   * Whether this run set the catalog's snapshot expiration: turned it on, or brought its age and count to seven days
+   * and one kept. False when it already was.
+   */
+  readonly snapshotExpirationEnabled: boolean;
   /** Every action `sync()` took. An unchanged run takes none. */
   readonly actions: readonly SyncAction[];
   readonly tables: readonly SyncedTable[];
@@ -210,17 +221,57 @@ function sinkTokens(
 }
 
 /**
- * Make sure the bucket's Basin Catalog is on. Answers whether this call turned it on, and whether the catalog holds a
- * maintenance credential.
+ * Make sure the bucket's Basin Catalog is on. Answers whether this call turned it on, whether the catalog holds a
+ * maintenance credential, and the catalog as it was found, when it was on.
  */
-async function ensureCatalog(catalog: CatalogClient): Promise<{ enabled: boolean; credentialStored: boolean }> {
+async function ensureCatalog(
+  catalog: CatalogClient,
+): Promise<{ enabled: boolean; credentialStored: boolean; found: Catalog | undefined }> {
   const found = await catalog.get().catch((error: unknown) => {
     if (isBasinError(error) && error.kind === "not_found") return undefined;
     throw error;
   });
-  if (found?.status === "active") return { enabled: false, credentialStored: found.credential_status === "present" };
+  if (found?.status === "active") {
+    return { enabled: false, credentialStored: found.credential_status === "present", found };
+  }
   await catalog.enable();
-  return { enabled: true, credentialStored: false };
+  return { enabled: true, credentialStored: false, found: undefined };
+}
+
+/**
+ * Turn snapshot expiration on for the whole catalog, which Basin requires before any table's, at
+ * {@link DEFAULT_SNAPSHOT_EXPIRATION}, which governs a table until sync gives it its own. A catalog already on at
+ * another age or count is brought to it. Answers whether this call set it.
+ */
+async function ensureCatalogExpiration(catalog: CatalogClient, found: Catalog | undefined): Promise<boolean> {
+  const current = found?.maintenance_config?.snapshot_expiration;
+  if (
+    current?.state === "enabled" &&
+    current.max_snapshot_age === DEFAULT_SNAPSHOT_EXPIRATION.maxSnapshotAge &&
+    current.min_snapshots_to_keep === DEFAULT_SNAPSHOT_EXPIRATION.minSnapshotsToKeep
+  ) {
+    return false;
+  }
+  await catalog.setCatalogMaintenance({
+    snapshot_expiration: {
+      state: "enabled",
+      max_snapshot_age: DEFAULT_SNAPSHOT_EXPIRATION.maxSnapshotAge,
+      min_snapshots_to_keep: DEFAULT_SNAPSHOT_EXPIRATION.minSnapshotsToKeep,
+    },
+  });
+  return true;
+}
+
+/** Each table's snapshot expiration, for every table whose versions all have their table, so sync applied it to each. */
+function appliedExpiration(definition: LakehouseDefinition, actions: readonly SyncAction[]): AppliedSnapshotExpiration {
+  const waiting = new Set(
+    actions.filter((action) => action.action === "maintenance-waits-for-table").map((action) => action.table),
+  );
+  return Object.fromEntries(
+    definition.tables
+      .filter((table) => !waiting.has(table.name))
+      .map((table) => [table.name, snapshotExpirationOf(table)]),
+  );
 }
 
 function samePermissions(a: readonly string[], b: readonly string[]): boolean {
@@ -262,13 +313,15 @@ async function ensureMaintenanceToken(
 /**
  * Bring one lakehouse in one environment in line with its tables, and return the new lockfile and what was done.
  *
- * It makes the bucket `<project>-<env>-lakehouse-<name>` and turns its Basin Catalog on when either is missing, then
- * runs `@pithy-sh/basin`'s `sync()` against the lockfile's last manifest: a table whose schema changed gets a new
- * stream, sink, pipeline and table, a superseded version's write path is retired, and an unchanged table is left as it
- * is, so a second run does nothing. Every sink writes with a token of its own; a catalog whose tables declare
- * maintenance stores one more for compaction, minted only when the catalog holds no credential or the token the
- * lockfile records is gone or carries other permission groups, so a rerun mints nothing. Every Basin failure is a
- * `PithyError`.
+ * It makes the bucket `<project>-<env>-lakehouse-<name>` and turns its Basin Catalog on when either is missing, stores
+ * the catalog's maintenance credential, and turns snapshot expiration on for the catalog. It then runs
+ * `@pithy-sh/basin`'s `sync()` against the lockfile's last manifest: a table whose schema changed gets a new stream,
+ * sink, pipeline and table, a superseded version's write path is retired, and an unchanged table is left as it is, so
+ * a second run does nothing. Every table expires snapshots at {@link DEFAULT_SNAPSHOT_EXPIRATION} unless its
+ * definition sets its own or opts out, applied once its table exists, so an erased row's bytes leave R2. Every sink
+ * writes with a token of its own; the maintenance credential is one more, minted only when the catalog holds no
+ * credential or the token the lockfile records is gone or carries other permission groups, so a rerun mints nothing.
+ * Every Basin failure is a `PithyError`.
  */
 export async function syncLakehouse(
   options: SyncLakehouseOptions,
@@ -281,10 +334,15 @@ export async function syncLakehouse(
 
     const bucketCreated = await seams.ensureBucket(bucket);
     const catalog = seams.catalog(bucket);
-    const { enabled: catalogEnabled, credentialStored } = await ensureCatalog(catalog);
-    const maintenance = definition.tables.some((table) => table.maintenance !== undefined)
-      ? await ensureMaintenanceToken(seams, catalog, names.maintenanceToken, credentialStored, previous?.maintenance)
-      : undefined;
+    const { enabled: catalogEnabled, credentialStored, found } = await ensureCatalog(catalog);
+    const maintenance = await ensureMaintenanceToken(
+      seams,
+      catalog,
+      names.maintenanceToken,
+      credentialStored,
+      previous?.maintenance,
+    );
+    const snapshotExpirationEnabled = await ensureCatalogExpiration(catalog, found);
 
     const pipelines = sinkTokens(
       seams.pipelines,
@@ -293,7 +351,7 @@ export async function syncLakehouse(
       seams.wait ?? timer,
     );
     const result = await (seams.sync ?? basinSync)({
-      tables: definition.tables,
+      tables: definition.tables.map(withSnapshotExpiration),
       ...(previous === undefined ? {} : { versions: previous.versions }),
       accountId: options.accountId,
       bucket,
@@ -310,7 +368,8 @@ export async function syncLakehouse(
       bucket,
       prefix,
       versions: result.versions,
-      ...(maintenance === undefined ? {} : { maintenance }),
+      maintenance,
+      snapshotExpiration: appliedExpiration(definition, result.actions),
     };
     const tables = definition.tables.flatMap((table): SyncedTable[] => {
       const newest = result.versions.tables[table.name]?.versions.at(-1);
@@ -326,7 +385,15 @@ export async function syncLakehouse(
     });
     return {
       lock: withLockEntry(options.lock, env, definition.name, entry),
-      report: { lakehouse: definition.name, bucket, bucketCreated, catalogEnabled, actions: result.actions, tables },
+      report: {
+        lakehouse: definition.name,
+        bucket,
+        bucketCreated,
+        catalogEnabled,
+        snapshotExpirationEnabled,
+        actions: result.actions,
+        tables,
+      },
     };
   }, "sync");
 }

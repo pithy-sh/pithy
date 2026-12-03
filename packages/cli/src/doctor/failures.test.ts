@@ -953,6 +953,7 @@ describe("every finding in every block carries fix", () => {
     "localDelivery.hosts[]": "one sending host's delivery verdict, which never gates and is a choice, not a fault",
     "settings.unchecked[]": "a pair whose check could not run, which established nothing",
     "secretTables.declared[]": "a declared secret table: its name, keys and secret names",
+    "keptSnapshots.tables[]": "a table that keeps every snapshot, which its definition chose",
   };
 
   /**

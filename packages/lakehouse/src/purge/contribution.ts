@@ -19,6 +19,7 @@ import {
   SAVED_QUERIES_TABLE,
   SCHEDULES_TABLE,
 } from "../data/tables";
+import { appliedSnapshotExpiration, deletedBytesSentence, type SnapshotExpiration } from "../define/expiration";
 import type { LakehouseDefinition } from "../define/lakehouse";
 import { LakehouseInvalidConfigError, LakehouseNotSyncedError, syncAction } from "../error/errors";
 import { type Lockfile, lockEntry } from "../lock/lockfile";
@@ -39,11 +40,28 @@ export const SCHEDULES_PURGE_SUMMARY =
   "Replaces the person's id on every schedule they owned, or an agent owned for them, with erased-user, and pauses each.";
 
 /**
- * The sentence the purge records with the run-log step, which the erasure attestation carries: when the erased bytes
- * leave R2, as `@pithy-sh/basin`'s README states it.
+ * The run log's snapshot expiration, when every environment the lockfile holds the lakehouse in records the same one
+ * applied to every version of it. `undefined` otherwise, which claims no age.
  */
-export const RUNS_PURGE_SUMMARY =
-  "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once; the bytes leave R2 once catalog maintenance expires the snapshots that still hold them, after the catalog's max_snapshot_age.";
+function runLogExpiration(definition: LakehouseDefinition, lock: Lockfile): SnapshotExpiration | null | undefined {
+  const entries = Object.keys(lock.environments).flatMap((env) => lockEntry(lock, env, definition.name) ?? []);
+  const each = entries.map((entry) => appliedSnapshotExpiration(entry.snapshotExpiration, QUERY_RUNS_TABLE));
+  const [first] = each;
+  if (first === undefined || each.some((one) => one === undefined || JSON.stringify(one) !== JSON.stringify(first))) {
+    return undefined;
+  }
+  return first;
+}
+
+/**
+ * The sentence the purge records with the run-log step, which the erasure attestation carries: the runs go from reads
+ * at once, and the bytes leave R2 within the snapshot expiration the lockfile records sync applied to the whole run log
+ * in every environment, stay when the run log keeps every snapshot, or may stay when nothing is recorded.
+ */
+export function runsPurgeSummary(definition: LakehouseDefinition, lock: Lockfile): string {
+  const expiration = runLogExpiration(definition, lock);
+  return `Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. ${deletedBytesSentence(expiration)}`;
+}
 
 /** The sentence the organization purge records with the schedule step. */
 export const ORGANIZATION_SCHEDULES_PURGE_SUMMARY =
@@ -202,7 +220,7 @@ export function lakehousePurge(options: LakehousePurgeOptions): PurgeContributio
     {
       subject: "user",
       step: "runs",
-      summary: RUNS_PURGE_SUMMARY,
+      summary: runsPurgeSummary(options.definition, options.lock),
       erase: async (context) => {
         if (options.target === undefined && !holdsRunLog(options, context.env)) return;
         const target = await (options.target ?? ((env) => defaultTarget(options, env, context.subject.id)))(

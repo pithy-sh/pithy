@@ -15,16 +15,12 @@ import type { ScheduleRecord } from "../data/schedule";
 import type { ScheduleStore } from "../data/scheduleStore";
 import type { SavedQueryStore } from "../data/store";
 import type { WindowLedger } from "../data/windowLedger";
+import { DEFAULT_SNAPSHOT_EXPIRATION, type SnapshotExpiration, UNRECORDED_BYTES } from "../define/expiration";
 import { defineLakehouse } from "../define/lakehouse";
-import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
+import { EMPTY_LOCKFILE, type Lockfile, withLockEntry } from "../lock/lockfile";
 import { queryRuns } from "../queries/runLog";
 import { claimWindow, dailyPagesRecord, scheduleDatabase } from "../testing/schedules";
-import {
-  lakehousePurge,
-  RUNS_PURGE_SUMMARY,
-  SAVED_QUERIES_PURGE_SUMMARY,
-  SCHEDULES_PURGE_SUMMARY,
-} from "./contribution";
+import { lakehousePurge, runsPurgeSummary, SAVED_QUERIES_PURGE_SUMMARY, SCHEDULES_PURGE_SUMMARY } from "./contribution";
 
 const NOW = new Date("2026-12-02T10:00:00.000Z");
 const analytics = defineLakehouse({ name: "analytics", tables: [pageViews, pageViewsDaily, queryRuns] });
@@ -225,12 +221,79 @@ describe("the run-log step", () => {
     expect(sent[0]).toContain("query_runs__0000bbbb");
   });
 
-  test("its summary, which the erasure attestation carries, says when the bytes leave R2", () => {
-    expect(step("user/runs").summary).toBe(RUNS_PURGE_SUMMARY);
-    expect(RUNS_PURGE_SUMMARY).toMatch(/bytes leave R2 once catalog maintenance expires the snapshots/);
-    expect(RUNS_PURGE_SUMMARY).toMatch(/max_snapshot_age/);
+  test("its summary, which the erasure attestation carries, says the bytes leave R2 within the run log's applied age", () => {
+    const recorded = (lock: Lockfile, env: string, applied: Record<string, SnapshotExpiration | null> | undefined) =>
+      withLockEntry(lock, env, "analytics", {
+        accountId: "account",
+        bucket: "lakehouse-analytics",
+        prefix: `shop_${env}_analytics`,
+        versions,
+        ...(applied === undefined ? {} : { snapshotExpiration: applied }),
+      });
+    const weekly = recorded(recorded(EMPTY_LOCKFILE, "prod", { queryRuns: DEFAULT_SNAPSHOT_EXPIRATION }), "staging", {
+      queryRuns: DEFAULT_SNAPSHOT_EXPIRATION,
+    });
+    expect(runsPurgeSummary(analytics, weekly)).toBe(
+      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them.",
+    );
+    const monthly = recorded(EMPTY_LOCKFILE, "prod", { queryRuns: { maxSnapshotAge: "30d", minSnapshotsToKeep: 1 } });
+    expect(runsPurgeSummary(analytics, monthly)).toMatch(/The bytes leave R2 within about 30 days,/);
     expect(step("user/saved-queries").summary).toBe(SAVED_QUERIES_PURGE_SUMMARY);
     expect(step("user/schedules").summary).toBe(SCHEDULES_PURGE_SUMMARY);
+  });
+
+  test("its summary claims no age until every environment's lockfile entry records one applied to the whole run log", () => {
+    const unrecorded = `Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. ${UNRECORDED_BYTES}`;
+    expect(step("user/runs").summary).toBe(unrecorded);
+    expect(runsPurgeSummary(analytics, EMPTY_LOCKFILE)).toBe(unrecorded);
+    const entry = (applied?: Record<string, SnapshotExpiration | null>) => ({
+      accountId: "account",
+      bucket: "lakehouse-analytics",
+      prefix: "shop_prod_analytics",
+      versions,
+      ...(applied === undefined ? {} : { snapshotExpiration: applied }),
+    });
+    const synced = withLockEntry(
+      EMPTY_LOCKFILE,
+      "prod",
+      "analytics",
+      entry({ queryRuns: DEFAULT_SNAPSHOT_EXPIRATION }),
+    );
+    expect(runsPurgeSummary(analytics, withLockEntry(synced, "staging", "analytics", entry()))).toBe(unrecorded);
+    expect(runsPurgeSummary(analytics, withLockEntry(synced, "staging", "analytics", entry({})))).toBe(unrecorded);
+    const differing = withLockEntry(
+      synced,
+      "staging",
+      "analytics",
+      entry({ queryRuns: { maxSnapshotAge: "1d", minSnapshotsToKeep: 1 } }),
+    );
+    expect(runsPurgeSummary(analytics, differing)).toBe(unrecorded);
+    expect(unrecorded).not.toMatch(/leave R2/);
+  });
+
+  test("a run log that keeps its snapshots still erases, and its summary says plainly the bytes stay", () => {
+    const keeping = defineLakehouse({
+      name: "analytics",
+      tables: [{ ...queryRuns, maintenance: { snapshotExpiration: false } }],
+    });
+    const contribution = lakehousePurge({
+      definition: keeping,
+      lock: withLockEntry(EMPTY_LOCKFILE, "prod", "analytics", {
+        accountId: "account",
+        bucket: "lakehouse-analytics",
+        prefix: "shop_prod_analytics",
+        versions,
+        snapshotExpiration: { queryRuns: null },
+      }),
+      surface: () => ({}),
+      token: async () => "",
+    });
+    const runs = contribution.find((each) => `${each.subject}/${each.step}` === "user/runs");
+    expect(runs?.erase).toBeTypeOf("function");
+    expect(runs?.summary).toBe(
+      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.",
+    );
+    expect(runs?.summary).not.toMatch(/leave R2/);
   });
 
   test("an environment the lockfile does not reach holds no run, so there is nothing to erase or export", async () => {

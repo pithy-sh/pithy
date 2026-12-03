@@ -74,6 +74,7 @@ describe("localTarget", () => {
     );
     const target = await localTarget(dev, analytics, fetch);
     expect(target.bucket).toBe("lakehouse-analytics");
+    expect(target.local).toBe(true);
     await target.writer.replaceWindow("analytics", "page_views_daily__1", {} as never, []);
     expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "replace-window")}`);
     await target.writer.backfillDay("analytics", "page_views__1", {} as never, []);
