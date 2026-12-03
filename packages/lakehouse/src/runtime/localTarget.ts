@@ -7,6 +7,7 @@ import type { RowFilter } from "@pithy-sh/basin/src/iceberg/filter";
 import type { Fetch } from "@pithy-sh/basin/src/rest/http";
 import { createSqlClient } from "@pithy-sh/basin/src/sql/client";
 import type { LakehouseDefinition } from "../define/lakehouse";
+import { basinSystemJobs } from "../define/systemJobs";
 import type { LakehouseTarget } from "../ops/run";
 import { type DevOrigin, fetchLocalVersions, LOCAL_ACCOUNT_ID, localLakehouseBucket } from "./devOrigin";
 import { bucketPath, callLocal, localTableWriter } from "./localWriter";
@@ -42,6 +43,7 @@ export async function localTarget(
       sql,
       writer,
       ingest: { token: dev.token, ...(fetch === undefined ? {} : { fetch }) },
+      systemJobs: basinSystemJobs(definition),
     }),
     bucket,
     versions,

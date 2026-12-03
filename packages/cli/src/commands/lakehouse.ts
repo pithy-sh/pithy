@@ -284,6 +284,12 @@ const LakehouseBackfillPayload = z
       .number()
       .int()
       .describe("Rows not written because their day already held a copy of their key a read keeps over them."),
+    olderRowsReplaced: z
+      .number()
+      .int()
+      .describe(
+        "Rows older versions held under a written key, removed so every read sees one copy. On a dry run, the rows a run would remove.",
+      ),
     duplicates: z
       .number()
       .int()
@@ -302,6 +308,23 @@ const LakehouseBackfillPayload = z
                 "Rows of that day not written, because on a latest-wins table the day already held a copy of their key a read keeps over them. 0 on a dry run.",
               ),
             attempts: z.number().int().describe("Commits sent until that day's landed. 0 on a dry run."),
+            olderRows: z
+              .number()
+              .int()
+              .describe(
+                "Rows of that day older versions held under a key the day wrote, now gone. On a dry run, the rows a run would remove.",
+              ),
+            olderVersions: z
+              .array(
+                z
+                  .object({
+                    tableName: z.string().describe("The older version's physical table."),
+                    rows: z.number().int().describe("Rows of that day it held under a written key, now gone."),
+                    attempts: z.number().int().describe("Commits sent until its clear landed. 0 on a dry run."),
+                  })
+                  .describe("One older version."),
+              )
+              .describe("Each older version that held such rows."),
           })
           .describe("One day."),
       )
@@ -309,7 +332,7 @@ const LakehouseBackfillPayload = z
     plan: PlanKey,
   })
   .describe(
-    "What `pithy lakehouse backfill` wrote, or would write. A rerun replaces what it wrote, so it is idempotent, except under `--append`, which writes every row again.",
+    "What `pithy lakehouse backfill` wrote, or would write. A rerun replaces what it wrote, in every version, so it is idempotent, except under `--append`, which writes every row again.",
   );
 
 const backfill = withContract(
@@ -379,8 +402,9 @@ const backfill = withContract(
             rowsWritten: report.rowsWritten,
             rowsReplaced: report.rowsReplaced,
             rowsSuperseded: report.rowsSuperseded,
+            olderRowsReplaced: report.olderRowsReplaced,
             duplicates: report.duplicates,
-            days: Array.from(report.days),
+            days: report.days.map((day) => ({ ...day, olderVersions: [...day.olderVersions] })),
             plan: dryRun ? backfillPlan(report) : undefined,
           })}\n`,
         );

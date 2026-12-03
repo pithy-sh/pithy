@@ -182,12 +182,52 @@ describe("backfillPlan", () => {
       rowsWritten: 0,
       rowsReplaced: 0,
       rowsSuperseded: 0,
+      olderRowsReplaced: 0,
       duplicates: 0,
-      days: [{ day: "2026-11-01", rows: 4, replacedRows: 0, supersededRows: 0, attempts: 0 }],
+      days: [
+        {
+          day: "2026-11-01",
+          rows: 4,
+          replacedRows: 0,
+          supersededRows: 0,
+          attempts: 0,
+          olderRows: 0,
+          olderVersions: [],
+        },
+      ],
     });
     expect(plan).toMatchObject({ files: [], resources: [], migrations: [], secrets: [] });
     expect(plan.data).toEqual([{ store: "lakehouse", target: `${TABLE}, 2026-11-01`, count: 4, action: "write" }]);
     expect(plan.notes).toHaveLength(1);
+  });
+
+  test("notes each older version's day a run would clear, and the rows that would go", () => {
+    const plan = backfillPlan({
+      lakehouse: "growth",
+      bucket: BUCKET,
+      table: "signups",
+      version: TABLE,
+      dryRun: true,
+      rowsWritten: 0,
+      rowsReplaced: 0,
+      rowsSuperseded: 0,
+      olderRowsReplaced: 2,
+      duplicates: 0,
+      days: [
+        {
+          day: "2026-11-01",
+          rows: 4,
+          replacedRows: 0,
+          supersededRows: 0,
+          attempts: 0,
+          olderRows: 2,
+          olderVersions: [{ tableName: "signups__5160a000", rows: 2, attempts: 0 }],
+        },
+      ],
+    });
+    expect(plan.notes.slice(1)).toEqual([
+      "signups__5160a000, 2026-11-01: 2 row(s) under a written key would go, so every read sees one copy.",
+    ]);
   });
 });
 
@@ -223,24 +263,37 @@ describe("renderBackfill", () => {
     rowsWritten: 3,
     rowsReplaced: 2,
     rowsSuperseded: 1,
+    olderRowsReplaced: 1,
     duplicates: 2,
     days: [
-      { day: "2026-11-01", rows: 1, replacedRows: 0, supersededRows: 0, attempts: 1 },
-      { day: "2026-11-03", rows: 2, replacedRows: 2, supersededRows: 1, attempts: 1 },
+      { day: "2026-11-01", rows: 1, replacedRows: 0, supersededRows: 0, attempts: 1, olderRows: 0, olderVersions: [] },
+      {
+        day: "2026-11-03",
+        rows: 2,
+        replacedRows: 2,
+        supersededRows: 1,
+        attempts: 1,
+        olderRows: 1,
+        olderVersions: [{ tableName: "signups__5160a000", rows: 1, attempts: 1 }],
+      },
     ],
   };
 
-  test("names what each day replaced and kept out, the repeated keys, and ends a real run with Done.", () => {
+  test("names what each day replaced, kept out and replaced in older versions, the repeated keys, and ends a real run with Done.", () => {
     expect(renderBackfill(report)).toBe(
       [
         `growth.signups → ${TABLE}: 3 row(s) over 2 day(s).`,
         "  2026-11-01  1 row(s).",
-        "  2026-11-03  2 row(s), 2 replaced, 1 kept out by a newer copy.",
+        "  2026-11-03  2 row(s), 2 replaced, 1 kept out by a newer copy, 1 replaced in older versions.",
         "2 repeated key(s) kept once.",
         "Done.",
         "",
       ].join("\n"),
     );
+  });
+
+  test("on a dry run names the older versions' rows a run would replace", () => {
+    expect(renderBackfill({ ...report, dryRun: true })).toContain(", 1 to replace in older versions.");
   });
 
   test("leaves out the replaced and repeated-key notes when there are none", () => {

@@ -14,6 +14,7 @@ import { EVENTS_ARG, EVENTS_NEED_JSON, eventsOption, eventsRecord } from "../con
 import { dashboardOfferLine, dashboardOffers } from "../dashboard/deployOffer";
 import { branchIdentityWithoutWorkers } from "../feature/identity";
 import { assertProjectDeclaresNoFeatureIds } from "../feature/ratelimits";
+import { assertLakehousesDeployable } from "../lakehouse/project";
 import { assertSnappyAliasesDeployable } from "../lakehouse/snappyAlias";
 import { establishedPending } from "../migrations/pendingCount";
 import { planMigrateProject, readProjectLedger } from "../migrations/run";
@@ -385,6 +386,9 @@ export default withContract(
           // And a Worker whose lakehouse schedules saved queries with no `hysnappy` alias: its first scheduled run
           // would fail to load icebird, in a Workflow nobody watches. `pithy worker sync` writes it.
           if (selection.apps) await assertSnappyAliasesDeployable(projectDir, env ?? LOCAL_ENVIRONMENT);
+          // And Workers that compose one lakehouse differently: two ticks declaring different schedules in code rewrite the
+          // shared schedule rows to their own cadence on every tick, and the windows between are never run.
+          if (selection.apps) await assertLakehousesDeployable(projectDir, env ?? LOCAL_ENVIRONMENT);
 
           const account = await projectCloudflareAccount(projectDir);
           // **The account is settled here, before anything best-effort runs.** `pendingFor` swallows

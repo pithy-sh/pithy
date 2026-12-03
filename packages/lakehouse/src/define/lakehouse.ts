@@ -21,6 +21,11 @@ export interface LakehouseMaterialization {
   readonly into: Table;
 }
 
+/** One system job a lakehouse's Basin declares: the tables it reads across tenants, and how many tenants it covers. */
+export type LakehouseSystemJob =
+  | { readonly tables: readonly string[]; readonly tenants: "all" }
+  | { readonly tables: readonly string[]; readonly tenants: "listed"; readonly maxTenants: number };
+
 /** One named lakehouse: a bucket of Basin tables, each declared once as a Zod object with `defineTable`. */
 export interface LakehouseDefinition<Name extends string = string, T extends readonly Table[] = readonly Table[]> {
   readonly kind: "pithy-lakehouse";
@@ -33,6 +38,12 @@ export interface LakehouseDefinition<Name extends string = string, T extends rea
    * runtime token with Basin Catalog Write and R2 Write, which a scheduled run writes with, for every Worker holding it.
    */
   readonly schedules: boolean;
+  /**
+   * The system jobs that read this lakehouse's tables, by name, as `lakehouse({ systemJobs })` declared them. Set by
+   * `lakehouse()` on the definitions it serves, and passed to every Basin built over them. Absent, or empty, every
+   * cross-tenant read is refused.
+   */
+  readonly systemJobs?: Readonly<Record<string, LakehouseSystemJob>>;
 }
 
 function checkMaterializations(

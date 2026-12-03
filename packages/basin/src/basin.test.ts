@@ -362,6 +362,7 @@ describe("createBasin", () => {
       bytesScanned: 14243,
       cached: false,
     });
+    expect(events[0]).not.toHaveProperty("answeredLocally");
     expect(events[0]?.durationMs).toBeGreaterThanOrEqual(0);
   });
 
@@ -872,6 +873,40 @@ describe("system jobs", () => {
       }),
     ).toThrow(/systemJobs is refused/);
   });
+
+  it("relaxes only the tables a job names, and holds every other table to tenantId = ?", async () => {
+    const stand = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    const { db } = createBasin({
+      tables: [pageViews, sessions],
+      versions: manifest,
+      sql: stand.client,
+      systemJobs: { "daily-rollup": { tables: ["pageViews"], tenants: "all" } },
+    });
+    stand.land("page_views__11111111", [view("acme", "/", "10:00"), view("globex", "/pricing", "11:00")]);
+    expect(await views(db).$systemJob("daily-rollup").execute()).toHaveLength(2);
+    const sessionsRead = db
+      .selectFrom("sessions")
+      .select("sessionId")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .$systemJob("daily-rollup");
+    const refusal = await sessionsRead.execute().catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(BasinSqlError);
+    expect((refusal as BasinSqlError).missing).toEqual(["tenant"]);
+    expect((refusal as BasinSqlError).message).toContain("system job daily-rollup does not cover sessions");
+    expect(stand.queries).toHaveLength(1);
+  });
+
+  it("refuses a job naming a table this Basin does not hold", () => {
+    expect(() =>
+      createBasin({
+        tables: [pageViews],
+        versions: manifest,
+        sql: { query: async () => never() },
+        systemJobs: { "daily-rollup": { tables: ["sessions"], tenants: "all" } },
+      }),
+    ).toThrow(/daily-rollup names sessions, which this Basin does not hold/);
+  });
 });
 
 describe("createBasin backfill", () => {
@@ -900,13 +935,17 @@ describe("createBasin backfill", () => {
           days.push(`${table}:${scope.from.toISOString().slice(0, 10)}`);
           return { replacedRows: 0, writtenRows: records.length, attempts: 1 };
         },
+        async clearDay(_namespace, table, scope) {
+          days.push(`clear ${table}:${scope.from.toISOString().slice(0, 10)}`);
+          return { clearedRows: 0, outranked: [], attempts: 0 };
+        },
       },
     });
     expectTypeOf(basin.backfill<"conversions">)
       .parameter(1)
       .toEqualTypeOf<readonly z.input<typeof conversions.schema>[]>();
     const result = await basin.backfill("conversions", [row]);
-    expect(days).toEqual(["conversions__c0de0002:2026-11-01"]);
+    expect(days).toEqual(["conversions__c0de0002:2026-11-01", "clear conversions__c0de0001:2026-11-01"]);
     expect(result).toMatchObject({ rowsWritten: 1, version: "conversions__c0de0002" });
     await expect(basin.backfill("conversions", [{ ...row, occurredAt: now }])).rejects.toThrow(/live path/);
   });
@@ -925,7 +964,7 @@ describe("createBasin backfill", () => {
 describe("a table with no rows yet", () => {
   const when = new Date("2026-11-01T10:00:00.000Z");
   /** Both tables synced, and only page views' table created, as a sink creates one with its first rows. */
-  function fresh() {
+  function fresh(onQuery?: (event: QueryEvent) => void) {
     const engine = sqliteBasin(
       { format: 1, tables: { pageViews: manifest.tables.pageViews } as typeof manifest.tables },
       () => new DatabaseSync(":memory:"),
@@ -947,6 +986,7 @@ describe("a table with no rows yet", () => {
       versions: manifest,
       sql: engine.client,
       systemJobs: { "site-export": { tenants: "all" } },
+      ...(onQuery === undefined ? {} : { onQuery }),
     });
     return { engine, b };
   }
@@ -996,6 +1036,44 @@ describe("a table with no rows yet", () => {
       )
       .execute();
     expect(notFound).toEqual([{ page: "/pricing" }]);
+  });
+
+  it("answers a bare EXISTS on it false and NOT EXISTS true, with no request", async () => {
+    const { engine, b } = fresh();
+    await countGames(b).execute();
+    const sent = engine.queries.length;
+    const games = b.db.selectFrom("gameEvents").select("playerId");
+    expect(await b.db.selectNoFrom((eb) => eb.exists(games).as("found")).execute()).toEqual([{ found: false }]);
+    expect(await b.db.selectNoFrom((eb) => eb.not(eb.exists(games)).as("missing")).execute()).toEqual([
+      { missing: true },
+    ]);
+    expect(engine.queries).toHaveLength(sent);
+  });
+
+  it("reports a query answered without Basin to onQuery once, with nothing scanned and answeredLocally set", async () => {
+    const events: QueryEvent[] = [];
+    const { b } = fresh((event) => events.push(event));
+    await views(b).select("page").execute();
+    expect(events).toHaveLength(1);
+    expect(events[0]).not.toHaveProperty("answeredLocally");
+
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const compiled = countGames(b).compile();
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const local = { sql: compiled.sql, requestId: "", bytesScanned: 0, durationMs: 0, cached: false };
+    expect(events.slice(1)).toEqual([
+      { ...local, answeredLocally: true },
+      { ...local, answeredLocally: true },
+    ]);
+
+    await b.db
+      .selectFrom("conversions")
+      .select(["tenantId", "goal"])
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .$systemJob("site-export")
+      .execute();
+    expect(events.at(-1)).toMatchObject({ bytesScanned: 0, answeredLocally: true, systemJob: "site-export" });
   });
 
   it("asks Basin once per version, then sends nothing for it, answering a query that reads only it with no request", async () => {

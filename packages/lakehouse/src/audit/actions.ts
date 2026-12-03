@@ -88,21 +88,28 @@ export interface ScheduleAuditEntry {
   readonly action: LakehouseAuditAction;
   readonly outcome?: "success" | "failure" | "denied";
   /**
-   * Who acted: a person or an agent managing the schedule, or `schedule`, the schedule itself on its owner's behalf,
-   * for a run and for the pause a run makes.
+   * Who acted: a person or an agent managing the schedule, `schedule`, the schedule itself on its owner's behalf, for a
+   * run and for the pause a run makes, or `system`, for a run of a schedule declared in code, with the system job it
+   * ran under.
    */
-  readonly actor: QueryPrincipal | { readonly kind: "schedule"; readonly owner: QueryPrincipal };
+  readonly actor:
+    | QueryPrincipal
+    | { readonly kind: "schedule"; readonly owner: QueryPrincipal }
+    | { readonly kind: "system"; readonly job: string | null };
   readonly schedule: string;
+  /** The saved query it runs, or for a schedule declared in code, its name. */
   readonly query: string;
-  /** The organization the schedule runs for. */
-  readonly tenant: string;
+  /** The organization the schedule runs for, or null for a schedule declared in code. */
+  readonly tenant: string | null;
   readonly facts?: Record<string, string | number | boolean | null>;
 }
 
 /**
  * Record one act on a schedule, against the schedule as the resource. A run is recorded as the schedule acting, a
  * `service` principal named `schedule:<id>`, with its owner in `metadata.onBehalfOf` and `metadata.ownerKind`, so the
- * trail says the run was the schedule's and whose power it ran on. A person or an agent managing it is recorded as
+ * trail says the run was the schedule's and whose power it ran on. A run of a schedule declared in code is recorded as
+ * the system, `actorType: "system"` with no id, and the system job it ran under in `metadata.systemJob`, since no
+ * person's power stands behind it. A person or an agent managing it is recorded as
  * {@link recordLakehouseAction} records them.
  */
 export async function recordScheduleAction(emit: AuditEmit, entry: ScheduleAuditEntry): Promise<void> {
@@ -110,14 +117,18 @@ export async function recordScheduleAction(emit: AuditEmit, entry: ScheduleAudit
   const outcome = entry.outcome ?? "success";
   const actor = entry.actor;
   const who =
-    actor.kind === "schedule"
-      ? { actorType: "service" as const, actorId: `schedule:${entry.schedule}` }
-      : {
-          actorType: "user" as const,
-          actorId: actor.id,
-          ...(actor.kind === "agent" ? { actorKind: "agent" as const } : {}),
-        };
-  if (actor.kind === "schedule") {
+    actor.kind === "system"
+      ? { actorType: "system" as const, actorId: null }
+      : actor.kind === "schedule"
+        ? { actorType: "service" as const, actorId: `schedule:${entry.schedule}` }
+        : {
+            actorType: "user" as const,
+            actorId: actor.id,
+            ...(actor.kind === "agent" ? { actorKind: "agent" as const } : {}),
+          };
+  if (actor.kind === "system") {
+    facts.systemJob = actor.job;
+  } else if (actor.kind === "schedule") {
     facts.onBehalfOf = actor.owner.id;
     facts.ownerKind = actor.owner.kind;
     if (actor.owner.kind === "agent") facts.ownerOnBehalfOf = actor.owner.onBehalfOf;

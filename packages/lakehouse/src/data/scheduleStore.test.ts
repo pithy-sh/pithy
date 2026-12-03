@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Kysely } from "kysely";
 import { beforeEach, describe, expect, test } from "vitest";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { sqliteD1 } from "../testing/d1";
 import { isOwner, ownerOf, ScheduleRecord } from "./schedule";
 import { type ScheduleStore, scheduleStore } from "./scheduleStore";
@@ -33,6 +34,9 @@ const record: ScheduleRecord = {
   pausedReason: null,
   pausedAt: null,
   nextWindowStart: T0,
+  materialization: null,
+  systemJob: null,
+  lakehouse: null,
   createdAt: T0,
   updatedAt: T0,
 };
@@ -52,6 +56,7 @@ beforeEach(async () => {
   const d1 = sqliteD1(new DatabaseSync(":memory:"));
   const db = lakehouseDatabase(d1);
   await lakehouse_0001_init.up(db as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(db as unknown as Kysely<unknown>);
   store = scheduleStore(db);
   ledger = windowLedger(d1);
 });

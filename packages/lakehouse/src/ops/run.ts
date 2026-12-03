@@ -105,8 +105,8 @@ export interface MaterializeRun extends MaterializeResult {
   readonly into: string;
 }
 
-/** The Zod schema a field's dates are read through, under any optional, nullable or default wrapper. */
-function takesDate(schema: unknown): boolean {
+/** Whether a parameter's Zod schema takes a date, under any optional, nullable or default wrapper. */
+export function takesDate(schema: unknown): boolean {
   let current = schema;
   for (let depth = 0; depth < 8; depth += 1) {
     if (current instanceof z.ZodDate) return true;

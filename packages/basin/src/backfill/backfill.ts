@@ -3,12 +3,12 @@
 
 import { BasinError } from "../error";
 import type { BackfillScope } from "../iceberg/filter";
-import type { TableWriter } from "../materialize/materialize";
+import type { DayClear, TableWriter, WindowWrite } from "../materialize/materialize";
 import type { StreamType } from "../pipelines/client";
 import { rowKeyColumns } from "../read/targets";
 import { DAY, type Table } from "../table/define";
 import { toCamelCase } from "../table/naming";
-import { sameFields, type VersionManifest } from "../versions/manifest";
+import { sameFields, type TableVersion, type VersionManifest } from "../versions/manifest";
 import { encodeRow, validateRows } from "../write/insert";
 
 /** How one backfill runs. */
@@ -18,8 +18,21 @@ export interface BackfillOptions {
    * nothing names a row to replace. Refused without it.
    */
   readonly append?: boolean;
-  /** Validate and group the rows, report each day and the version they would go to, and write nothing. */
+  /**
+   * Validate and group the rows, report each day, the version they would go to and the rows each older version would
+   * lose, and write nothing. A table with an older version needs the writer for it, to read those days.
+   */
   readonly dryRun?: boolean;
+}
+
+/** What one day of a backfill removed from one older version, or would remove on a dry run. */
+export interface OlderVersionDay {
+  /** The older version's physical table. */
+  readonly tableName: string;
+  /** Rows of that day it held under a key the day wrote, now gone. */
+  readonly rows: number;
+  /** Commits sent until its clear landed. 0 on a dry run. */
+  readonly attempts: number;
 }
 
 /** One UTC day of a backfill. */
@@ -37,6 +50,13 @@ export interface BackfillDayResult {
   readonly supersededRows: number;
   /** Commits sent until that day's landed. 0 on a dry run. */
   readonly attempts: number;
+  /**
+   * Rows of that day older versions held under a key the day wrote, now gone, so every read sees one copy. On a dry
+   * run, the rows a run would remove.
+   */
+  readonly olderRows: number;
+  /** Each older version that held such rows. */
+  readonly olderVersions: readonly OlderVersionDay[];
 }
 
 /** What a backfill did, or would do on a dry run. */
@@ -51,6 +71,8 @@ export interface BackfillResult {
   readonly rowsReplaced: number;
   /** Given rows a newer copy of their key, already in their day, kept out. */
   readonly rowsSuperseded: number;
+  /** Rows older versions held under a written key, removed. On a dry run, the rows a run would remove. */
+  readonly olderRowsReplaced: number;
   /** Rows dropped because another row of the batch, on any day, carried the same key and a read keeps it. */
   readonly duplicates: number;
   /** Each day, oldest first. */
@@ -141,8 +163,11 @@ function onePerKey(table: Table, key: readonly string[], rows: readonly Record<s
  * Write history into a table a sink writes, each row into its own day: validate every row, refuse one newer
  * than `now - maxLateness`, group by UTC day of the time field, then commit each day on its own, oldest first,
  * into the newest version. Each row's `__ingest_ts` is its own time, so a read bounded on the time field
- * prunes to it. On a keyed table a day's commit replaces that day's rows carrying a written key, so a rerun
- * leaves one copy; a table with no key needs `append`.
+ * prunes to it. On a keyed table a day's commit replaces that day's rows carrying a written key, and a commit to
+ * each older version then removes that day's rows carrying one, so a rerun leaves one copy across every version; a
+ * table with no key needs `append`. On a latest-wins table a key an older version holds a copy of that a read keeps
+ * over the given row is not written, and its copies stay. A dry run reads each older version's day and counts what
+ * would go, so it needs the writer when the table has an older version.
  */
 export async function runBackfill(
   context: BackfillContext,
@@ -211,12 +236,21 @@ export async function runBackfill(
     rowsWritten: dryRun ? 0 : results.reduce((sum, day) => sum + day.rows, 0),
     rowsReplaced: results.reduce((sum, day) => sum + day.replacedRows, 0),
     rowsSuperseded: results.reduce((sum, day) => sum + day.supersededRows, 0),
+    olderRowsReplaced: results.reduce((sum, day) => sum + day.olderRows, 0),
     duplicates,
     days: results,
     durationMs: context.now().getTime() - started,
   });
 
-  if (options.dryRun === true) {
+  const scopeOf = (day: number): BackfillScope => ({
+    timeColumn: table.timeColumn,
+    from: new Date(day * DAY),
+    to: new Date((day + 1) * DAY),
+    key,
+    ...(table.latestWins === undefined ? {} : { order: table.latestWins.orderColumn }),
+  });
+  const older = key === undefined ? [] : olderVersions(entry.versions, newest.tableName, key);
+  if (options.dryRun === true && older.length === 0) {
     return report(
       grouped.map((group) => ({
         day: label(group.day),
@@ -224,41 +258,190 @@ export async function runBackfill(
         replacedRows: 0,
         supersededRows: 0,
         attempts: 0,
+        olderRows: 0,
+        olderVersions: [],
       })),
       true,
     );
   }
   const writer = context.writer;
-  if (writer === undefined) throw refused(name, "no writer was given. Pass createBasin({ writer }).");
+  if (writer === undefined) {
+    throw refused(
+      name,
+      options.dryRun === true
+        ? "no writer was given, and a dry run reads what each older version holds of a day. Pass createBasin({ writer })."
+        : "no writer was given. Pass createBasin({ writer }).",
+    );
+  }
+  /**
+   * Each older version's day cleared of the records' keys, or counted on a dry run, keeping those that held some. A
+   * failure is restated by `failure`, which names the version.
+   */
+  const sweep = async (
+    scope: BackfillScope,
+    records: readonly Record<string, unknown>[],
+    dryRun: boolean,
+    failure: (tableName: string, error: unknown) => BasinError,
+  ) => {
+    const cleared: OlderVersionDay[] = [];
+    for (const version of older) {
+      let done: DayClear | undefined;
+      try {
+        done = await clearOlder(writer, entry.namespace, version, scope, records, dryRun);
+      } catch (error) {
+        throw failure(version.tableName, error);
+      }
+      if (done !== undefined && done.clearedRows > 0) {
+        cleared.push({ tableName: version.tableName, rows: done.clearedRows, attempts: dryRun ? 0 : done.attempts });
+      }
+    }
+    return cleared;
+  };
 
   const results: BackfillDayResult[] = [];
   for (const group of grouped) {
-    const scope: BackfillScope = {
-      timeColumn: table.timeColumn,
-      from: new Date(group.day * DAY),
-      to: new Date((group.day + 1) * DAY),
-      key,
-      ...(table.latestWins === undefined ? {} : { order: table.latestWins.orderColumn }),
-    };
-    try {
-      const written = await writer.backfillDay(
-        entry.namespace,
-        newest.tableName,
-        scope,
-        group.rows.map((row) => encodeRow(table, row)),
-      );
-      results.push({
-        day: label(group.day),
-        rows: written.writtenRows,
-        replacedRows: written.replacedRows,
-        supersededRows: group.rows.length - written.writtenRows,
-        attempts: written.attempts,
-      });
-    } catch (error) {
-      throw dayFailure(name, newest.tableName, label(group.day), results, grouped.length, key !== undefined, error);
+    const scope = scopeOf(group.day);
+    const day = label(group.day);
+    const failed = (error: unknown) =>
+      dayFailure(name, newest.tableName, day, results, grouped.length, key !== undefined, error);
+    const unread = (tableName: string, error: unknown) =>
+      readFailure(name, newest.tableName, tableName, day, results, grouped.length, options.dryRun === true, error);
+    const encoded = group.rows.map((row) => encodeRow(table, row));
+    let records = encoded;
+    if (scope.order !== undefined) {
+      const beaten = new Set<number>();
+      for (const version of older) {
+        let probe: DayClear | undefined;
+        try {
+          probe = await clearOlder(writer, entry.namespace, version, scope, encoded, true);
+        } catch (error) {
+          throw unread(version.tableName, error);
+        }
+        for (const index of probe?.outranked ?? []) beaten.add(index);
+      }
+      records = encoded.filter((_, index) => !beaten.has(index));
     }
+    if (options.dryRun === true) {
+      const counted = await sweep(scope, records, true, unread);
+      results.push({
+        day,
+        rows: group.rows.length,
+        replacedRows: 0,
+        supersededRows: 0,
+        attempts: 0,
+        olderRows: counted.reduce((sum, version) => sum + version.rows, 0),
+        olderVersions: counted,
+      });
+      continue;
+    }
+
+    let written: WindowWrite;
+    try {
+      written =
+        records.length === 0
+          ? { writtenRows: 0, replacedRows: 0, attempts: 0 }
+          : await writer.backfillDay(entry.namespace, newest.tableName, scope, records);
+    } catch (error) {
+      throw failed(error);
+    }
+    const cleared = await sweep(scope, records, false, (tableName, error) =>
+      clearFailure(name, newest.tableName, tableName, day, results.length + 1, grouped.length, error),
+    );
+    results.push({
+      day,
+      rows: written.writtenRows,
+      replacedRows: written.replacedRows,
+      supersededRows: group.rows.length - written.writtenRows,
+      attempts: written.attempts,
+      olderRows: cleared.reduce((sum, version) => sum + version.rows, 0),
+      olderVersions: cleared,
+    });
   }
-  return report(results, false);
+  return report(results, options.dryRun === true);
+}
+
+/**
+ * The older versions a day's written keys are cleared from, oldest first: every one but the newest's own table,
+ * each once, that holds every key column. A version lacking one reads it as `NULL`, so it holds no copy of a key.
+ */
+function olderVersions(versions: readonly TableVersion[], newest: string, key: readonly string[]): TableVersion[] {
+  const seen = new Set<string>([newest]);
+  return versions.filter((version) => {
+    if (seen.has(version.tableName)) return false;
+    seen.add(version.tableName);
+    return key.every((column) => version.fields.some((field) => field.name === column));
+  });
+}
+
+/** One older version's day cleared, or counted on a dry run. A version whose table the sink never made holds none. */
+async function clearOlder(
+  writer: TableWriter,
+  namespace: string,
+  version: TableVersion,
+  scope: BackfillScope,
+  records: readonly Readonly<Record<string, unknown>>[],
+  dryRun: boolean,
+): Promise<DayClear | undefined> {
+  if (records.length === 0) return undefined;
+  try {
+    return await writer.clearDay(namespace, version.tableName, scope, records, dryRun ? { dryRun } : undefined);
+  } catch (error) {
+    if (error instanceof BasinError && error.kind === "not_found") return undefined;
+    throw error;
+  }
+}
+
+/** A clear of an older version that failed after the day landed in the newest, restated with what it left. */
+function clearFailure(
+  name: string,
+  version: string,
+  olderTable: string,
+  day: string,
+  done: number,
+  total: number,
+  error: unknown,
+): BasinError {
+  const retryable = error instanceof BasinError && TRANSIENT.has(error.kind);
+  const message =
+    `backfill ${name}: clearing ${day} from ${olderTable} failed, ${retryable ? "retryable" : "final"}. ${done} of ${total} days were committed to ${version}, through ${day}, and ${olderTable} still holds older copies of that day's keys, so a plain read counts them twice until a rerun succeeds. A rerun replaces what landed, so it leaves one copy. ${error instanceof Error ? error.message : ""}`.trim();
+  return restated(error, message, retryable);
+}
+
+/**
+ * A read of an older version's day that failed: a dry run's count, or the latest-wins ranking before a day's commit.
+ * Nothing of that day was written, so it says what earlier days committed, and a dry run commits none.
+ */
+function readFailure(
+  name: string,
+  version: string,
+  olderTable: string,
+  day: string,
+  done: readonly BackfillDayResult[],
+  total: number,
+  dryRun: boolean,
+  error: unknown,
+): BasinError {
+  const retryable = error instanceof BasinError && TRANSIENT.has(error.kind);
+  const committed = dryRun
+    ? "A dry run commits nothing, so nothing landed."
+    : `${done.length === 0 ? "No day was committed." : `${done.length} of ${total} days were committed to ${version}, through ${done.at(-1)?.day}.`} A rerun replaces what landed, so it leaves one copy.`;
+  const message =
+    `backfill ${name}: reading ${day} of ${olderTable} failed, ${retryable ? "retryable" : "final"}${dryRun ? "" : ", before that day's commit"}. ${committed} ${error instanceof Error ? error.message : ""}`.trim();
+  return restated(error, message, retryable);
+}
+
+/** A failure restated with a message of its own, keeping what Basin said of it. */
+function restated(error: unknown, message: string, retryable: boolean): BasinError {
+  if (error instanceof BasinError) {
+    return new BasinError(error.kind, message, {
+      retryable,
+      cause: error,
+      ...(error.status === undefined ? {} : { status: error.status }),
+      ...(error.code === undefined ? {} : { code: error.code }),
+      ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
+    });
+  }
+  return new BasinError("refused", message, { retryable: false, cause: error });
 }
 
 /** A day's commit that failed, restated with what the days before it left and whether a rerun can succeed. */
@@ -288,14 +471,5 @@ function dayFailure(
   const retryable = error instanceof BasinError && TRANSIENT.has(error.kind);
   const message =
     `backfill ${name}: the commit for ${day} failed, ${retryable ? "retryable" : "final"}. ${committed} ${rerun} ${error instanceof Error ? error.message : ""}`.trim();
-  if (error instanceof BasinError) {
-    return new BasinError(error.kind, message, {
-      retryable,
-      cause: error,
-      ...(error.status === undefined ? {} : { status: error.status }),
-      ...(error.code === undefined ? {} : { code: error.code }),
-      ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
-    });
-  }
-  return new BasinError("refused", message, { retryable: false, cause: error });
+  return restated(error, message, retryable);
 }

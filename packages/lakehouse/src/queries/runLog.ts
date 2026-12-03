@@ -14,12 +14,27 @@ export const QueryRun = z
       .describe(
         "The run's id: its schedule, window and claim for a scheduled run, a random id for any other. An append retried after Basin took it carries the same id, and the deduped read keeps one row per id.",
       ),
-    queryName: z.string().nullable().describe("The saved query that ran, by name, or null for an ad-hoc run."),
+    queryName: z
+      .string()
+      .nullable()
+      .describe(
+        "The saved query that ran, by name, or null for an ad-hoc run and a run of a schedule declared in code.",
+      ),
     kind: z
       .enum(["named", "adhoc", "scheduled"])
-      .describe("Whether a saved query ran by name, an ad-hoc one ran, or a schedule ran a saved query."),
-    callerKind: z.enum(["person", "agent"]).describe("Whether a person or an agent ran it, or owns the schedule."),
-    callerId: z.string().describe("Who ran it: a person's user id, or an agent's id. A schedule's owner for its runs."),
+      .describe(
+        "Whether a saved query ran by name, an ad-hoc one ran, or a schedule ran a saved query or a declared materialization.",
+      ),
+    callerKind: z
+      .enum(["person", "agent", "system"])
+      .describe(
+        "Whether a person or an agent ran it or owns the schedule, or the system ran a schedule declared in code.",
+      ),
+    callerId: z
+      .string()
+      .describe(
+        "Who ran it: a person's user id, or an agent's id. A schedule's owner for its runs. For a schedule declared in code, the system job it ran under, or `system` when it names none.",
+      ),
     organizationId: z
       .string()
       .nullable()

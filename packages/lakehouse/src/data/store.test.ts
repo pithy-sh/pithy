@@ -6,6 +6,7 @@ import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { Kysely } from "kysely";
 import { beforeEach, describe, expect, test } from "vitest";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { ParameterDeclarations } from "../queries/declarations";
 import { QuerySpec } from "../queries/spec";
 import { sqliteD1 } from "../testing/d1";
@@ -34,6 +35,7 @@ beforeEach(async () => {
   connection = new DatabaseSync(":memory:");
   const db = lakehouseDatabase(sqliteD1(connection));
   await lakehouse_0001_init.up(db as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(db as unknown as Kysely<unknown>);
   store = savedQueryStore(db);
 });
 

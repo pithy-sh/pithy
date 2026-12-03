@@ -238,6 +238,9 @@ describe("writeLakehouseSeed, rows older than now - maxLateness", () => {
       backfillDay: async () => {
         throw new BasinError("auth", "catalog refused the token", { status: 403 });
       },
+      clearDay: async () => {
+        throw new BasinError("auth", "catalog refused the token", { status: 403 });
+      },
     };
     const group = lakehouseSeedGroup(analytics, "pageViews", [pastRow("old-1", new Date("2026-10-29T09:00:00.000Z"))]);
     const failure = await writeLakehouseSeed(group, {

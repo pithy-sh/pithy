@@ -10,7 +10,7 @@ import type { Kysely } from "kysely";
 import { LakehouseAuditActions, recordScheduleAction } from "../audit/actions";
 import { ERASED_PRINCIPAL } from "../data/identity";
 import type { SavedQueryRecord } from "../data/records";
-import { ownerOf, type PauseReason, ScheduleRecord } from "../data/schedule";
+import { isSystemSchedule, ownerOf, type PauseReason, ScheduleRecord } from "../data/schedule";
 import type { ScheduleStore } from "../data/scheduleStore";
 import type { SavedQueryStore } from "../data/store";
 import type { WindowLedger } from "../data/windowLedger";
@@ -25,6 +25,7 @@ import { effectiveCeiling, runValues } from "./check";
 import { scheduledMaterialization } from "./materialization";
 import type { OwnerCheck } from "./owner";
 import type { ScheduleRunParams } from "./specs";
+import { SYSTEM_OWNER, type SystemSchedule, systemRunParams } from "./system";
 
 /** A step's retry policy, as the platform's `step.do(name, config, fn)` takes it. */
 export interface StepRetries {
@@ -59,8 +60,17 @@ export interface ScheduleRunDeps {
   readonly owner: OwnerCheck;
   /** The lakehouse surface: the plan a ceiling reads, and the run log a run appends to. */
   readonly lakehouse: () => QueryLakehouse;
-  /** Run one materialization into its target. Throws what `materialize()` throws, retryable or final. */
-  readonly materialize: (materialization: Materialization, into: Table) => Promise<MaterializeResult>;
+  /**
+   * Run one materialization into its target, with its parameters: none for a saved query's, bound already, and the
+   * window and fixed arguments for a declared one. Throws what `materialize()` throws, retryable or final.
+   */
+  readonly materialize: (
+    materialization: Materialization,
+    into: Table,
+    params?: Record<string, unknown>,
+  ) => Promise<MaterializeResult>;
+  /** The schedule `lakehouse({ schedules })` declares that a system row is, or undefined when it declares none. */
+  readonly system?: (row: ScheduleRecord) => SystemSchedule | undefined;
   readonly emit: AuditEmit;
   readonly now?: () => Date;
 }
@@ -142,6 +152,29 @@ export function scheduledRunId(params: ScheduleRunParams): string {
   return `${params.scheduleId}/${params.windowStart}/${params.attempt}`;
 }
 
+/**
+ * Who a scheduled run is recorded as in the run log: the schedule's owner, or for a schedule declared in code the
+ * system, under the system job it runs under, with no saved query and no organization.
+ */
+export function runCaller(
+  schedule: ScheduleRecord,
+): Pick<QueryRun, "queryName" | "callerKind" | "callerId" | "organizationId"> {
+  if (isSystemSchedule(schedule)) {
+    return {
+      queryName: null,
+      callerKind: "system",
+      callerId: schedule.systemJob ?? SYSTEM_OWNER,
+      organizationId: null,
+    };
+  }
+  return {
+    queryName: schedule.queryName,
+    callerKind: schedule.ownerKind,
+    callerId: schedule.ownerId,
+    organizationId: schedule.organizationId,
+  };
+}
+
 /** The run-log row for periods a schedule skipped: one row spanning them, run as the schedule's owner. */
 export function skippedRun(
   schedule: ScheduleRecord,
@@ -152,11 +185,8 @@ export function skippedRun(
 ): QueryRun {
   return {
     runId,
-    queryName: schedule.queryName,
+    ...runCaller(schedule),
     kind: "scheduled",
-    callerKind: schedule.ownerKind,
-    callerId: schedule.ownerId,
-    organizationId: schedule.organizationId,
     outcome: "skipped",
     bytesScanned: 0,
     durationMs: 0,
@@ -209,6 +239,7 @@ export async function runSchedule(
   > {
     const schedule = await deps.schedules.get(params.scheduleId);
     if (schedule === undefined) return { schedule: undefined };
+    if (isSystemSchedule(schedule)) return { schedule, record: undefined };
     return { schedule, record: await deps.queries.get(schedule.queryName) };
   }
 
@@ -217,6 +248,27 @@ export async function runSchedule(
       id: schedule.ownerOnBehalfOf ?? schedule.ownerId,
       organizationId: schedule.organizationId,
     });
+  }
+
+  /** A schedule declared in code: its materialization, with the window and its fixed arguments, as the system. */
+  async function materializeDeclared(schedule: ScheduleRecord): Promise<Written> {
+    const declared = deps.system?.(schedule);
+    if (declared === undefined) {
+      return { state: "failed", detail: `${schedule.queryName} is no longer declared in lakehouse({ schedules }).` };
+    }
+    try {
+      const { materialization, into } = declared.declared;
+      const result = await deps.materialize(materialization, into, systemRunParams(declared, span));
+      return {
+        state: "written",
+        rowsWritten: result.rowsWritten,
+        bytesScanned: result.bytesScanned,
+        durationMs: Math.round(result.durationMs),
+      };
+    } catch (error) {
+      if (isRetryable(error)) throw error;
+      return { state: "failed", detail: messageOf(error) };
+    }
   }
 
   const decide = async (): Promise<Decision> => {
@@ -235,6 +287,11 @@ export async function runSchedule(
       return { state: "stop", reason: "paused" };
     }
     const { schedule, record } = loaded;
+    if (isSystemSchedule(schedule)) {
+      return deps.system?.(schedule) === undefined
+        ? { state: "failed", detail: `${schedule.queryName} is no longer declared in lakehouse({ schedules }).` }
+        : { state: "run", estimate: null, ceiling: null };
+    }
     if (record === undefined) {
       return {
         state: "refused",
@@ -305,6 +362,9 @@ export async function runSchedule(
       ? await step
           .do("materialize", MATERIALIZE_RETRIES, async (): Promise<Written> => {
             const loaded = await load();
+            if (loaded.schedule !== undefined && isSystemSchedule(loaded.schedule)) {
+              return materializeDeclared(loaded.schedule);
+            }
             if (loaded.schedule === undefined || loaded.record === undefined) {
               return { state: "failed", detail: "The schedule or its saved query was deleted during the run." };
             }
@@ -402,14 +462,12 @@ export async function runSchedule(
       }
       return;
     }
-    const owner = schedule === undefined ? null : ownerOf(schedule);
     const row: QueryRun = {
       runId,
-      queryName: schedule?.queryName ?? "unknown",
+      ...(schedule === undefined
+        ? { queryName: "unknown", callerKind: "person", callerId: "unknown", organizationId: null }
+        : runCaller(schedule)),
       kind: "scheduled",
-      callerKind: owner?.kind ?? "person",
-      callerId: owner?.id ?? "unknown",
-      organizationId: schedule?.organizationId ?? null,
       outcome: result.outcome,
       bytesScanned: written.state === "written" ? written.bytesScanned : 0,
       durationMs:
@@ -431,25 +489,29 @@ export async function runSchedule(
     await step.do("audit", async () => {
       const schedule = await recordedSchedule();
       if (schedule === undefined) return;
-      const owner = ownerOf(schedule);
+      const system = isSystemSchedule(schedule);
+      const actor = system
+        ? { kind: "system" as const, job: schedule.systemJob }
+        : { kind: "schedule" as const, owner: ownerOf(schedule) };
       if (paused && refused) {
         await recordScheduleAction(deps.emit, {
           action: LakehouseAuditActions.schedulePaused,
-          actor: { kind: "schedule", owner },
+          actor,
           schedule: schedule.id,
           query: schedule.queryName,
-          tenant: schedule.organizationId,
+          tenant: system ? null : schedule.organizationId,
           facts: { reason: decision.reason },
         });
       }
       await recordScheduleAction(deps.emit, {
         action: LakehouseAuditActions.scheduleRun,
         outcome: result.outcome === "success" ? "success" : refused ? "denied" : "failure",
-        actor: { kind: "schedule", owner },
+        actor,
         schedule: params.scheduleId,
         query: schedule.queryName,
-        tenant: schedule.organizationId,
+        tenant: system ? null : schedule.organizationId,
         facts: {
+          ...(system ? { materialization: schedule.materialization } : {}),
           windowStart: params.windowStart,
           windowEnd: params.windowEnd,
           ...(written.state === "written"

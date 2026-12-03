@@ -64,6 +64,20 @@ describe("parseSystemJobs", () => {
     });
   });
 
+  it("reads the tables a job names, and leaves a job that names none covering every table", () => {
+    expect(
+      parseSystemJobs({
+        rollup: { tenants: "all", tables: ["pageViews"] },
+        export: { tenants: "listed", tables: ["pageViews", "sessions"] },
+        wide: { tenants: "all" },
+      }),
+    ).toEqual({
+      rollup: { tenants: "all", tables: ["pageViews"] },
+      export: { tenants: "listed", maxTenants: 1000, tables: ["pageViews", "sessions"] },
+      wide: { tenants: "all" },
+    });
+  });
+
   it("is empty when nothing is declared", () => {
     expect(parseSystemJobs(undefined)).toEqual({});
   });
@@ -75,6 +89,8 @@ describe("parseSystemJobs", () => {
     ["a fractional cap", { a: { tenants: "listed", maxTenants: 1.5 } }],
     ["a name that is not kebab-case", { "Session Closure": { tenants: "all" } }],
     ["an empty name", { "": { tenants: "all" } }],
+    ["an empty table list, which would relax nothing", { a: { tenants: "all", tables: [] } }],
+    ["an empty table name", { a: { tenants: "all", tables: [""] } }],
   ])("refuses %s", (_, declared) => {
     const error = refused(() => parseSystemJobs(declared as never));
     expect(error).toBeInstanceOf(BasinError);
@@ -251,6 +267,24 @@ describe("SystemJobs", () => {
     const plain = bounded(db).where("tenant_id", "=", "acme").compile();
     expect(jobs.jobOf(job.query)).toBe("session-closure");
     expect(jobs.jobOf(plain.query)).toBeUndefined();
+  });
+
+  it("relaxes only the guarded tables a job names, by the table each guarded name reads", () => {
+    const jobs = new SystemJobs(parseSystemJobs({ rollup: { tenants: "all", tables: ["titles"] } }));
+    const db = new Kysely<Database>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [jobs.reader, jobs.guard(guarded, { "analytics.page_views": "pageViews" }), jobs.recorder],
+    });
+    const error = refused(() => bounded(db).$systemJob("rollup").compile());
+    expect(error).toBeInstanceOf(BasinSqlError);
+    expect((error as BasinSqlError).missing).toEqual(["tenant"]);
+    expect(error.message).toContain("system job rollup does not cover analytics.page_views");
+    const covering = new SystemJobs(parseSystemJobs({ rollup: { tenants: "all", tables: ["pageViews"] } }));
+    const covered = new Kysely<Database>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [covering.reader, covering.guard(guarded, { "analytics.page_views": "pageViews" }), covering.recorder],
+    });
+    expect(() => bounded(covered).$systemJob("rollup").compile()).not.toThrow();
   });
 
   it("knows which jobs are declared", () => {
