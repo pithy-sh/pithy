@@ -69,7 +69,11 @@ export interface BasinEmulator {
    * schema change mints a version and the old one keeps its table. The manifest is kept beside the data.
    */
   sync(tables: readonly Table[]): Promise<VersionManifest>;
-  /** A stand-in for a Worker's stream binding, writing to the newest version of a table. */
+  /**
+   * A stand-in for a Worker's stream binding to the newest version's stream. Each `send` writes the version that
+   * stream feeds then: a stable stream's binding follows every schema-change sync, and a binding whose stream a sync
+   * retires stays on the last version that stream fed, its own version's table for a `stream: "fixed"` binding.
+   */
   stream(table: string): StreamBinding;
   /**
    * Deletes on the local tables, as `createCatalogDeleter` makes them on Basin: pass it to
@@ -129,6 +133,7 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
   let manifest = readManifest(manifestFile);
   const store = await BasinStore.open(join(path, `${bucket}.duckdb`));
   let streams = liveStreams(manifest);
+  const lastFed = new Map(streams);
   let nonNullable = requiredColumns(manifest);
 
   const server = createServer(
@@ -192,6 +197,7 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
       }
       writeManifest(manifestFile, manifest);
       streams = liveStreams(manifest);
+      for (const [id, target] of streams) lastFed.set(id, target);
       nonNullable = requiredColumns(manifest);
       return withEndpoints(manifest, origin);
     },
@@ -200,9 +206,10 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
       if (newest === undefined || newest.streamId === null) {
         throw new BasinError("refused", `${table} has no live stream here. Pass it to sync() first.`);
       }
-      const target = streams.get(newest.streamId) as NonNullable<ReturnType<typeof streams.get>>;
+      const streamId = newest.streamId;
       return {
         async send(records) {
+          const target = lastFed.get(streamId) as NonNullable<ReturnType<typeof lastFed.get>>;
           await store.append(
             {
               namespace: target.namespace,
