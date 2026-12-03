@@ -3,8 +3,9 @@
 
 import { describe, expect, it } from "vitest";
 import { BasinError } from "../error";
+import type { Fetch } from "../rest/http";
 import { interactions, manifest, pageViews } from "../testing/exampleTables";
-import { fakeFetch } from "../testing/fakeFetch";
+import { fakeFetch, type RecordedRequest } from "../testing/fakeFetch";
 import { ingestCommitted } from "../testing/probe";
 import type { TableVersion } from "../versions/manifest";
 import { encodeRow, insertRows, MAX_INGEST_BYTES, type StreamBinding } from "./insert";
@@ -210,5 +211,159 @@ describe("insertRows", () => {
     await expect(
       insertRows(pageViews, newest, [view(now)], { token: "t", fetch: odd.fetch }, now),
     ).rejects.toMatchObject({ kind: "invalid_response" });
+  });
+});
+
+describe("insertRows, when a request of a split batch fails", () => {
+  const page = "/".padEnd(1024 * 1024, "x");
+  /** Ten rows of about 1 MB: requests of three, three, three and one. */
+  const rows = Array.from({ length: 10 }, (_, index) => view(now, `${page}${index}`));
+  const first = rows.slice(0, 3);
+  const second = rows.slice(3, 6);
+  const rest = rows.slice(6);
+
+  /** A fetch that answers `fail` to the `at`th ingest request and commits every other. */
+  function failingAt(at: number, fail: (request: RecordedRequest) => Response | Promise<Response>): Fetch {
+    const fake = fakeFetch({
+      method: "POST",
+      url: ENDPOINT,
+      reply: (request) => ({ json: ingestCommitted((request.body as unknown[]).length) }),
+    });
+    let seen = 0;
+    return async (input, init) => {
+      seen += 1;
+      if (seen !== at) return fake.fetch(input, init);
+      await fake.fetch(input, init);
+      return fail(fake.requests.at(-1) as RecordedRequest);
+    };
+  }
+
+  async function failure(fetch: Fetch): Promise<BasinError> {
+    const error = await insertRows(pageViews, newest, rows, { token: "t", fetch }, now).catch(
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(BasinError);
+    return error as BasinError;
+  }
+
+  it("reports a refused request's rows as not sent, with every earlier request's as committed", async () => {
+    const error = await failure(failingAt(2, () => Response.json({ success: false }, { status: 400 })));
+    expect(error.kind).toBe("rejected");
+    expect(error.status).toBe(400);
+    expect(error.partial?.committed).toEqual(first);
+    expect(error.partial?.unknown).toEqual([]);
+    expect(error.partial?.notSent).toEqual([...second, ...rest]);
+    expect(error.message).toContain("3 rows were committed, 0 are unknown and 7 were not sent");
+  });
+
+  it("reports a timed-out request's rows as unknown, never as committed or not sent", async () => {
+    const error = await failure(
+      failingAt(2, () => {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }),
+    );
+    expect(error.kind).toBe("network");
+    expect(error.partial?.committed).toEqual(first);
+    expect(error.partial?.unknown).toEqual(second);
+    expect(error.partial?.notSent).toEqual(rest);
+    expect(error.message).toContain("3 rows were committed, 3 are unknown and 4 were not sent");
+  });
+
+  it("reports a gateway timeout as unknown, since the request may have landed behind it", async () => {
+    const error = await failure(failingAt(2, () => new Response("", { status: 504 })));
+    expect(error.kind).toBe("edge");
+    expect(error.partial?.unknown).toEqual(second);
+    expect(error.partial?.notSent).toEqual(rest);
+  });
+
+  it.each([500, 502, 503, 520, 522, 524])(
+    "reports an HTTP %i as unknown, since a gateway or edge page can stand in front of a request that landed",
+    async (status) => {
+      const error = await failure(failingAt(2, () => new Response("<html>", { status })));
+      expect(error.kind).toBe("edge");
+      expect(error.partial?.committed).toEqual(first);
+      expect(error.partial?.unknown).toEqual(second);
+      expect(error.partial?.notSent).toEqual(rest);
+    },
+  );
+
+  it("reports only a 4xx answer as refused", async () => {
+    for (const status of [400, 404, 413, 429]) {
+      const error = await failure(failingAt(2, () => Response.json({ success: false }, { status })));
+      expect(error.partial?.unknown).toEqual([]);
+      expect(error.partial?.notSent).toEqual([...second, ...rest]);
+    }
+  });
+
+  it("reports a request whose reply cannot be read as unknown", async () => {
+    const unreadable = await failure(failingAt(2, () => new Response("<html>", { status: 200 })));
+    expect(unreadable.kind).toBe("invalid_response");
+    expect(unreadable.partial?.unknown).toEqual(second);
+
+    const lost = await failure(
+      failingAt(
+        2,
+        () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error("connection reset"));
+              },
+            }),
+          ),
+      ),
+    );
+    expect(lost.kind).toBe("network");
+    expect(lost.partial?.unknown).toEqual(second);
+    expect(lost.partial?.notSent).toEqual(rest);
+  });
+
+  it("reports a failure on the first request with nothing committed, and one on the last with nothing left", async () => {
+    const atFirst = await failure(failingAt(1, () => Response.json({ success: false }, { status: 400 })));
+    expect(atFirst.partial).toEqual({ committed: [], unknown: [], notSent: rows });
+    const atLast = await failure(failingAt(4, () => Response.json({ success: false }, { status: 400 })));
+    expect(atLast.partial).toEqual({ committed: rows.slice(0, 9), unknown: [], notSent: rows.slice(9) });
+  });
+
+  it("keeps the caller's own row objects, in input order", async () => {
+    const error = await failure(failingAt(3, () => Response.json({ success: false }, { status: 400 })));
+    const sets = error.partial as NonNullable<BasinError["partial"]>;
+    expect([...sets.committed, ...sets.unknown, ...sets.notSent].every((row, index) => row === rows[index])).toBe(true);
+  });
+
+  it("is never retryable as a whole, since sending the batch again writes the committed rows twice", async () => {
+    const error = await failure(failingAt(2, () => new Response("", { status: 503 })));
+    expect(error.kind).toBe("edge");
+    expect(error.retryable).toBe(false);
+    expect(error.partial?.unknown).toEqual(second);
+    expect(error.partial?.notSent).toEqual(rest);
+  });
+
+  it("carries no sets when the batch fit one request, which fails as a whole", async () => {
+    const refused = fakeFetch({ method: "POST", url: ENDPOINT, reply: { status: 503, text: "" } });
+    const error = (await insertRows(pageViews, newest, [view(now)], { token: "t", fetch: refused.fetch }, now).catch(
+      (thrown: unknown) => thrown,
+    )) as BasinError;
+    expect(error.kind).toBe("edge");
+    expect(error.retryable).toBe(true);
+    expect(error.partial).toBeUndefined();
+    const silent: Fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+    const lost = (await insertRows(pageViews, newest, [view(now)], { token: "t", fetch: silent }, now).catch(
+      (thrown: unknown) => thrown,
+    )) as BasinError;
+    expect(lost.kind).toBe("network");
+    expect(lost.partial).toBeUndefined();
+  });
+
+  it("carries no sets through a stream binding, which sends the batch in one call", async () => {
+    const refusal = new Error("binding refused");
+    const binding: StreamBinding = {
+      send: async () => {
+        throw refusal;
+      },
+    };
+    await expect(insertRows(pageViews, newest, rows, { bindings: { pageViews: binding } }, now)).rejects.toBe(refusal);
   });
 });

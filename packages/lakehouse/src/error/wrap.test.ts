@@ -3,9 +3,11 @@
 
 import { BasinError, type BasinErrorKind } from "@pithy-sh/basin/src/error";
 import { NotFoundError, PithyError } from "@pithy-sh/core/src/error/pithyError";
+import { createLogger } from "@pithy-sh/core/src/logger/logger";
+import { serializeRecord } from "@pithy-sh/core/src/logger/record";
 import { BasinSqlError } from "kysely-basin/src/error";
 import { describe, expect, test } from "vitest";
-import { isBasinError, isBasinSqlError, shielded, toLakehouseError, translated } from "./wrap";
+import { isBasinError, isBasinSqlError, partialInsertOf, shielded, toLakehouseError, translated } from "./wrap";
 
 function codeOf(error: unknown): string {
   return error instanceof PithyError ? error.payload.code : "not a PithyError";
@@ -63,6 +65,41 @@ describe("toLakehouseError", () => {
     expect(isBasinError(copy)).toBe(true);
     expect(isBasinSqlError(Object.assign(new Error("x"), { name: "BasinSqlError" }))).toBe(true);
     expect(isBasinError(new Error("x"))).toBe(false);
+  });
+});
+
+describe("partialInsertOf", () => {
+  const partial = { committed: [{ id: 1 }], unknown: [{ id: 2 }], notSent: [{ id: 3 }, { id: 4 }] };
+  const split = new BasinError("network", "POST https://ingest got no answer. It was request 2 of 3.", { partial });
+
+  test("reads the three sets off the translated error, and names their counts in its detail", () => {
+    const mapped = toLakehouseError(split) as PithyError;
+    expect(codeOf(mapped)).toBe("core/upstream_failed");
+    expect(partialInsertOf(mapped)).toBe(partial);
+    expect(mapped.payload.detail).toContain("committed 1, unknown 1, not sent 2");
+  });
+
+  test("writes no row into a log line of the translated error, only the counts", () => {
+    const rows = { committed: [{ email: "a@example.com" }], unknown: [], notSent: [{ email: "b@example.com" }] };
+    const lines: string[] = [];
+    const log = createLogger({ level: "debug", sink: (record) => lines.push(serializeRecord(record)) });
+    log.error("request failed", { error: toLakehouseError(new BasinError("edge", "x", { partial: rows })) });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("committed 1, unknown 0, not sent 1");
+    expect(lines[0]).not.toContain("example.com");
+  });
+
+  test("reads them off the BasinError itself, and off a second copy of the class", () => {
+    expect(partialInsertOf(split)).toBe(partial);
+    const copy = Object.assign(new Error("x"), { name: "BasinError", kind: "network", partial });
+    expect(partialInsertOf(copy)).toBe(partial);
+  });
+
+  test("is undefined for any other failure", () => {
+    expect(partialInsertOf(toLakehouseError(new BasinError("edge", "x")))).toBeUndefined();
+    expect(partialInsertOf(new NotFoundError())).toBeUndefined();
+    expect(partialInsertOf(new Error("x"))).toBeUndefined();
+    expect(partialInsertOf(undefined)).toBeUndefined();
   });
 });
 

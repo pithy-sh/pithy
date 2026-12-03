@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import type { BasinError } from "@pithy-sh/basin/src/error";
+import type { BasinError, PartialInsert } from "@pithy-sh/basin/src/error";
 import { commandName } from "@pithy-sh/core/src/cli/command";
 import { PithyError, UpstreamError } from "@pithy-sh/core/src/error/pithyError";
 import type { BasinSqlError } from "kysely-basin/src/error";
@@ -53,11 +53,33 @@ export function isBasinSqlError(error: unknown): error is BasinSqlError {
   return error instanceof Error && error.name === "BasinSqlError";
 }
 
+/**
+ * Where a lakehouse insert split over several HTTP requests stood when one of them failed: the rows committed, the
+ * rows whose request got no answer, and the rows never sent, each the caller's own rows in input order. Read off the
+ * error `insert` rejects with, translated or not. `undefined` for every other failure.
+ *
+ * ```ts
+ * const partial = partialInsertOf<PageView>(error);
+ * if (partial !== undefined) await c.var.lakehouse.analytics.pageViews.insert(partial.notSent);
+ * ```
+ */
+export function partialInsertOf<Row = unknown>(error: unknown): PartialInsert<Row> | undefined {
+  const basin = error instanceof PithyError ? error.cause : error;
+  if (!isBasinError(basin)) return undefined;
+  return (basin as { partial?: PartialInsert<Row> }).partial;
+}
+
 function basinDetail(error: BasinError): string {
   const parts = [`basin ${error.kind}: ${error.message}`];
   if (error.status !== undefined) parts.push(`HTTP ${error.status}`);
   if (error.code !== undefined) parts.push(`code ${error.code}`);
   if (error.requestId !== undefined) parts.push(`request ${error.requestId}`);
+  const partial = partialInsertOf(error);
+  if (partial !== undefined) {
+    parts.push(
+      `committed ${partial.committed.length}, unknown ${partial.unknown.length}, not sent ${partial.notSent.length}`,
+    );
+  }
   return parts.join("; ");
 }
 

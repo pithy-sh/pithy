@@ -7,7 +7,7 @@ import { ACCOUNT, BUCKET, ingestCommitted, querySuccess, sqlFailures } from "@pi
 import { InternalError, PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, expectTypeOf, test } from "vitest";
 import { defineLakehouse } from "../define/lakehouse";
-import { isBasinError, isBasinSqlError } from "../error/wrap";
+import { isBasinError, isBasinSqlError, partialInsertOf } from "../error/wrap";
 import { EMPTY_LOCKFILE, type Lockfile, withLockEntry } from "../lock/lockfile";
 import { createLakehouse } from "./createLakehouse";
 
@@ -129,6 +129,37 @@ describe("createLakehouse", () => {
     });
     expect((await surface.pageViews.insert([view])).committed).toBe(1);
     expect(fake.requests[0]?.headers.authorization).toBe("Bearer runtime-token");
+  });
+
+  test("a batch split over HTTP that fails part-way names the rows committed, unknown and not sent", async () => {
+    const endpoint = "https://page_views__11111111-stream-id.ingest.cloudflare.com";
+    let requests = 0;
+    const fake = fakeFetch({
+      method: "POST",
+      url: endpoint,
+      reply: (request) => {
+        requests += 1;
+        return requests === 2
+          ? { status: 400, json: { success: false } }
+          : { json: ingestCommitted((request.body as unknown[]).length) };
+      },
+    });
+    const surface = createLakehouse({ ENVIRONMENT: "prod" }, analytics, {
+      lock,
+      now,
+      fetch: fake.fetch,
+      token: async () => "runtime-token",
+    });
+    const padding = "/".padEnd(1024 * 1024, "x");
+    const rows = Array.from({ length: 10 }, (_, index) => ({ ...view, page: `${padding}${index}` }));
+    const error = await rejection(() => surface.pageViews.insert(rows));
+    expect(failureOf(error)).toEqual({ code: "core/upstream_failed", escaped: false });
+    expect((error as PithyError).payload.detail).toContain("committed 3, unknown 0, not sent 7");
+    expect(partialInsertOf<(typeof rows)[number]>(error)).toEqual({
+      committed: rows.slice(0, 3),
+      unknown: [],
+      notSent: rows.slice(3),
+    });
   });
 
   test("an environment the lockfile does not hold is lakehouse/not_synced, on reads and writes alike", async () => {

@@ -33,6 +33,19 @@ export type BasinErrorKind =
   | "conflict"
   | "network";
 
+/**
+ * Where an HTTP insert sent as more than one request stood when one of them failed. Each set holds the caller's own
+ * rows, in input order, and together they are the whole batch.
+ */
+export interface PartialInsert<Row = unknown> {
+  /** Rows in the requests Basin accepted before the failure. They are stored: never send them again. */
+  readonly committed: readonly Row[];
+  /** Rows in the request that got no answer, such as a timeout, a lost reply or a 5xx. They may or may not be stored. */
+  readonly unknown: readonly Row[];
+  /** Rows in the request Basin refused with a 4xx, and in every request after it. Nothing of them was stored. */
+  readonly notSent: readonly Row[];
+}
+
 /** What a {@link BasinError} can carry beyond its message. */
 export interface BasinErrorOptions {
   /** The HTTP status Basin answered with. */
@@ -47,6 +60,8 @@ export interface BasinErrorOptions {
   readonly cause?: unknown;
   /** Whether sending the same request again can succeed, when the kind alone does not say. */
   readonly retryable?: boolean;
+  /** Where a split HTTP insert stood when one of its requests failed. */
+  readonly partial?: PartialInsert;
 }
 
 /**
@@ -62,6 +77,17 @@ export class BasinError extends Error {
   readonly code: number | undefined;
   readonly sql: string | undefined;
   readonly requestId: string | undefined;
+  /**
+   * Set when an HTTP insert sent as more than one request failed part-way: the rows committed, the rows whose outcome
+   * is unknown, and the rows never sent. Send `notSent` again, and decide about `unknown`, which only a dedupe key makes
+   * safe to send again.
+   *
+   * A getter over a private field, so the rows stay out of the error's own enumerable fields, which a log line copies.
+   */
+  get partial(): PartialInsert | undefined {
+    return this.#partial;
+  }
+  readonly #partial: PartialInsert | undefined;
   readonly #retryable: boolean | undefined;
 
   constructor(kind: BasinErrorKind, message: string, options: BasinErrorOptions = {}) {
@@ -71,6 +97,7 @@ export class BasinError extends Error {
     this.code = options.code;
     this.sql = options.sql;
     this.requestId = options.requestId;
+    this.#partial = options.partial;
     this.#retryable = options.retryable;
   }
 
