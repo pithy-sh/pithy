@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { type Command, pithyCommand, type WorkerDir } from "@pithy-sh/core/src/cli/command";
+import { type Command, commandName, pithyCommand, type WorkerDir } from "@pithy-sh/core/src/cli/command";
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { z } from "zod";
 import { providerExample } from "../capabilities/entitlementGap";
@@ -564,6 +564,9 @@ export const DOCTOR_GATES: { readonly [K in keyof DoctorReport]-?: DoctorGate } 
   },
   expoReact: {
     reportsOnly: "The React an Expo app resolves is the install's state, not a fault in the project's files.",
+  },
+  localLakehouse: {
+    reportsOnly: `The DuckDB packages are the install's state, and ${commandName("dev")} refuses on its own without them.`,
   },
   duplicateCapabilities: {
     reportsOnly: "Both declarations install and resolve, so the drift between them has not happened yet.",

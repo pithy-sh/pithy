@@ -37,6 +37,12 @@ export const DevState = z
     workers: z
       .record(z.string(), DevWorkerState)
       .describe("Each started worker's live port and pid, keyed by worker name."),
+    lakehouse: z
+      .string()
+      .optional()
+      .describe(
+        "The local lakehouse service's origin with the session's token, as every Worker is handed it. Absent when no Worker composes a lakehouse.",
+      ),
   })
   .describe("The live state of a running pithy dev session (git-ignored .dev-state.json).");
 export type DevState = z.output<typeof DevState>;

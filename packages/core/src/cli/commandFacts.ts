@@ -119,6 +119,7 @@ export const DESTRUCTIVE_COMMANDS = {
   "dashboard revoke-trust": "an OIDC trust a workload calls under",
   "email deprovision": "the email Workers, and with --suppression the suppression database",
   "feature destroy": "the feature's worktree, its branch and every resource it provisioned",
+  "lakehouse delete": "rows of a lakehouse table, in every version",
   "mcp disconnect": "an agent's key or trust, its key file and its client entries",
   "media deprovision": "the media Worker, and with --storage its bucket",
   remove: "a capability's wiring",
@@ -168,7 +169,13 @@ export const NOT_DESTRUCTIVE: Readonly<Record<string, string>> = {
  * **A flag whose value is a person's confirmation**, never written into a line an agent reads: a phrase spelled
  * in a remedy is a confirmation nobody gave. A person's decision names the flag and leaves the phrase to them.
  */
-export const CONFIRM_FLAGS = ["--confirm", "--confirm-production", "--confirm-reset", "--confirm-rollback"] as const;
+export const CONFIRM_FLAGS = [
+  "--confirm",
+  "--confirm-delete",
+  "--confirm-production",
+  "--confirm-reset",
+  "--confirm-rollback",
+] as const;
 
 /**
  * When a command asks for a confirmation: always, when a flag is passed (`when`), or in every environment but the
@@ -176,6 +183,7 @@ export const CONFIRM_FLAGS = ["--confirm", "--confirm-production", "--confirm-re
  */
 export const CONFIRMATIONS: readonly { path: string; when?: string; unlessEnv?: readonly string[]; flag: string }[] = [
   { path: "vector reset", unlessEnv: ["dev"], flag: "--confirm-reset" },
+  { path: "lakehouse delete", flag: "--confirm-delete" },
   { path: "migrate", when: "--rollback", flag: "--confirm-rollback" },
   { path: "seed", when: "--redo", flag: "--confirm-reset" },
 ];

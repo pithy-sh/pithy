@@ -1,14 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { manifest, pageViews, version } from "@pithy-sh/basin/src/testing/exampleTables";
 import { fakeFetch } from "@pithy-sh/basin/src/testing/fakeFetch";
 import { ACCOUNT, BUCKET, ingestCommitted } from "@pithy-sh/basin/src/testing/probe";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
+import { LAKEHOUSE_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
 import { describe, expect, test } from "vitest";
 import { lakehouse } from "../capability";
 import { defineLakehouse } from "../define/lakehouse";
+import { startLocalLakehouses } from "../local/service";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
+import { createLakehouse } from "../runtime/createLakehouse";
 import { lakehouseSeedGroup, writeLakehouseSeed } from "./write";
 
 const analytics = defineLakehouse({ name: "analytics", tables: [pageViews] });
@@ -110,5 +116,44 @@ describe("writeLakehouseSeed", () => {
     ).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(PithyError);
     expect((failure as PithyError).payload.code).toBe("lakehouse/invalid_config");
+  });
+});
+
+describe("writeLakehouseSeed into a local lakehouse", () => {
+  test("posts to the service's newest local version with its token, reading neither the lockfile nor the token", async () => {
+    const project = mkdtempSync(join(tmpdir(), "lakehouse-seed-"));
+    const service = await startLocalLakehouses({ persistTo: join(project, ".wrangler", "state"), now });
+    try {
+      await service.sync([analytics]);
+      const result = await writeLakehouseSeed(
+        lakehouseSeedGroup(analytics, "pageViews", [row, { ...row, sessionId: "s2" }]),
+        {
+          capability: lakehouse({ lakehouses: [analytics] }),
+          env: "dev",
+          token: async () => {
+            throw new Error("the account token was read");
+          },
+          local: { origin: service.origin, token: service.token },
+          now,
+        },
+      );
+      expect(result).toEqual({ lakehouse: "analytics", table: "pageViews", rows: 2, written: 2 });
+      const surface = createLakehouse({ ENVIRONMENT: "dev", [LAKEHOUSE_ORIGIN_VAR]: service.devVar }, analytics, {
+        lock: EMPTY_LOCKFILE,
+        token: async () => "unused",
+      });
+      const rows = await surface.pageViews
+        .query()
+        .select("sessionId")
+        .where("tenantId", "=", "site-1")
+        .where("occurredAt", ">=", new Date("2026-11-01T00:00:00.000Z"))
+        .where("occurredAt", "<", new Date("2026-11-02T00:00:00.000Z"))
+        .orderBy("sessionId")
+        .execute();
+      expect(rows).toEqual([{ sessionId: "s1" }, { sessionId: "s2" }]);
+    } finally {
+      await service.close();
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 });

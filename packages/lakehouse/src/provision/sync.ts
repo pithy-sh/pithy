@@ -6,7 +6,7 @@ import type { PipelinesClient, Sink } from "@pithy-sh/basin/src/pipelines/client
 import { sync as basinSync, type SyncAction, type SyncOptions, type SyncResult } from "@pithy-sh/basin/src/sync/sync";
 import { type PermissionKey, resolvePermissionKeys } from "@pithy-sh/cloudflare/src/tokens/permissions";
 import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
-import { type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
+import { kebabName, type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
 import { isBasinError, translated } from "../error/wrap";
 import { type LakehouseLock, type Lockfile, lockEntry, withLockEntry, withoutLockEntry } from "../lock/lockfile";
 import { LAKEHOUSE_WRITER_PERMISSIONS } from "../secret/registry";
@@ -45,6 +45,8 @@ export interface SyncLakehouseOptions {
   readonly lock: Lockfile;
   /** Whether a superseded version's stream, sink and pipeline are deleted once the new one is live. Default true. */
   readonly retire?: boolean;
+  /** The names to provision under. Default: the environment's, {@link environmentLakehouseNames}. */
+  readonly names?: LakehouseNames;
   readonly seams: LakehouseSyncSeams;
 }
 
@@ -68,21 +70,16 @@ export interface LakehouseSyncReport {
   readonly tables: readonly SyncedTable[];
 }
 
-/** `productTelemetry` → `product-telemetry`. */
-function kebabCase(name: string): string {
-  return name.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
-}
-
 /** The bucket a lakehouse lives in: `<project>-<env>-lakehouse-<name>`. */
 export function lakehouseBucket(project: string, env: string, lakehouse: string): string {
   return resourceNames(project)
     .env(env)
-    .r2(`lakehouse-${kebabCase(lakehouse)}`);
+    .r2(`lakehouse-${kebabName(lakehouse)}`);
 }
 
 /** What starts every stream, sink and pipeline name of a lakehouse in an environment: `<project>_<env>_<name>`. */
 export function lakehousePrefix(project: string, env: string, lakehouse: string): string {
-  return `${project}_${env}_${kebabCase(lakehouse)}`.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  return `${project}_${env}_${kebabName(lakehouse)}`.toLowerCase().replace(/[^a-z0-9]+/g, "_");
 }
 
 /** The token a sink writes its table with, named for the sink so a retired version takes its token with it. */
@@ -94,7 +91,54 @@ export function sinkTokenName(project: string, env: string, sink: string): strin
 export function maintenanceTokenName(project: string, env: string, lakehouse: string): string {
   return resourceNames(project)
     .env(env)
-    .apiToken(`lakehouse-${kebabCase(lakehouse)}-maintenance`);
+    .apiToken(`lakehouse-${kebabName(lakehouse)}-maintenance`);
+}
+
+/** The names one lakehouse provisions under: in an environment, or in a feature. */
+export interface LakehouseNames {
+  /** The R2 bucket holding its Basin Catalog. */
+  readonly bucket: string;
+  /** What starts every stream, sink and pipeline name. */
+  readonly prefix: string;
+  /** The token one sink writes its table with, named for the sink. */
+  sinkToken(sink: string): string;
+  /** The token its catalog's maintenance runs with. */
+  readonly maintenanceToken: string;
+}
+
+/** A lakehouse's names in an environment: `<project>-<env>-lakehouse-<name>` and the rest. */
+export function environmentLakehouseNames(project: string, env: string, lakehouse: string): LakehouseNames {
+  return {
+    bucket: lakehouseBucket(project, env, lakehouse),
+    prefix: lakehousePrefix(project, env, lakehouse),
+    sinkToken: (sink) => sinkTokenName(project, env, sink),
+    maintenanceToken: maintenanceTokenName(project, env, lakehouse),
+  };
+}
+
+/**
+ * A lakehouse's names in a feature environment, through the feature facade: the bucket is
+ * `<project>-f<issue>-<slug>--lakehouse-<name>-r2`, every stream, sink and pipeline starts with the bucket's name in
+ * snake case, and each token is `<project>-f<issue>-<slug>--lakehouse-<name>-…`. A sink's token carries the sink's
+ * name without that prefix, since the token's own name already spells the feature. Nothing a feature makes shares a
+ * name with an environment's or another feature's.
+ */
+export function featureLakehouseNames(
+  project: string,
+  feature: { readonly issue: string; readonly slug: string },
+  lakehouse: string,
+): LakehouseNames {
+  const names = resourceNames(project).feature(feature);
+  const bucket = names.resource(`lakehouse-${kebabName(lakehouse)}`, "r2");
+  const prefix = bucket.replace(/[^a-z0-9]+/g, "_");
+  const ours = `${prefix}_`;
+  return {
+    bucket,
+    prefix,
+    sinkToken: (sink) =>
+      names.apiToken(`lakehouse-${kebabName(lakehouse)}-${sink.startsWith(ours) ? sink.slice(ours.length) : sink}`),
+    maintenanceToken: names.apiToken(`lakehouse-${kebabName(lakehouse)}-maintenance`),
+  };
 }
 
 /**
@@ -225,27 +269,21 @@ export async function syncLakehouse(
 ): Promise<{ lock: Lockfile; report: LakehouseSyncReport }> {
   const { project, env, definition, seams } = options;
   return translated(async () => {
-    const bucket = lakehouseBucket(project, env, definition.name);
-    const prefix = lakehousePrefix(project, env, definition.name);
+    const names = options.names ?? environmentLakehouseNames(project, env, definition.name);
+    const { bucket, prefix } = names;
     const previous = lockEntry(options.lock, env, definition.name);
 
     const bucketCreated = await seams.ensureBucket(bucket);
     const catalog = seams.catalog(bucket);
     const { enabled: catalogEnabled, credentialStored } = await ensureCatalog(catalog);
     const maintenance = definition.tables.some((table) => table.maintenance !== undefined)
-      ? await ensureMaintenanceToken(
-          seams,
-          catalog,
-          maintenanceTokenName(project, env, definition.name),
-          credentialStored,
-          previous?.maintenance,
-        )
+      ? await ensureMaintenanceToken(seams, catalog, names.maintenanceToken, credentialStored, previous?.maintenance)
       : undefined;
 
     const pipelines = sinkTokens(
       seams.pipelines,
-      (sink) => seams.mintToken(sinkTokenName(project, env, sink), LAKEHOUSE_WRITER_PERMISSIONS),
-      (sink) => seams.deleteToken(sinkTokenName(project, env, sink)),
+      (sink) => seams.mintToken(names.sinkToken(sink), LAKEHOUSE_WRITER_PERMISSIONS),
+      (sink) => seams.deleteToken(names.sinkToken(sink)),
       seams.wait ?? timer,
     );
     const result = await (seams.sync ?? basinSync)({
@@ -305,9 +343,12 @@ export async function teardownLakehouse(options: {
   readonly env: string;
   readonly lakehouse: string;
   readonly lock: Lockfile;
+  /** The names it was provisioned under. Default: the environment's. */
+  readonly names?: LakehouseNames;
   readonly seams: Pick<LakehouseSyncSeams, "pipelines" | "deleteToken">;
 }): Promise<{ lock: Lockfile; report: LakehouseTeardownReport }> {
   const { project, env, lakehouse, seams } = options;
+  const names = options.names ?? environmentLakehouseNames(project, env, lakehouse);
   return translated(async () => {
     const entry = lockEntry(options.lock, env, lakehouse);
     const deleted: string[] = [];
@@ -325,7 +366,7 @@ export async function teardownLakehouse(options: {
           await gone(() => seams.pipelines.deleteSink(version.sinkId as string));
           deleted.push(version.sinkId);
           if (version.streamName !== null)
-            await seams.deleteToken(sinkTokenName(project, env, version.streamName.replace(/_stream$/, "_sink")));
+            await seams.deleteToken(names.sinkToken(version.streamName.replace(/_stream$/, "_sink")));
         }
         if (version.streamId !== null) {
           await gone(() => seams.pipelines.deleteStream(version.streamId as string));
@@ -333,7 +374,7 @@ export async function teardownLakehouse(options: {
         }
       }
     }
-    await seams.deleteToken(maintenanceTokenName(project, env, lakehouse));
+    await seams.deleteToken(names.maintenanceToken);
     return {
       lock: withoutLockEntry(options.lock, env, lakehouse),
       report: { lakehouse, bucket: entry?.bucket ?? null, deleted },

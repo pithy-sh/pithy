@@ -91,7 +91,7 @@ app.get("/top", async (c) => {
 });
 ```
 
-`query()` is Kysely's `selectFrom` on that table, typed from its Zod object. `c.var.lakehouse.analytics.db` is the whole Kysely instance, for a join or a funnel across tables, and `c.var.lakehouse.analytics.execute(query)` returns the rows with the bytes the query scanned. Every query runs through Basin SQL with the application's one runtime token, read through `@pithy-sh/secrets` on the first query of a request and never before.
+`query()` is Kysely's `selectFrom` on that table, typed from its Zod object. `c.var.lakehouse.analytics.db` is the whole Kysely instance, for a join or a funnel across tables, `c.var.lakehouse.analytics.execute(query)` returns the rows with the bytes the query scanned, and `compile(query)` returns the statement `execute` would send after every guard. Every query runs through Basin SQL with the application's one runtime token, read through `@pithy-sh/secrets` on the first query of a request and never before.
 
 A query Basin would refuse is refused before it is sent, and a table with a `tenantField` refuses any query that does not filter it with `=` and bound its time field on both sides. Every failure is a `PithyError`, and no `BasinError` or `BasinSqlError` leaves the capability:
 
@@ -110,6 +110,61 @@ A Basin stream's schema cannot change, and a sink cannot write to a table it did
 Reads union every version, each projected to the current shape. A column an older version lacks reads as `NULL` there, and a predicate is applied inside every version's branch, so each one prunes. Nothing is backfilled, nothing is lost, and there is no downtime. The lockfile records every version per environment, so the Worker knows the union with no lookup: commit it, and redeploy after each sync that changes it.
 
 A Worker writes to the stream its binding names until it is redeployed. After a schema change, `pithy lakehouse sync --keep-superseded`, deploy, then `pithy lakehouse sync` again, and no row is sent to a stream already deleted. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the rest of the command.
+
+## Local development
+
+`pithy dev` runs every lakehouse on DuckDB, locally, through `@pithy-sh/basin`'s emulator. It runs in the `pithy dev` supervisor, never in a Worker, and keeps one file per lakehouse under `.wrangler/state/v3/basin/`, beside the local D1, so every Worker in the project reads the same tables. `pithy add lakehouse` writes `@duckdb/node-api` and `kysely-duckdb` as root `devDependencies`, and `pithy dev` refuses without them.
+
+Every Worker is handed one var, `PITHY_LAKEHOUSE_ORIGIN`. When `ENVIRONMENT` is `dev`, `c.var.lakehouse` sends its queries and inserts there over the same HTTP paths it uses on Basin, reads no token and writes through no stream binding. Any other environment ignores the var, so a deployed Worker never sends a row to a loopback origin. `pithy dev` syncs the local tables before any Worker starts and again when a definition changes, and `lakehouse.lock.json` holds real environments only, so a local schema edit changes no committed file.
+
+Saved queries work locally too. Run `pithy migrate` once so the local D1 holds `pithy_lakehouse_saved_queries`, and `pithy dev` syncs the run log with the other tables. Saving holds a query to the same guards Basin's runtime does. A local estimate is an approximation: `EXPLAIN FORMAT JSON` on the local store answers DuckDB's own row estimate for each scan, and bytes as those rows times the average width of the columns it reads. A query DuckDB prunes to an empty result, and a `count(*)` that reads no column, estimate 0 bytes locally, where Basin bills a scan for them. `maxAdHocBytes` and a record's `maxBytesScanned` compare against that estimate under `pithy dev`, never against what Basin would bill.
+
+A feature environment uses the local store too. `pithy feature create --lakehouse` provisions the real thing on Basin, under the feature's own names, and `pithy feature destroy` removes it, bucket and all. [`docs/commands/feature.md`](../../docs/commands/feature.md).
+
+## Materializations
+
+A rollup is declared on the lakehouse: a query from `@pithy-sh/basin`'s `defineMaterialization`, which carries its name, the tables it reads and its parameters' Zod object, and the derived table it writes.
+
+```ts
+import { defineMaterialization } from "@pithy-sh/basin/src/materialize/materialize";
+
+export const pageViewsDaily = defineTable({
+  name: "pageViewsDaily",
+  namespace: "analytics",
+  schema: PageViewsDaily,
+  timeField: "day",
+  tenantField: "tenantId",
+  derived: true,
+});
+
+export const dailyPages = defineMaterialization({
+  name: "dailyPages",
+  tables: [pageViews],
+  params: z
+    .object({
+      tenantId: z.string().describe("The site."),
+      from: z.date().describe("The first day."),
+      to: z.date().describe("The day after the last."),
+    })
+    .describe("One site's window."),
+  window: ({ tenantId, from, to }) => ({ from, to, tenant: tenantId }),
+  query: (db, { tenantId, from, to }) => db.selectFrom("pageViews") /* … */,
+});
+
+export const analytics = defineLakehouse({
+  name: "analytics",
+  tables: [pageViews, pageViewsDaily],
+  materializations: [{ materialization: dailyPages, into: pageViewsDaily }],
+});
+```
+
+Sync creates the derived table, since it is one of the lakehouse's tables. `pithy lakehouse materialize dailyPages --params '{"tenantId":"acme","from":"2026-11-01","to":"2026-11-02"}' --env staging` validates the parameters against the Zod object and runs the window: on the local store in `dev`, on Basin elsewhere. Refused parameters run no query. A rerun of a window leaves one result.
+
+## Deletes
+
+`pithy lakehouse delete purge`, `expire` and `erase` run `@pithy-sh/basin`'s deletes on a table, in every version: one tenant's rows, the rows ingested before a day, or the rows whose fields match. `--dry-run` counts what each version would lose and deletes nothing. A real run needs `--confirm-delete` or a person's yes, and exits 5 without one. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md).
+
+The saved-query run log, `queryRuns`, is a table like any other. `pithy lakehouse delete expire --table queryRuns --before <date>` ages runs out, and `pithy lakehouse delete erase --table queryRuns --where '{"callerId":"u_123"}'` drops one caller's. An erased run no longer counts in a record's stats.
 
 ## Saved queries
 
@@ -185,13 +240,13 @@ curl -X POST https://api.example.com/lakehouse/queries/top-pages/run -H 'content
 
 ## Tokens
 
-Lakehouse adds Basin SQL Read, R2 Read and Pipelines Send to the application's one `runtime` token, and nothing else: a table's S3 credentials inherit the R2 level of the token that loads it, so the query token never holds R2 Write. `ci-system` gains Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write for sync. Each sink writes with a token of its own, which Cloudflare holds and no Worker sees. [`docs/TOKENS.md`](../../docs/TOKENS.md) says why.
+Lakehouse adds Basin SQL Read, R2 Read and Pipelines Send to the application's one `runtime` token, and nothing else: a table's S3 credentials inherit the R2 level of the token that loads it, so the query token never holds R2 Write. `ci-system` gains Basin SQL Read, Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write, for sync, materializations and deletes, which run with it in CI and with your own credential on your machine, never with the runtime token. Each sink writes with a token of its own, which Cloudflare holds and no Worker sees. [`docs/TOKENS.md`](../../docs/TOKENS.md) says why.
 
 `pithy cloudflare connect` asks for the four Basin scopes in a project that composes lakehouse, and only there.
 
 ## Seeding
 
-`pithy seed` writes lakehouse rows through the same Zod objects. See [`docs/SEED.md`](../../docs/SEED.md).
+`pithy seed` writes lakehouse rows through the same Zod objects. In `dev` they go to the local store: through a running `pithy dev`, or a store `pithy seed` opens and closes itself. See [`docs/SEED.md`](../../docs/SEED.md).
 
 ## License
 

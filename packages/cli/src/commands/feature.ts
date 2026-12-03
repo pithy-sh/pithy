@@ -23,6 +23,7 @@ import { OrphanedBlock, pruneFeatureBlocks, prunePlan } from "../feature/prune";
 import { assertFeatureSlugFitsProject } from "../feature/slugBudget";
 import { syncFeatureDevConfig } from "../feature/sync";
 import { behindRemote, featureWorktree, mainRepoRoot } from "../feature/worktree";
+import { assertFeatureLakehouseRoom, destroyFeatureLakehouse, provisionFeatureLakehouse } from "../lakehouse/feature";
 import { DRY_RUN_ARG, PlanKey } from "../plan/plan";
 import { loadProject, loadProjectCloudflare, projectCloudflareAccount } from "../project/config";
 import { requireEnvironment } from "../project/environment";
@@ -188,6 +189,29 @@ const FeatureCreatePayload = z
       .int()
       .nullable()
       .describe("How many commits the base is behind its remote, or `null` when level, remote-less or not cut."),
+    lakehouses: z
+      .array(
+        z
+          .object({
+            lakehouse: z.string().describe("The lakehouse's name."),
+            bucket: z.string().describe("The feature's bucket, named through the feature facade."),
+            tables: z
+              .array(
+                z
+                  .object({
+                    table: z.string().describe("The table, as defineTable names it."),
+                    tableName: z.string().describe("The newest version's physical table."),
+                  })
+                  .describe("One table."),
+              )
+              .describe("Each table that writes through a stream, and its newest physical table."),
+          })
+          .describe("One lakehouse provisioned on Basin."),
+      )
+      .optional()
+      .describe(
+        "Under `--lakehouse` only: each lakehouse provisioned on Basin for the feature. Without it the feature uses the local store.",
+      ),
   })
   .describe("What `pithy feature create` set up.");
 
@@ -213,9 +237,20 @@ const FeatureDestroyPayload = z
         z
           .object({
             kind: z
-              .enum(["worker", "d1", "kv", "r2", "queue", "workflow", "vectorize", "artifacts", "artifacts-namespace"])
+              .enum([
+                "worker",
+                "d1",
+                "kv",
+                "r2",
+                "queue",
+                "workflow",
+                "vectorize",
+                "artifacts",
+                "artifacts-namespace",
+                "lakehouse",
+              ])
               .describe(
-                "The resource kind. `worker` is a Worker script, `workflow` a Workflow definition, `artifacts` one repo, named `<namespace>/<repo>`, and `artifacts-namespace` the feature's Artifacts namespace, deleted after its repos.",
+                "The resource kind. `worker` is a Worker script, `workflow` a Workflow definition, `artifacts` one repo, named `<namespace>/<repo>`, `artifacts-namespace` the feature's Artifacts namespace, deleted after its repos, and `lakehouse` a stream, sink or pipeline of a `--lakehouse` feature, named by its bucket, which is deleted after them as an `r2`.",
               ),
             name: z.string().describe("The resource name."),
             id: z.string().describe("The id that was deleted."),
@@ -230,6 +265,25 @@ const FeatureDestroyPayload = z
     branchDeleted: z.boolean().describe("Whether the feature branch was deleted. Only when merged."),
     manifestRead: z.boolean().describe("Whether the feature's own `.pithy-feature.json` was read."),
     manifestPath: z.string().describe("Where that manifest is, read or merely named."),
+    keptResources: z
+      .array(
+        z
+          .object({
+            kind: z.literal("r2").describe("A `--lakehouse` feature's bucket."),
+            name: z.string().describe("The bucket name."),
+            id: z.string().describe("The bucket's id, its name."),
+            reason: z
+              .literal("incomplete-upload")
+              .describe(
+                "R2 refused the delete because a sink left an incomplete multipart upload, which only the S3 API lists. The bucket's lifecycle rule aborts it after a day, once R2 runs the rule.",
+              ),
+          })
+          .describe("One resource kept."),
+      )
+      .optional()
+      .describe(
+        "Present only when a resource could not be deleted yet. The run exits non-zero after tearing down the rest, and a rerun with `--branch`, from a checkout that composes the lakehouse or holds R2 permission, deletes it.",
+      ),
     interrupted: z
       .literal(true)
       .optional()
@@ -260,6 +314,12 @@ const create = withContract(
       slug: { type: "positional", required: true, description: "Short kebab-case name, e.g. media-cli" },
       issue: { type: "string", required: true, description: "Issue number this feature tracks" },
       "skip-install": { type: "boolean", default: false, description: "Skip installing dependencies in the worktree" },
+      lakehouse: {
+        type: "boolean",
+        default: false,
+        description:
+          "Provision a real lakehouse on Basin for the feature, refused when the account would pass 20 streams. Without it the feature uses the local store",
+      },
       json: { type: "boolean", default: false, description: "Machine-readable output" },
     },
     run: ({ args }) =>
@@ -287,6 +347,9 @@ const create = withContract(
         // Before a branch or a worktree exists: a slug too long for a name this feature would compose.
         // Feature names are never truncated, so the refusal names the longest slug this project takes.
         await assertFeatureSlugFitsProject(projectDir, { issue, slug: args.slug });
+        // Before anything is created, the worktree included: a lakehouse name that does not fit, or an account that
+        // would pass its streams, is refused.
+        if (args.lakehouse) await assertFeatureLakehouseRoom(projectDir, { issue, slug: args.slug });
 
         // Capabilities are read from the worktree it creates, not from here: the feature branch is what
         // decides which Workers exist and what each composes.
@@ -296,13 +359,18 @@ const create = withContract(
           slug: args.slug,
           skipInstall: args["skip-install"],
         });
+        const lakehouses = args.lakehouse
+          ? await provisionFeatureLakehouse({ projectDir: report.worktree, issue, slug: args.slug })
+          : undefined;
         // Only when a branch was actually cut from the trunk. An existing worktree is a no-op and an
         // existing branch is *attached* — its base is whatever somebody else cut, months ago — so a
         // sentence about this trunk would be false on both.
         const behind = report.base === null ? null : await behindRemote();
 
         if (args.json) {
-          process.stdout.write(`${formatJsonLine({ ...report, behindRemote: behind })}\n`);
+          process.stdout.write(
+            `${formatJsonLine({ ...report, behindRemote: behind, ...(lakehouses === undefined ? {} : { lakehouses }) })}\n`,
+          );
           return;
         }
         // Said, never refused. The branch was cut from local `main`, which is usually what somebody
@@ -319,6 +387,9 @@ const create = withContract(
           process.stdout.write(`${worker}: ${endpoint.origin}\n`);
         }
         process.stdout.write("Local backend migrated and seeded.\n");
+        for (const one of lakehouses ?? []) {
+          process.stdout.write(`Lakehouse ${one.lakehouse}: ${one.bucket}, ${one.tables.length} table(s), on Basin.\n`);
+        }
         const notice = isolatedCheckNotice({
           worktree: report.worktree,
           root: await mainRepoRoot(),
@@ -511,6 +582,20 @@ const destroy = withContract(
         const remote = args["local-only"] ? null : await remoteHalf(projectDir, configDir, identity.project);
         // Both seams or neither, whichever way the remote half is skipped.
         const teardown: RemoteTeardown = remote?.teardown ?? {};
+        // The lakehouse first, while the worktree still holds the lockfile that names what it provisioned. A bucket
+        // R2 keeps does not stop the rest: it is named, and the run fails, once everything else is gone.
+        const lakehouse =
+          remote === null || isUnknown(workerSet)
+            ? { deleted: [], kept: [] }
+            : await destroyFeatureLakehouse({
+                projectDir: configDir,
+                lockDir: record.present ? record.dir : null,
+                accountDir: projectDir,
+                project: identity.project,
+                issue: identity.issue,
+                slug: identity.slug,
+                workers: workerSet,
+              });
         let report: DestroyReport;
         try {
           report = await destroyFeature({
@@ -557,17 +642,33 @@ const destroy = withContract(
           }
           throw error;
         }
+        const deleted = [...lakehouse.deleted, ...report.deleted];
+        const kept = lakehouse.kept.map((resource) => ({ ...resource, reason: "incomplete-upload" as const }));
+        const keptFailure =
+          kept.length === 0
+            ? undefined
+            : new PreconditionFailedError({
+                message: `R2 would not delete ${kept.map((resource) => resource.name).join(", ")} yet: a sink left an incomplete upload in it, which only the S3 API lists. Everything else was torn down.`,
+                action: `The bucket's lifecycle rule aborts the upload after a day, once R2 runs the rule. Then run \`${commandName("feature destroy")}\` again from a checkout that composes the lakehouse, naming the feature with --branch ${report.branch}.`,
+              });
 
         if (args.json) {
           // `deleted` is published as `deletedResources`: `pithy vector reset` emits a `deleted` that is a
           // `string[]` of index names, and this one is `{kind,name,id}[]`, opposite provisioning's
           // `resources`. `DestroyReport` keeps `deleted`; the published name is decided here.
-          const { command, deleted: deletedResources, ...rest } = report;
-          process.stdout.write(`${formatJsonLine({ command, deletedResources, ...rest })}\n`);
+          const { command, deleted: _deleted, ...rest } = report;
+          const keptKeys = kept.length === 0 ? {} : { keptResources: kept };
+          process.stdout.write(`${formatJsonLine({ command, deletedResources: deleted, ...rest, ...keptKeys })}\n`);
+          if (keptFailure !== undefined) throw keptFailure;
           return;
         }
-        for (const resource of report.deleted) {
-          process.stdout.write(`Deleted ${resource.name}.\n`);
+        for (const resource of deleted) {
+          // A stream, sink or pipeline is named by the bucket it wrote to, which may itself be kept.
+          const named = resource.kind === "lakehouse" ? `${resource.id} in ${resource.name}` : resource.name;
+          process.stdout.write(`Deleted ${named}.\n`);
+        }
+        for (const resource of kept) {
+          process.stdout.write(`Kept ${resource.name}.\n`);
         }
         if (!report.remote) process.stdout.write("Remote teardown skipped. Cloudflare resources were left in place.\n");
         // **The record it could not consult, named.** The manifest is the only way to reach a
@@ -593,6 +694,7 @@ const destroy = withContract(
         if (!report.portsFreed && !report.worktreePruned && !report.branchDeleted) {
           process.stdout.write("No port block and no worktree here. Nothing local to tear down.\n");
         }
+        if (keptFailure !== undefined) throw keptFailure;
         process.stdout.write(`${formatDone()}\n`);
       }),
   }),
@@ -601,7 +703,8 @@ const destroy = withContract(
     // 2: `deletedResources[].kind` takes `queue`, beside `workflow` and `vectorize`.
     // 3: it takes `artifacts`, one repo in the feature's own Artifacts namespace, and `artifacts-namespace`, that
     // namespace itself.
-    schemaVersion: 3,
+    // 4: it takes `lakehouse`, a stream, sink or pipeline of a `--lakehouse` feature.
+    schemaVersion: 4,
     payload: FeatureDestroyPayload,
     mutates: true,
     idempotent: true,

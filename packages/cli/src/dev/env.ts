@@ -3,7 +3,7 @@
 
 import { CI_ENV, isContinuousIntegration } from "@pithy-sh/core/src/env/ci";
 import { envStem } from "@pithy-sh/core/src/env/stem";
-import { WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
+import { LAKEHOUSE_ORIGIN_VAR, WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
 import { SERVICE_ORIGINS_VAR } from "@pithy-sh/core/src/worker/serviceLoopback";
 import type { DevConfig } from "../feature/devConfig";
 import { DEV_PORT_TOKEN } from "../project/workerManifest";
@@ -59,13 +59,15 @@ export function childEnvFor(
   shared: Record<string, string>,
   ownOrigin: string | null,
   services: Readonly<Record<string, string>> = {},
+  lakehouse?: string,
 ): Record<string, string> {
   const hasServices = Object.keys(services).length > 0;
-  if (ownOrigin === null && !hasServices) return shared;
+  if (ownOrigin === null && !hasServices && lakehouse === undefined) return shared;
   return {
     ...shared,
     ...(ownOrigin === null ? {} : { [WORKER_ORIGIN_VAR]: ownOrigin }),
     ...(hasServices ? { [SERVICE_ORIGINS_VAR]: JSON.stringify(services) } : {}),
+    ...(lakehouse === undefined ? {} : { [LAKEHOUSE_ORIGIN_VAR]: lakehouse }),
   };
 }
 
@@ -106,6 +108,7 @@ export function startCommand(
   baseEnv: NodeJS.ProcessEnv = process.env,
   hostPorts: Readonly<Record<string, number>> = {},
   services: Readonly<Record<string, string>> = {},
+  lakehouse?: string,
 ): StartCommand {
   const custom = worker.dev?.command;
   if (custom && custom.length > 0) {
@@ -134,7 +137,17 @@ export function startCommand(
     ...ciVarArgs(baseEnv),
     ...hostVarArgs(worker.name, hostPorts),
     ...serviceVarArgs(services),
+    ...lakehouseVarArgs(lakehouse),
   ]);
+}
+
+/**
+ * Where the project's local lakehouse answers, as one var, when a Worker composes one. `@pithy-sh/lakehouse` reads it
+ * only under `dev` and sends that Worker's queries and inserts there, with the session's token and no stream binding.
+ */
+function lakehouseVarArgs(lakehouse: string | undefined): string[] {
+  if (lakehouse === undefined) return [];
+  return ["--var", `${LAKEHOUSE_ORIGIN_VAR}:${lakehouse}`];
 }
 
 /**

@@ -5,7 +5,7 @@ import type { ExecuteResult } from "@pithy-sh/basin/src/basin";
 import type { Table } from "@pithy-sh/basin/src/table/define";
 import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
 import { ForbiddenError, PithyError } from "@pithy-sh/core/src/error/pithyError";
-import type { Compilable, Kysely } from "kysely";
+import type { Compilable, CompiledQuery, Kysely } from "kysely";
 import { type LakehouseAuditAction, LakehouseAuditActions, recordLakehouseAction } from "../audit/actions";
 import type { QueryPrincipal } from "../data/identity";
 import type { SavedQueryRecord } from "../data/records";
@@ -45,6 +45,8 @@ function boundCallerId(principal: QueryPrincipal): string {
 export interface QueryLakehouse {
   readonly db: unknown;
   execute<Row>(query: Compilable<Row>): Promise<ExecuteResult<Row>>;
+  /** The statement `execute` would send, through every guard. A refused query throws `lakehouse/query_refused`. */
+  compile<Row>(query: Compilable<Row>): Promise<CompiledQuery<Row>>;
   readonly queryRuns: { insert(rows: readonly QueryRun[]): Promise<unknown> };
 }
 
@@ -148,11 +150,14 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
       facts,
     });
 
-  /** Hold a query to the lakehouse, and prove the guard passes it once its parameters are bound. */
-  function checkQuery(query: QuerySpec, parameters: ParameterDeclarations): void {
+  /**
+   * Hold a query to the lakehouse, and prove the guard passes it once its parameters are bound. The proof is the
+   * lakehouse's own compile, so a local lakehouse refuses exactly what Basin's guards refuse.
+   */
+  async function checkQuery(query: QuerySpec, parameters: ParameterDeclarations): Promise<void> {
     checkSpec(query, options.tables, parameters);
     try {
-      compileSpec(db(), query, sampleArguments(parameters)).compile();
+      await options.lakehouse().compile(compileSpec(db(), query, sampleArguments(parameters)));
     } catch (error) {
       if (error instanceof PithyError && error.payload.code === "lakehouse/query_refused") {
         throw new LakehouseInvalidQueryError(
@@ -239,8 +244,8 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
     return planEstimate((await query.explain("json")) as Record<string, unknown>[]);
   }
 
-  function build(adHoc: AdHocQuery, args: unknown, caller: QueryCaller): SpecQuery {
-    checkQuery(adHoc.query, adHoc.parameters);
+  async function build(adHoc: AdHocQuery, args: unknown, caller: QueryCaller): Promise<SpecQuery> {
+    await checkQuery(adHoc.query, adHoc.parameters);
     const values: Record<string, ParameterValue> = bindArguments(adHoc.parameters, args ?? {}, {
       id: boundCallerId(caller.principal),
       organizationId: caller.organizationId,
@@ -268,7 +273,7 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
     async save(input, caller) {
       requireAuthor(caller, options.authorPower, `save ${input.name}`);
       checkPower(input.power);
-      checkQuery(input.query, input.parameters);
+      await checkQuery(input.query, input.parameters);
       const saved = written(input, caller, now());
       await options.store.insert(saved);
       await record(LakehouseAuditActions.querySaved, caller, saved.name, {
@@ -283,7 +288,7 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
       const existing = await options.store.get(input.name);
       if (existing === undefined) notFound(input.name, "no such record");
       checkPower(input.power);
-      checkQuery(input.query, input.parameters);
+      await checkQuery(input.query, input.parameters);
       const changed: SavedQueryRecord = {
         ...existing,
         purpose: input.purpose,
@@ -369,13 +374,13 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
 
     async estimate(adHoc, args, caller) {
       requireAuthor(caller, options.authorPower, "estimate an ad-hoc query");
-      return estimateOf(build(adHoc, args, caller));
+      return estimateOf(await build(adHoc, args, caller));
     },
 
     async runAdHoc(adHoc, args, caller) {
       requireAuthor(caller, options.authorPower, "run an ad-hoc query");
-      const query = build(adHoc, args, caller);
-      const statement = query.compile().sql;
+      const query = await build(adHoc, args, caller);
+      const statement = (await options.lakehouse().compile(query)).sql;
       const estimate = await estimateOf(query);
       if (estimate.bytes > options.maxAdHocBytes) {
         await record(

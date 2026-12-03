@@ -67,7 +67,13 @@ describe("lakehouse()", () => {
     expect(capability.dependsOn).toEqual(["secrets"]);
     expect(capability.requiredBindings).toEqual([]);
     expect(capability.runtimePermissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
-    expect(capability.ciPermissions).toEqual(["r2:write", "basin-catalog:write", "pipelines:write", "pipelines:send"]);
+    expect(capability.ciPermissions).toEqual([
+      "basin-sql:read",
+      "r2:write",
+      "basin-catalog:write",
+      "pipelines:write",
+      "pipelines:send",
+    ]);
     expect(Object.keys(capability.secretRegistry ?? {})).toEqual([RUNTIME_TOKEN_SECRET]);
     expect(isLakehouseCapability(capability)).toBe(true);
     expect(capability.lakehouseConfig.lock).toEqual(lock);

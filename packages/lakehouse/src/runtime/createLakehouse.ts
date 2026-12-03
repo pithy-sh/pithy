@@ -7,11 +7,13 @@ import type { Fetch } from "@pithy-sh/basin/src/rest/http";
 import { createSqlClient, type SqlClient } from "@pithy-sh/basin/src/sql/client";
 import type { Table } from "@pithy-sh/basin/src/table/define";
 import { type InsertResult, insertRows, type StreamBinding } from "@pithy-sh/basin/src/write/insert";
-import type { Compilable, Kysely, SelectQueryBuilder } from "kysely";
+import type { Compilable, CompiledQuery, Kysely, SelectQueryBuilder } from "kysely";
 import { type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
 import { LakehouseNotSyncedError, syncAction } from "../error/errors";
 import { shielded, translated } from "../error/wrap";
 import { type LakehouseLock, type Lockfile, lockEntry, streamTakes } from "../lock/lockfile";
+import { devOriginFor } from "./devOrigin";
+import { createLocalLakehouse } from "./local";
 
 type NameOf<T> = T extends Table<infer Name> ? Name : never;
 type InputOf<T extends readonly Table[], N> =
@@ -34,6 +36,11 @@ export type Lakehouse<T extends readonly Table[]> = {
   readonly db: Kysely<BasinDatabase<T>>;
   /** Run a query and return its rows with the bytes it scanned and how long it took. */
   execute<Row>(query: Compilable<Row>): Promise<ExecuteResult<Row>>;
+  /**
+   * The statement `execute` would send for a query, compiled through every version union and guard. A query a guard
+   * refuses is refused here as `lakehouse/query_refused`, and nothing is sent.
+   */
+  compile<Row>(query: Compilable<Row>): Promise<CompiledQuery<Row>>;
 } & {
   readonly [N in NameOf<T[number]>]: LakehouseTable<
     BasinDatabase<T>,
@@ -94,12 +101,24 @@ function requireEntry(
  * read unions them with no lookup. Every failure is a `PithyError`: a lakehouse this environment has not synced is
  * `lakehouse/not_synced`, and so is a write to a table whose Zod object changed after the last sync, since its newest
  * stream takes the old schema. No `BasinError` or `BasinSqlError` leaves this surface.
+ *
+ * Under `dev`, when `pithy dev` has published the local lakehouse's origin as `PITHY_LAKEHOUSE_ORIGIN`, the surface is
+ * served by that local service instead ({@link createLocalLakehouse}): no lockfile entry, no runtime token and no
+ * stream binding is read. Every other environment ignores the var.
  */
 export function createLakehouse<const T extends readonly Table[]>(
   env: Record<string, unknown>,
   definition: LakehouseDefinition<string, T>,
   options: CreateLakehouseOptions,
 ): Lakehouse<T> {
+  const dev = devOriginFor(env, options.environment);
+  if (dev !== undefined) {
+    return createLocalLakehouse(definition, dev, {
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.onQuery === undefined ? {} : { onQuery: options.onQuery }),
+      ...(options.now === undefined ? {} : { now: options.now }),
+    });
+  }
   const environment =
     options.environment ??
     (typeof env.ENVIRONMENT === "string" && env.ENVIRONMENT !== "" ? env.ENVIRONMENT : undefined);
@@ -146,6 +165,7 @@ export function createLakehouse<const T extends readonly Table[]>(
   const surface: Record<string, unknown> = {};
   Object.defineProperty(surface, "db", { enumerable: true, get: () => build().db });
   surface.execute = (query: Compilable<unknown>) => translated(async () => build().basin.execute(query));
+  surface.compile = (query: Compilable<unknown>) => translated(async () => query.compile());
   for (const table of definition.tables) {
     surface[table.name] = Object.freeze({
       insert: (rows: readonly unknown[]) =>

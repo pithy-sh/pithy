@@ -53,11 +53,12 @@ function dryRunKeys(schema: z.ZodType): boolean[] {
 }
 
 describe("--dry-run, across the tree", () => {
-  test("the commands that plan, by path: all fourteen that mutate", () => {
+  test("the commands that plan, by path: all fifteen that mutate", () => {
     expect(planning.map(pathOf).sort()).toEqual([
       "add",
       "deploy",
       "feature prune",
+      "lakehouse delete",
       "migrate",
       "payments reconcile",
       "provision",

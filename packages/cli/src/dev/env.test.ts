@@ -88,6 +88,26 @@ describe("startCommand", () => {
    * **Each service binding the Worker declares, at its target's pinned address (#617).** One var, a JSON map, so
    * core's stand-in can find every binding by its own name. Nothing is published for a Worker that binds nothing.
    */
+  describe("publishing the local lakehouse", () => {
+    const api: WorkerTarget = { name: "api", dir: "/p/apps/api", hasWrangler: true };
+    const devVar = "http://pithy:token@127.0.0.1:41234";
+
+    test("as one PITHY_LAKEHOUSE_ORIGIN var, last, beside the store the Workers share", () => {
+      const { args } = startCommand(api, 8787, "http://localhost:8787", launch, "/p/state", {}, {}, {}, devVar);
+      expect(args.slice(-2)).toEqual(["--var", `PITHY_LAKEHOUSE_ORIGIN:${devVar}`]);
+      expect(args).toContain("/p/state");
+    });
+
+    test("nothing when the project composes no lakehouse", () => {
+      const { args } = startCommand(api, 8787, "http://localhost:8787", launch, "/p/state");
+      expect(args.join(" ")).not.toContain("PITHY_LAKEHOUSE_ORIGIN");
+    });
+
+    test("in a dev.command's environment, where @pithy-sh/vite reads it", () => {
+      expect(childEnvFor({ PATH: "/bin" }, null, {}, devVar)).toEqual({ PATH: "/bin", PITHY_LAKEHOUSE_ORIGIN: devVar });
+    });
+  });
+
   describe("publishing a Worker's service bindings", () => {
     const api: WorkerTarget = { name: "api", dir: "/p/apps/api", hasWrangler: true };
 

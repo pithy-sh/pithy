@@ -1193,6 +1193,11 @@ export const COMMANDS = {
         "required": false,
         "repeatable": false
       },
+      "--lakehouse": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
       "--json": {
         "type": "boolean",
         "required": false,
@@ -1317,6 +1322,97 @@ export const COMMANDS = {
         "required": false,
         "repeatable": false,
         "default": "."
+      },
+      "--json": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      }
+    },
+    "groups": []
+  },
+  "lakehouse delete": {
+    "positionals": [
+      {
+        "name": "operation",
+        "required": true,
+        "variadic": false
+      }
+    ],
+    "flags": {
+      "--table": {
+        "type": "string",
+        "required": true,
+        "repeatable": false
+      },
+      "--tenant": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--before": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--where": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--lakehouse": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--env": {
+        "type": "string",
+        "required": false,
+        "repeatable": false,
+        "default": "dev"
+      },
+      "--dry-run": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
+      "--confirm-delete": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
+      "--json": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      }
+    },
+    "groups": []
+  },
+  "lakehouse materialize": {
+    "positionals": [
+      {
+        "name": "name",
+        "required": true,
+        "variadic": false
+      }
+    ],
+    "flags": {
+      "--params": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--lakehouse": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--env": {
+        "type": "string",
+        "required": false,
+        "repeatable": false,
+        "default": "dev"
       },
       "--json": {
         "type": "boolean",

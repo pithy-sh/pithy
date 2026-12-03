@@ -28,6 +28,7 @@ import type { CliAuditEmit } from "../audit/cliAudit";
 import type { CloudflareAccountSelection } from "../cloudflare/config";
 import { accountWorkersSubdomain } from "../cloudflare/workersSubdomain";
 import { type DevConfig, devConfigPath, readDevConfig } from "../feature/devConfig";
+import { clearLocalLakehouse } from "../lakehouse/local";
 import {
   previewReset,
   type ResetPreviewEntry,
@@ -166,6 +167,11 @@ export interface SeedProjectOptions {
   mediaUploader?: MediaUploader;
   /** Seam: write one lakehouse seed group. Defaults to HTTP ingest through `@pithy-sh/lakehouse`, with the account. */
   lakehouse?: LakehouseSeeder;
+  /**
+   * Seam: empty the local lakehouse tables, which a `--redo` in `dev` does with the local D1. Defaults to
+   * {@link clearLocalLakehouse}: through a running `pithy dev`'s service, or by removing `v3/basin/`.
+   */
+  clearLakehouse?: (projectDir: string) => Promise<unknown>;
   /**
    * Seam: read the developer's machine-local preferences, handed to every prepared set. Defaults to
    * `<pithy config dir>/<project>/dev.json` — `~/.config/pithy/<project>/dev.json` on POSIX. Read once per
@@ -634,6 +640,8 @@ export async function seedProject(options: SeedProjectOptions): Promise<SeedRunR
 
     try {
       await resetProject(resetScope);
+      // The local lakehouse is part of the same local wrangler state, under `v3/basin/` beside `v3/d1/`.
+      if (options.env === LOCAL_ENVIRONMENT) await (options.clearLakehouse ?? clearLocalLakehouse)(options.projectDir);
     } catch (error) {
       await audit({ ...auditEvent, outcome: "failure" });
       throw error;
@@ -802,6 +810,9 @@ async function writeWorker(
     stream: options.stream,
     productionEnvironments: options.productionEnvironments,
   });
+  const writeLakehouse =
+    options.lakehouse ??
+    lakehouseSeeder({ projectDir: options.projectDir, env: options.env, account: options.account });
   try {
     const databases = composeDatabases(entry.worker.capabilities);
     const namespaces = composeKv(entry.worker.capabilities);
@@ -894,9 +905,6 @@ async function writeWorker(
         setReport.r2.push({ binding: item.binding, key: item.key, written });
       }
 
-      const writeLakehouse =
-        options.lakehouse ??
-        lakehouseSeeder({ projectDir: options.projectDir, env: options.env, account: options.account });
       for (const group of resolved.set.lakehouse ?? ([] as readonly LakehouseSeedGroup[])) {
         startStep(`Seeding ${group.lakehouse}.${group.table} for ${worker}`);
         lakehouseWrites.push(await writeLakehouse(entry.worker.capabilities, group));
@@ -926,6 +934,7 @@ async function writeWorker(
 
     return reportSets;
   } finally {
+    await writeLakehouse.close?.();
     await driver.dispose();
   }
 }

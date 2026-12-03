@@ -16,6 +16,7 @@ import { epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
 import { DAY } from "../table/define";
 import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, timestampLiteral } from "./columns";
+import { explainedQuery, explainJson } from "./explain";
 import { engineFailure, QueryRefused } from "./failure";
 
 /** A version's table: where its rows go, and the stream schema they are held to. */
@@ -122,11 +123,22 @@ export class BasinStore {
 
   /**
    * Run one read-only statement, refusing anything else as Basin does: a second statement, or a statement
-   * that is not a query. A table or namespace that is not there is refused as Basin's 404.
+   * that is not a query. A table or namespace that is not there is refused as Basin's 404. Basin's
+   * `EXPLAIN FORMAT JSON` is answered with a Basin-shaped plan whose estimates come from DuckDB.
    */
   async read(sql: string, parameters: readonly unknown[] = []): Promise<StoreRead> {
     return this.#with(async (connection) => {
       try {
+        const explained = explainedQuery(sql);
+        if (explained !== undefined) {
+          if (parameters.length > 0) refuse("EXPLAIN FORMAT JSON takes no parameters");
+          const extracted = await connection.extractStatements(explained);
+          if (extracted.count !== 1) refuse(`expected a single SQL statement, got ${extracted.count} instead`);
+          if (!startsAsRead(explained)) refuse("only read-only queries are allowed");
+          const statement = await extracted.prepare(0);
+          if (statement.statementType !== StatementType.SELECT) refuse("only read-only queries are allowed");
+          return await explainJson(connection, explained);
+        }
         const extracted = await connection.extractStatements(sql);
         if (extracted.count !== 1) refuse(`expected a single SQL statement, got ${extracted.count} instead`);
         if (!startsAsRead(sql)) refuse("only read-only queries are allowed");

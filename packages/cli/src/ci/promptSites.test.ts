@@ -20,6 +20,7 @@ import { classesToDeclare } from "../commands/privacy";
 import { requireDropConfirmable } from "../commands/remove";
 import { canPrompt } from "../commands/secrets";
 import { askFlag, askNewName } from "../commands/worker";
+import { assertDeleteConfirmed } from "../lakehouse/confirm";
 import { assertRollbackConfirmed } from "../migrations/confirm";
 import { requireEditor } from "../platform/editor";
 import { DEFAULT_WORKER, scaffoldProject } from "../project/scaffold";
@@ -104,7 +105,11 @@ const SITES: Record<string, PromptSite> = {
     kind: "mixed",
     gatedBy: "commands/privacy.ts",
   },
-  "commands/lakehouse.ts": { prompts: ["teardownPrompt"], kind: "required", gatedBy: "commands/lakehouse.ts" },
+  "commands/lakehouse.ts": {
+    prompts: ["teardownPrompt", "deletePrompt"],
+    kind: "required",
+    gatedBy: "commands/lakehouse.ts",
+  },
   "commands/provision.ts": { prompts: ["confirmPrompt"], kind: "required", gatedBy: "commands/provision.ts" },
   "commands/remove.ts": { prompts: ["dropConfirm"], kind: "required", gatedBy: "commands/remove.ts" },
   // Retiring a field-key version past its guard has no default and no flag: only a person typing it back (#390).
@@ -318,6 +323,20 @@ const REQUIRED: readonly {
     handedOff: "teardownPrompt",
     run: (interactive) =>
       assertResetConfirmed({ env: "prod", json: false, ...(interactive ? { prompt: async () => "" } : {}) }),
+  },
+  {
+    site: "commands/lakehouse.ts",
+    prompt: "deletePrompt",
+    flag: "--confirm-delete",
+    person: true,
+    handedOff: "deletePrompt",
+    run: (interactive) =>
+      assertDeleteConfirmed({
+        what: "every row of tenant acme from pageViews in prod",
+        confirmDelete: false,
+        json: false,
+        ...(interactive ? { prompt: async () => false } : {}),
+      }),
   },
   {
     site: "commands/vector.ts",

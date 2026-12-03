@@ -7,6 +7,7 @@ import { assertValidEnvironment, GLOBAL_SCOPE } from "./environment";
 import {
   type FeatureIdentity,
   type FeatureResourceKind,
+  featureApiTokenName,
   featureArtifactsNamespace,
   featureResourceName,
   featureWorkerName,
@@ -118,6 +119,8 @@ export interface FeatureNames {
    * feature name `isFeatureOwnedName` reads back, so teardown reaps this feature's repos and no sibling's.
    */
   artifactsNamespace(): string;
+  /** A Cloudflare API token the feature mints — `<project>-f<issue>-<slug>--<thing>`, held to the token cap. */
+  apiToken(thing: string): string;
 }
 
 /** Everything a project can be asked to name. Created once, from the project, by {@link resourceNames}. */
@@ -241,6 +244,7 @@ export function resourceNames(project: string): ProjectNames {
         resource: (binding, kind, owner) => featureResourceName(full, binding, kind, owner),
         worker: (app) => featureWorkerName(full, app),
         artifactsNamespace: () => featureArtifactsNamespace(full),
+        apiToken: (thing) => featureApiTokenName(full, thing),
       };
     },
   };

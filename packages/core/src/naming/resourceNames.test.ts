@@ -200,6 +200,16 @@ describe("a feature's names", () => {
     expect(feature.worker("api")).toBe("acme-f95-media-cli--api");
   });
 
+  it("names a feature's API token under the token cap, never R2's", () => {
+    expect(feature.apiToken("lakehouse-analytics-maintenance")).toBe(
+      "acme-f95-media-cli--lakehouse-analytics-maintenance",
+    );
+    const long = `lakehouse-${"t".repeat(80)}`;
+    expect(feature.apiToken(long).length).toBeGreaterThan(NAMESPACE_LIMITS.r2.maxLength);
+    expect(feature.apiToken(long).length).toBeLessThanOrEqual(NAMESPACE_LIMITS.apiToken.maxLength);
+    expect(() => feature.apiToken("t".repeat(NAMESPACE_LIMITS.apiToken.maxLength))).toThrow(PithyError);
+  });
+
   it("refuses a feature name past the Worker or R2 cap rather than truncating it", () => {
     const big = resourceNames("a".repeat(MAX_PROJECT_NAME)).feature({
       issue: "9".repeat(MAX_ISSUE_DIGITS),

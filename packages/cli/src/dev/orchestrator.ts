@@ -37,6 +37,7 @@ import {
 } from "../feature/ports";
 import { heldReservations } from "../feature/prune";
 import { currentBranch, defaultGit } from "../feature/worktree";
+import { type DevLakehouse, startDevLakehouse } from "../lakehouse/devSession";
 import { openUrl as openUrlDefault } from "../platform/browser";
 import { spawnCommand } from "../platform/command";
 import { defaultKillFor, type KillProcess } from "../platform/killTree";
@@ -154,6 +155,11 @@ export interface StartDevOptions {
   apps?: readonly string[];
   /** Test seam: the entitlement composition check, without loading a real `pithy.config.ts`. */
   checkEntitlements?: (workerDir: string) => Promise<string[]>;
+  /**
+   * Seam: start the project's local lakehouses, or answer `null` when no Worker composes one. Defaults to
+   * {@link startDevLakehouse}, which refuses, naming the install command, when DuckDB is missing.
+   */
+  lakehouse?: (options: { projectDir: string; emit: (line: string) => void }) => Promise<DevLakehouse | null>;
   /** Seam: seed the dev secrets file into the local `SECRETS` store before anything spawns. */
   seedSecrets?: (projectDir: string) => Promise<DevSecretsSeedReport>;
   /** Seam: generate each Worker's `.dev.vars` before anything reads one. */
@@ -1114,6 +1120,10 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
   // **Primed when the record already holds an identity**, so the banner stays synchronous. The lazy path above
   // is for a seed that arrives after the session is up.
   if (hasDevIdentity) await loginTargets();
+  // After the previous session is stopped, since it held the DuckDB files, and before any Worker spawns, since
+  // every Worker is handed the var. A project whose Workers compose no lakehouse gets no service and no var.
+  const devLakehouse = await (options.lakehouse ?? startDevLakehouse)({ projectDir, emit: (line) => emitLine(line) });
+  const lakehouseVar = devLakehouse?.devVar;
   const childEnv = buildWorkerEnv(config, baseEnv);
   // **A session outlives nothing here unless it is kept fresh.** Dispatch renewed it before this
   // command began, and this session runs all afternoon, so a keeper renews it ahead of each hour — the
@@ -1571,6 +1581,10 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
     // log below is flushed either way.
     await Promise.race([Promise.allSettled(pipes), sleep(REAP_TIMEOUT_MS)]);
     await logs.end();
+    // After every Worker is gone, so none is mid-query when the files close.
+    await devLakehouse
+      ?.close()
+      .catch((error: unknown) => emitLine(`The local lakehouse did not close. ${messageOf(error)}`));
     removeState(statePath, ownPid);
     resolveClosed();
   };
@@ -1699,6 +1713,7 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
       baseEnv,
       reach,
       services,
+      lakehouseVar,
     );
     // Both carriers, from the one value above. The argv `--var` reaches a `wrangler dev`; the
     // environment reaches a custom `dev.command`, where there is no argv to append to and
@@ -1708,6 +1723,7 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
       spawnsUnderSession ? withCurrentSessionToken(shared, { cwd: projectDir }) : shared,
       ownOrigin,
       services,
+      lakehouseVar,
     );
     const child = spawn(command, args, { cwd: worker.dir, env, detached: hasSetsid });
     // Replaced in place on a restart, so `shutdown` signals the child that is actually running and the
@@ -1854,6 +1870,7 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
     workers: Object.fromEntries(
       children.map(({ name, child }, i) => [name, { port: started[i]?.port ?? 0, pid: child.pid ?? 0 }]),
     ),
+    ...(lakehouseVar === undefined ? {} : { lakehouse: lakehouseVar }),
   };
   await writeState(statePath, state);
 
@@ -1879,6 +1896,7 @@ export async function startDev(options: StartDevOptions): Promise<DevHandle> {
           { port: roster.find((entry) => entry.worker.name === name)?.port ?? 0, pid: child.pid ?? 0 },
         ]),
       ),
+      ...(lakehouseVar === undefined ? {} : { lakehouse: lakehouseVar }),
     });
   };
 

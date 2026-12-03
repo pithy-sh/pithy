@@ -138,6 +138,8 @@ export interface CatalogClientOptions extends RestOptions {
 export interface CatalogClient {
   get(): Promise<Catalog>;
   enable(): Promise<void>;
+  /** Turn the bucket's catalog off, as an R2 bucket must be before it is deleted. One already off counts as off. */
+  disable(): Promise<void>;
   /** Store the token maintenance runs with. Compaction and snapshot expiration need one. */
   storeCredential(token: string): Promise<void>;
   setCatalogMaintenance(config: MaintenanceConfig): Promise<MaintenanceConfig>;
@@ -199,6 +201,13 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
     get: () => callCloudflare(options, { method: "GET", url: api }, Catalog, "Get catalog"),
     enable: async () => {
       await callCloudflare(options, { method: "POST", url: `${api}/enable` }, z.unknown(), "Enable catalog");
+    },
+    disable: async () => {
+      try {
+        await callCloudflare(options, { method: "POST", url: `${api}/disable` }, z.unknown(), "Disable catalog");
+      } catch (error) {
+        if (!(error instanceof BasinError && error.kind === "not_found")) throw error;
+      }
     },
     storeCredential: async (token) => {
       await callCloudflare(

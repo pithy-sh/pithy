@@ -230,6 +230,25 @@ describe("runAdd", () => {
     });
   });
 
+  test("writes the capability's local development packages as root devDependencies, and prints what it added", async () => {
+    const localDevDependencies = vi.fn(async ({ capability }: { capability: string }) => [
+      `Added tools for ${capability}.`,
+    ]);
+    const result = await runAdd({
+      account: null,
+      projectDir: dir,
+      workerDir: worker,
+      project: "acme",
+      capability: "auth",
+      setFlags: ["basePath=/authentication", "sessionDays=7"],
+      install: installManifest(optionManifest),
+      migrate: async () => noMigrations,
+      localDevDependencies,
+    });
+    expect(localDevDependencies).toHaveBeenCalledWith({ projectDir: dir, capability: "auth" });
+    expect(result.notes).toContain("Added tools for auth.");
+  });
+
   test("names the Worker by its directory, and reports the deployed name separately", async () => {
     // A Worker deploys as `<project>-<worker>`, so these two strings are what `pithy add --worker board`
     // has in hand on a project named `acme`. They must not collapse into one field: `worker` is what

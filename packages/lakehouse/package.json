@@ -39,15 +39,26 @@
     "kysely-basin": "^0.1.0"
   },
   "peerDependencies": {
+    "@duckdb/node-api": "^1.5.6-r.2",
     "@pithy-sh/basin": "^0.0.0",
     "@pithy-sh/cloudflare": "^0.12.0",
     "@pithy-sh/core": "^0.28.0",
     "@pithy-sh/secrets": "^0.7.0",
     "hono": "^4.13.2",
     "kysely": "^0.29.0",
+    "kysely-duckdb": "^0.4.0",
     "zod": "^4.4.0"
   },
+  "peerDependenciesMeta": {
+    "@duckdb/node-api": {
+      "optional": true
+    },
+    "kysely-duckdb": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@duckdb/node-api": "1.5.6-r.2",
     "@pithy-sh/basin": "workspace:*",
     "@pithy-sh/cloudflare": "workspace:*",
     "@pithy-sh/core": "workspace:*",
@@ -57,6 +68,7 @@
     "@vitest/coverage-v8": "^4.1.0",
     "hono": "^4.13.2",
     "kysely": "^0.29.0",
+    "kysely-duckdb": "^0.4.0",
     "tsdown": "^0.23.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.0",

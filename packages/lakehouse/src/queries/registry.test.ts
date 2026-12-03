@@ -303,6 +303,7 @@ describe("running by name", () => {
       lakehouse: () => ({
         db: createLakehouse({ ENVIRONMENT: "prod" }, analytics, { lock, token: async () => "t" }).db as unknown,
         execute: async () => ({ rows: [], bytesScanned: 1, durationMs: 1, requestId: "r", cached: false }),
+        compile: async (query) => query.compile(),
         queryRuns: { insert: async () => Promise.reject(new Error("stream down")) },
       }),
       tables,

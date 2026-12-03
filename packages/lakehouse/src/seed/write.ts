@@ -10,6 +10,7 @@ import type { LakehouseDefinition } from "../define/lakehouse";
 import { LakehouseInvalidConfigError } from "../error/errors";
 import { translated } from "../error/wrap";
 import { lockEntry, streamTakes } from "../lock/lockfile";
+import { type DevOrigin, fetchLocalVersions, localLakehouseBucket } from "../runtime/devOrigin";
 
 type NameOf<T> = T extends Table<infer Name> ? Name : never;
 type InputOf<T extends readonly Table[], N> =
@@ -54,6 +55,11 @@ export async function writeLakehouseSeed(
     readonly token: () => Promise<string>;
     readonly fetch?: Fetch;
     readonly now?: () => Date;
+    /**
+     * The local lakehouse service to write to instead, in `dev`: a running `pithy dev` session's, or one `pithy seed`
+     * opened itself. Rows go to its newest local version with its token, and neither the lockfile nor `token` is read.
+     */
+    readonly local?: DevOrigin;
   },
 ): Promise<LakehouseSeedResult> {
   const definition = options.capability.lakehouseConfig.lakehouses.find((one) => one.name === group.lakehouse);
@@ -64,9 +70,12 @@ export async function writeLakehouseSeed(
       action: "Declare the table in defineLakehouse(), or fix the seed group's lakehouse and table names.",
     });
   }
-  const newest = lockEntry(options.capability.lakehouseConfig.lock, options.env, definition.name)?.versions.tables[
-    table.name
-  ]?.versions.at(-1);
+  const local = options.local;
+  const versions =
+    local === undefined
+      ? lockEntry(options.capability.lakehouseConfig.lock, options.env, definition.name)?.versions
+      : await fetchLocalVersions(local, localLakehouseBucket(definition.name), options.fetch);
+  const newest = versions?.tables[table.name]?.versions.at(-1);
   const base = { lakehouse: definition.name, table: table.name, rows: group.rows.length };
   if (newest === undefined || newest.endpoint === null || !streamTakes(newest, table.fields)) {
     return { ...base, written: 0, skipped: "not_synced" };
@@ -76,7 +85,10 @@ export async function writeLakehouseSeed(
       table,
       newest,
       group.rows,
-      { token: await options.token(), ...(options.fetch === undefined ? {} : { fetch: options.fetch }) },
+      {
+        token: local === undefined ? await options.token() : local.token,
+        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      },
       options.now?.() ?? new Date(),
     ),
   );

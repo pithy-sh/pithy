@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
+import { LAKEHOUSE_ORIGIN_VAR, WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
 import { SERVICE_ORIGINS_VAR } from "@pithy-sh/core/src/worker/serviceLoopback";
 import { describe, expect, test } from "vitest";
 import { devWorkerConfig } from "./devOrigin";
@@ -114,6 +114,25 @@ describe("devWorkerConfig", () => {
       expect(devWorkerConfig({ [SERVICE_ORIGINS_VAR]: services })({})).toEqual({
         vars: { [SERVICE_ORIGINS_VAR]: services },
       });
+    });
+  });
+
+  describe("the local lakehouse", () => {
+    const lakehouse = "http://pithy:token@127.0.0.1:41234";
+
+    test("hands the Worker the local lakehouse's origin, beside its own", () => {
+      const customize = devWorkerConfig({
+        [WORKER_ORIGIN_VAR]: "http://localhost:8788",
+        [LAKEHOUSE_ORIGIN_VAR]: lakehouse,
+      });
+      expect(customize({ vars: { ENVIRONMENT: "dev" } })).toEqual({
+        vars: { ENVIRONMENT: "dev", BASE_URL: "http://localhost:8788", [LAKEHOUSE_ORIGIN_VAR]: lakehouse },
+      });
+    });
+
+    test("never over a config that says it is not dev, and not at all when nothing was published", () => {
+      expect(devWorkerConfig({ [LAKEHOUSE_ORIGIN_VAR]: lakehouse })({ vars: { ENVIRONMENT: "prod" } })).toEqual({});
+      expect(devWorkerConfig({ [LAKEHOUSE_ORIGIN_VAR]: " " })({})).toEqual({});
     });
   });
 });

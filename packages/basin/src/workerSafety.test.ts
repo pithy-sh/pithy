@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { NATIVE, reachableIn, resolveIn, specifiers } from "./testing/workerSafety";
 
 declare global {
   interface ImportMeta {
@@ -22,86 +23,13 @@ const sources = import.meta.glob(["./**/*.ts", "!./**/*.test.ts"], { eager: true
 /** The directories that run in Node alone. A frozen literal: a new one is a decision made here. */
 const NODE_ONLY: readonly string[] = ["./emulator/", "./bin/"];
 
-/** Specifiers no Worker entry may reach. */
-const NATIVE = (specifier: string) => specifier.startsWith("@duckdb/") || specifier === "kysely-duckdb";
-
 const nodeOnly = (path: string) => NODE_ONLY.some((prefix) => path.startsWith(prefix));
 
-/** The source with every comment blanked, so a module that discusses an import is not read as making one. */
-function code(source: string): string {
-  let out = "";
-  let i = 0;
-  while (i < source.length) {
-    const char = source[i] as string;
-    const next = source[i + 1];
-    if (char === "/" && next === "/") {
-      while (i < source.length && source[i] !== "\n") i += 1;
-    } else if (char === "/" && next === "*") {
-      i += 2;
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n";
-        i += 1;
-      }
-      i += 2;
-    } else if (char === '"' || char === "'" || char === "`") {
-      const start = i;
-      i += 1;
-      while (i < source.length && source[i] !== char) i += source[i] === "\\" ? 2 : 1;
-      i += 1;
-      out += source.slice(start, i);
-    } else {
-      out += char;
-      i += 1;
-    }
-  }
-  return out;
-}
-
-/** Every module a source imports, re-exports, imports dynamically or requires. */
-function specifiers(source: string): string[] {
-  const text = code(source);
-  const found: string[] = [];
-  for (const pattern of [
-    /^\s*(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']/gm,
-    /^\s*import\s*["']([^"']+)["']/gm,
-    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
-    /\brequire\s*\(\s*["']([^"']+)["']\s*\)/g,
-    /\)\s*\(\s*["']([^"']+)["']\s*\)/g,
-  ]) {
-    for (const match of text.matchAll(pattern)) found.push(match[1] as string);
-  }
-  return found;
-}
-
-/**
- * A relative specifier as a key of {@link sources}, or `undefined` when it names no source. Bundler
- * resolution, the repo's, takes `./x`, `./x.ts` and `./x.js` all to `x.ts`, so each is followed.
- */
-function resolve(from: string, specifier: string): string | undefined {
-  const parts = from.split("/").slice(0, -1);
-  for (const part of specifier.split("/")) {
-    if (part === "..") parts.pop();
-    else if (part !== ".") parts.push(part);
-  }
-  const base = parts.join("/");
-  return [`${base}.ts`, `${base}/index.ts`, base, base.replace(/\.js$/, ".ts")].find((path) => path in sources);
-}
+const resolve = (from: string, specifier: string) => resolveIn(sources, from, specifier);
 
 /** Every source reachable from the given entries, the Worker entries by default, following relative imports. */
 function reachable(entries: readonly string[] = Object.keys(sources).filter((path) => !nodeOnly(path))): Set<string> {
-  const seen = new Set<string>();
-  const queue = [...entries];
-  while (queue.length > 0) {
-    const path = queue.pop() as string;
-    if (seen.has(path)) continue;
-    seen.add(path);
-    for (const specifier of specifiers(sources[path] as string)) {
-      if (!specifier.startsWith(".")) continue;
-      const target = resolve(path, specifier);
-      if (target !== undefined) queue.push(target);
-    }
-  }
-  return seen;
+  return reachableIn(sources, entries);
 }
 
 describe("@pithy-sh/basin's Worker entries never reach DuckDB", () => {

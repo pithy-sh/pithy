@@ -1315,6 +1315,7 @@ const SPREAD_BUILT = [
   "email",
   "env",
   "feature",
+  "lakehouse",
   "mcp",
   "media",
   "migrate",
@@ -1331,7 +1332,7 @@ const SPREAD_BUILT = [
 ];
 
 /** Commands with a site the object pattern cannot parse: a nested object, a template placeholder, a value. */
-const UNPARSED_SITES = ["doctor", "secrets", "testers"];
+const UNPARSED_SITES = ["doctor", "feature", "lakehouse", "secrets", "testers"];
 
 /** The second halves of backticked `a.b` spans that name a file rather than a payload field. */
 const FILE_SUFFIXES = new Set(["json", "jsonc", "ts", "tsx", "md", "toml", "sh", "log", "lock"]);
@@ -1732,6 +1733,7 @@ const SHARED_JSON_KEYS: Record<string, string[]> = {
     "add",
     "deploy",
     "feature",
+    "lakehouse",
     "migrate",
     "payments",
     "provision",
@@ -1793,6 +1795,7 @@ const SHARED_JSON_KEYS: Record<string, string[]> = {
     "add",
     "deploy",
     "feature",
+    "lakehouse",
     "migrate",
     "payments",
     "provision",

@@ -330,6 +330,21 @@ export function featureResourceName(
 }
 
 /**
+ * A Cloudflare API token a feature mints — `<project>-f<issue>-<slug>--<thing>`. Held to the token cap, which is
+ * ours, so a long `thing` such as a sink's name fits where the R2 cap would refuse it.
+ */
+export function featureApiTokenName(identity: FeatureIdentity, thing: string): string {
+  return composeFeatureName(
+    identity,
+    kebab(identity.slug),
+    kebab(thing),
+    "",
+    NAMESPACE_LIMITS.apiToken.maxLength,
+    NAMESPACE_LIMITS.apiToken.label,
+  );
+}
+
+/**
  * The CF Secrets Store entry name holding one of a feature's **environment-scoped** secrets —
  * `<project>-f<issue>-<slug>--<secret>`.
  *

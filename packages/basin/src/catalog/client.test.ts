@@ -83,6 +83,25 @@ describe("createCatalogClient", () => {
     expect(await client(fake).getTableMaintenance("app", "events__1")).toEqual({ interval: "1h" });
   });
 
+  it("turns the catalog off, and counts one already off as off", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: `${API}/disable`,
+      reply: { json: { success: true, result: null, errors: [], messages: [] } },
+    });
+    await client(fake).disable();
+    expect(fake.requests.map((request) => `${request.method} ${request.url}`)).toEqual([`POST ${API}/disable`]);
+    fake.on({
+      method: "POST",
+      url: `${API}/disable`,
+      reply: {
+        status: 404,
+        json: { success: false, result: null, errors: [{ code: 10006, message: "catalog not found" }], messages: [] },
+      },
+    });
+    await expect(client(fake).disable()).resolves.toBeUndefined();
+  });
+
   it("surfaces 40013 when table expiry needs the catalog's first", async () => {
     const fake = fakeFetch({
       method: "POST",

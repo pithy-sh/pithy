@@ -505,6 +505,8 @@
         "--skip-install",
         "--skipInstall",
         "--no-skip-install",
+        "--lakehouse",
+        "--no-lakehouse",
         "--json",
         "--no-json"
       ]
@@ -568,6 +570,35 @@
     {
       "path": "lakehouse",
       "flags": []
+    },
+    {
+      "path": "lakehouse delete",
+      "flags": [
+        "--table",
+        "--tenant",
+        "--before",
+        "--where",
+        "--lakehouse",
+        "--env",
+        "--dry-run",
+        "--dryRun",
+        "--no-dry-run",
+        "--confirm-delete",
+        "--confirmDelete",
+        "--no-confirm-delete",
+        "--json",
+        "--no-json"
+      ]
+    },
+    {
+      "path": "lakehouse materialize",
+      "flags": [
+        "--params",
+        "--lakehouse",
+        "--env",
+        "--json",
+        "--no-json"
+      ]
     },
     {
       "path": "lakehouse sync",
