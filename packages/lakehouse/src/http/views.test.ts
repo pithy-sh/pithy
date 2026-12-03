@@ -39,13 +39,26 @@ describe("statsView", () => {
     const ran = statsView("top-pages", {
       runs: 2,
       failures: 0,
+      refused: 1,
+      skipped: 0,
       bytesScanned: 9,
+      rowsWritten: 3,
       durationMs: 4,
       lastRanAt: new Date("2026-11-03T00:00:00.000Z"),
     });
     expect(QueryStatsView.parse(ran)).toEqual({ ...ran, lastRanAt: "2026-11-03T00:00:00.000Z" });
+    expect(ran).toMatchObject({ refused: 1, skipped: 0, rowsWritten: 3 });
     expect(
-      statsView("x", { runs: 0, failures: 0, bytesScanned: 0, durationMs: 0, lastRanAt: null }).lastRanAt,
+      statsView("x", {
+        runs: 0,
+        failures: 0,
+        refused: 0,
+        skipped: 0,
+        bytesScanned: 0,
+        rowsWritten: 0,
+        durationMs: 0,
+        lastRanAt: null,
+      }).lastRanAt,
     ).toBeNull();
   });
 });

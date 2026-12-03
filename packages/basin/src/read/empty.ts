@@ -412,9 +412,16 @@ function singleRows(node: SelectQueryNode, ctes: ReadonlyMap<string, OperationNo
 /**
  * The rows a query that reads only empty tables returns, as Basin would answer it: no rows, except one row
  * for an aggregate with no `GROUP BY`, where a count is 0 and every other aggregate is `NULL`. A shape this
- * cannot evaluate is refused, naming it, rather than answered wrongly.
+ * cannot evaluate is refused, naming it, rather than answered wrongly, and so is an `EXPLAIN`, whose answer is a plan.
  */
 export function emptyAnswer(node: OperationNode, sql: string): Row[] {
+  if (SelectQueryNode.is(node) && node.explain !== undefined) {
+    throw new BasinError(
+      "query",
+      "Every table this query reads has no rows yet, so there is no plan to explain: Basin refuses a query that reads no table, and the query's own answer is not a plan.",
+      { sql },
+    );
+  }
   try {
     if (!SelectQueryNode.is(node)) unanswered(`a ${node.kind}`);
     return rowsOf(node, new Map());

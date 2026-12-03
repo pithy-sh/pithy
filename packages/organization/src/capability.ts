@@ -13,6 +13,7 @@ import type { EmailCapability } from "@pithy-sh/email/src/capability";
 import type { Migration } from "kysely/migration";
 import { carryActingOnRotation } from "./acting/rotation";
 import { actingOrganizationMiddleware } from "./acting/seam";
+import { memberStandingOf } from "./acting/standing";
 import { OrganizationAuditActions } from "./audit/actions";
 import { OrganizationConfig, type OrganizationConfigInput } from "./config/config";
 import { organizationTables } from "./data/tables";
@@ -402,6 +403,7 @@ export function organization<
     // Core's acting-organization seam, filled for every request: media and storage scope each record to
     // the organization in force through it, and must never import this package to learn it.
     middleware: [actingOrganizationMiddleware(roles)],
+    memberStanding: memberStandingOf(roles),
     // A refresh-credential rotation replaces the session the selection is keyed by, so the selection follows it.
     sessionRotated: carryActingOnRotation("DB"),
     databases: {

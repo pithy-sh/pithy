@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { pageViews } from "@pithy-sh/basin/src/testing/exampleTables";
+import { pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing/exampleTables";
 import type { PithyHonoEnv } from "@pithy-sh/core/src/capability/capability";
 import { pathParams, uncoveredParamRoutes } from "@pithy-sh/core/src/http/routeContract";
 import {
@@ -25,8 +25,9 @@ function composed(): Hono<PithyHonoEnv> {
   const app = new Hono<PithyHonoEnv>();
   registerSavedQueryRoutes({
     config: SavedQueriesConfig.parse({ lakehouse: "analytics", authorPower: "analytics:author" }),
-    tables: [pageViews, queryRuns],
+    tables: [pageViews, pageViewsDaily, queryRuns],
     declaredPowers: () => ["analytics:author"],
+    schedules: true,
   })(app);
   return app;
 }
@@ -48,12 +49,18 @@ describe("saved-query route contract", () => {
       "/lakehouse/queries/:name",
       "/lakehouse/queries/:name/run",
       "/lakehouse/queries/:name/stats",
+      "/lakehouse/schedules/:id",
+      "/lakehouse/schedules/:id/pause",
+      "/lakehouse/schedules/:id/resume",
+      "/lakehouse/schedules/:id/stats",
     ]);
   });
 
   test("the declared table is exactly what mounts", () => {
     const mounted = composed().routes.map((route) => `${route.method} ${route.path}`);
-    const declared = savedQueryRouteTable("/lakehouse").map((route) => `${route.method} ${route.path}`);
+    const declared = savedQueryRouteTable("/lakehouse", { schedules: true }).map(
+      (route) => `${route.method} ${route.path}`,
+    );
     expect([...new Set(mounted)].sort()).toEqual(declared.sort());
   });
 });
@@ -76,5 +83,18 @@ describe("route contract: every route is described for the OpenAPI contract", ()
     expect(addressedParameters(document)).toEqual([]);
     const run = (document.paths["/lakehouse/queries/{name}/run"] as Record<string, { requestBody?: unknown }>).post;
     expect(run?.requestBody).toBeDefined();
+    const create = (document.paths["/lakehouse/schedules"] as Record<string, { requestBody?: unknown }>).post;
+    expect(create?.requestBody).toBeDefined();
+  });
+
+  test("without schedules, no schedule route mounts", () => {
+    const app = new Hono<PithyHonoEnv>();
+    registerSavedQueryRoutes({
+      config: SavedQueriesConfig.parse({ lakehouse: "analytics", authorPower: "analytics:author" }),
+      tables: [pageViews, queryRuns],
+      declaredPowers: () => ["analytics:author"],
+    })(app);
+    expect(app.routes.some((route) => route.path.includes("/schedules"))).toBe(false);
+    expect(savedQueryRouteTable("/lakehouse").some((route) => route.path.includes("/schedules"))).toBe(false);
   });
 });

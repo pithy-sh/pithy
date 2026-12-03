@@ -7,8 +7,8 @@ import { createCatalogWriter } from "@pithy-sh/basin/src/materialize/catalog";
 import { defineMaterialization } from "@pithy-sh/basin/src/materialize/materialize";
 import { sync } from "@pithy-sh/basin/src/sync/sync";
 import { DAY, defineTable } from "@pithy-sh/basin/src/table/define";
+import { deleteLiveBucket } from "@pithy-sh/basin/src/testing/liveBucket";
 import type { VersionManifest } from "@pithy-sh/basin/src/versions/manifest";
-import { CloudflareR2Provisioner } from "@pithy-sh/cloudflare/src/r2/r2Provisioner";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { dateTrunc } from "kysely-basin/src/portability";
 import { afterAll, describe, expect, it } from "vitest";
@@ -132,9 +132,7 @@ describe.skipIf(!live)("live Basin, the lakehouse's materialize and delete", () 
     await catalog.dropNamespace(NAMESPACE).catch(() => undefined);
     // The raw call answers a status and never throws, so a refused disable still reaches the bucket's delete.
     await cloudflare("POST", `/r2-catalog/${BUCKET}/disable`);
-    const r2 = new CloudflareR2Provisioner({ accountId: ACCOUNT as string, apiToken: TOKEN as string });
-    for (let round = 0; round < 5 && (await r2.emptyBucket(BUCKET)) > 0; round += 1);
-    await r2.deleteBucket(BUCKET);
+    await deleteLiveBucket({ accountId: ACCOUNT as string, token: TOKEN as string, bucket: BUCKET });
     expect((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status).toBe(404);
   });
 

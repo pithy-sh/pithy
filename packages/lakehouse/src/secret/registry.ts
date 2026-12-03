@@ -17,6 +17,24 @@ import { runtimeTokenRegistry } from "@pithy-sh/secrets/src/tokens/runtimeTokenR
 export const LAKEHOUSE_RUNTIME_PERMISSIONS: readonly PermissionKey[] = ["basin-sql:read", "r2:read", "pipelines:send"];
 
 /**
+ * What a Worker composing a lakehouse that declares `schedules: true` adds to the runtime token: the commits a
+ * scheduled run writes a derived table with (Basin Catalog Write), and the Parquet it stages on R2 (R2 Write). The
+ * vended credentials then carry R2 Write for every table loaded with the application's one runtime token, in any
+ * lakehouse and any Worker holding it, which is why it is opt-in.
+ */
+export const LAKEHOUSE_SCHEDULE_PERMISSIONS: readonly PermissionKey[] = ["basin-catalog:write", "r2:write"];
+
+/**
+ * What a Worker's lakehouses add to the runtime token: Basin SQL Read, R2 Read and Pipelines Send, widened with Basin Catalog Write and R2 Write
+ * when one of them declares `schedules: true`. The application holds one runtime token, so that widening reaches
+ * every table any Worker loads with it, not only the scheduling lakehouse's.
+ */
+export function lakehouseRuntimePermissions(definitions: readonly { readonly schedules?: boolean }[]): PermissionKey[] {
+  const writes = definitions.some((definition) => definition.schedules === true);
+  return [...LAKEHOUSE_RUNTIME_PERMISSIONS, ...(writes ? LAKEHOUSE_SCHEDULE_PERMISSIONS : [])];
+}
+
+/**
  * What `pithy lakehouse sync`, `materialize`, `delete`, `backfill` and `pithy seed` call Cloudflare with, unioned into
  * `ci-system`: the bucket and the files a materialization, a delete or a backfill writes (R2 Write), its catalog and
  * the commits (Basin Catalog Write), the streams, sinks and pipelines (Pipelines Write), seeded rows and a cutover's

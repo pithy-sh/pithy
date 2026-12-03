@@ -210,6 +210,12 @@ import {
   type PackageAdvice,
   packageCommand,
 } from "../kitPackages/ranges";
+import {
+  checkSnappyAliases,
+  describeMissingSnappyAlias,
+  SNAPPY_ALIAS_ACTION,
+  type SnappyAliasCheck,
+} from "../lakehouse/snappyAlias";
 import { describeUndeclared, undeclaredRemedy } from "../migrations/ledger";
 import { type FetchLike, fetchLatestVersion, type LatestInfo } from "../notifier/check";
 import { detectInstaller, type Installer, upgradeCommandFor } from "../notifier/installer";
@@ -424,6 +430,11 @@ export interface DoctorReport {
    * `null` outside a readable project. **It fails the exit.**
    */
   biomeIncludes: BiomeIncludesCheck | null;
+  /**
+   * Whether each Worker composing a lakehouse with `schedules: true` aliases icebird's `hysnappy` in its
+   * `wrangler.jsonc`. `null` outside a project. **It fails the exit**: a scheduled run fails to load without it.
+   */
+  snappyAliases: SnappyAliasCheck | null;
   /**
    * Which AI clients detected on this machine cannot read the Pithy documentation. `null` outside a
    * readable project. **It never fails the exit, and it is not a term in the terse predicate**: an
@@ -976,6 +987,8 @@ export interface DoctorReportOptions {
   checkRootImports?: (projectDir: string) => Promise<RootImportsCheck>;
   /** Expo React seam; defaults to {@link checkExpoReact}. Reads files only. */
   checkExpoReact?: (projectDir: string) => Promise<ExpoReactCheck>;
+  /** `hysnappy` alias seam; defaults to {@link checkSnappyAliases}. Reads each Worker's config and wrangler.jsonc. */
+  checkSnappyAliases?: (projectDir: string) => Promise<SnappyAliasCheck>;
   /** Local lakehouse seam; defaults to {@link checkLocalLakehouse}. Reads files and each Worker's config. */
   checkLocalLakehouse?: (projectDir: string) => Promise<LocalLakehouseCheck>;
   /** Duplicate-capability seam; defaults to {@link checkDuplicateCapabilities}. Reads files only. */
@@ -1200,6 +1213,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
   const probeRootImports = options.checkRootImports ?? checkRootImports;
   const probeExpoReact = options.checkExpoReact ?? checkExpoReact;
   const probeLocalLakehouse = options.checkLocalLakehouse ?? ((projectDir: string) => checkLocalLakehouse(projectDir));
+  const probeSnappyAliases = options.checkSnappyAliases ?? ((projectDir: string) => checkSnappyAliases(projectDir));
   const probeDuplicateCapabilities = options.checkDuplicateCapabilities ?? checkDuplicateCapabilities;
   const probeVarStanzas = options.checkVarStanzas ?? ((projectDir: string) => checkVarStanzas(projectDir));
   const probeEnvironments = options.checkEnvironments ?? checkEnvironments;
@@ -1922,6 +1936,14 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
       })
     : null;
 
+  // icebird's alias, in each Worker whose lakehouse schedules. Each Worker's config and wrangler.jsonc.
+  const snappyAliases = inProject
+    ? await probed<SnappyAliasCheck>(() => probeSnappyAliases(options.projectDir), {
+        state: "could-not-check",
+        missing: [],
+      })
+    : null;
+
   // A capability the root declares at runtime beside a Worker that declares it. Files only.
   const duplicateCapabilities = inProject
     ? await probed<DuplicateCapabilitiesCheck>(() => probeDuplicateCapabilities(options.projectDir), {
@@ -1972,6 +1994,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
     hostBindings,
     featureRatelimitIds,
     biomeIncludes,
+    snappyAliases,
     docsMcp,
     environments,
     environmentInheritance,
@@ -3517,6 +3540,8 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
   const featureRatelimitIdsOk = report.featureRatelimitIds?.state !== "reserved";
   // Worth a red CI: the main checkout lints clean, and every worktree's lint fails with an error naming no pattern.
   const biomeIncludesOk = report.biomeIncludes?.state !== "unanchored";
+  // Worth a red CI: a scheduled run fails to load icebird, in a Workflow nobody watches.
+  const snappyAliasesOk = report.snappyAliases?.state !== "missing";
   // Same silence for `could-not-check` and the same reason: an unreadable config is the `Project:` block's
   // line, and a second block repeating it is how a report starts contradicting itself.
   const environmentsOk = !report.environments || report.environments.drift.length === 0;
@@ -3619,6 +3644,7 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
     hostBindingsOk &&
     featureRatelimitIdsOk &&
     biomeIncludesOk &&
+    snappyAliasesOk &&
     environmentsOk &&
     environmentInheritanceOk &&
     turnstileSitekeysOk &&
@@ -3841,6 +3867,17 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
         "Biome:",
         ...report.biomeIncludes.findings.map((finding) => `${HEALTH_INDENT}${finding}`),
         `${HEALTH_INDENT}${BIOME_INCLUDES_ACTION}`,
+      ].join("\n"),
+    );
+  }
+
+  // A Worker whose lakehouse schedules and whose wrangler.jsonc does not alias hysnappy.
+  if (report.snappyAliases?.state === "missing") {
+    blocks.push(
+      [
+        "Scheduled lakehouse runs:",
+        ...report.snappyAliases.missing.map((entry) => `${HEALTH_INDENT}${describeMissingSnappyAlias(entry)}`),
+        `${HEALTH_INDENT}${SNAPPY_ALIAS_ACTION}`,
       ].join("\n"),
     );
   }
@@ -4164,6 +4201,13 @@ export function renderDoctorJson(report: DoctorReport): Record<string, unknown> 
       : null,
     biomeIncludes: report.biomeIncludes
       ? { state: report.biomeIncludes.state, findings: report.biomeIncludes.findings }
+      : null,
+    snappyAliases: report.snappyAliases
+      ? {
+          state: report.snappyAliases.state,
+          missing: report.snappyAliases.missing.map((entry) => entry.worker),
+          findings: report.snappyAliases.missing.map(describeMissingSnappyAlias),
+        }
       : null,
     docsMcp: report.docsMcp
       ? {
@@ -4936,6 +4980,16 @@ const DoctorPayload = z
         .array(z.string().describe("One finding."))
         .describe("One sentence per unanchored directory exclusion, naming the file and the lines to write."),
     }),
+    snappyAliases: Check(
+      "Workers composing a lakehouse with `schedules: true` whose wrangler.jsonc does not alias `hysnappy`, or `null` outside a project.",
+      {
+        state: State("`ok`, `missing`, `not-composed`, `could-not-check`"),
+        missing: z
+          .array(z.string().describe("A Worker's name."))
+          .describe("The Workers that need the alias and lack it."),
+        findings: z.array(z.string().describe("One finding.")).describe("One sentence per Worker, naming the fix."),
+      },
+    ),
     docsMcp: Check("AI clients the docs server is not connected to, or `null` outside a project.", {
       state: State("`ok`, `unconnected`, `could-not-check`"),
       findings: z
@@ -5188,7 +5242,9 @@ export default withContract(
     //    value, or holds at a value its schema refuses fails the exit.
     // 9: `attestation`, and `failures[].check` takes it, where a production environment whose auth sets attestation
     //    to `test` fails the exit.
-    schemaVersion: 9,
+    // 10: `snappyAliases`, and `failures[].check` takes it, where a Worker composing a scheduling lakehouse with no
+    //    `hysnappy` alias fails the exit.
+    schemaVersion: 10,
     payload: DoctorPayload,
     // The default run, as every contract's `mutates` is (`commandContract.ts`). It writes nothing of the
     // project's, the account's or a database's: the update-notifier cache it refreshes is the CLI's own

@@ -14,6 +14,7 @@ import { honoredNames, workerDeclines } from "../capabilities/reconcile";
 import { withContract } from "../contract/commandContract";
 import { FeatureResource } from "../feature/manifest";
 import { describeStaleAutostartRoots, StaleAutostartRoot } from "../feature/ports";
+import { composesSchedulingLakehouse, reconcileSnappyAlias, type SnappyAliasRun } from "../lakehouse/snappyAlias";
 import { DRY_RUN_ARG, emptyPlan, type Plan, PlanKey, planText } from "../plan/plan";
 import { inShadow } from "../plan/shadow";
 import { applyDomains } from "../project/applyDomains";
@@ -307,6 +308,12 @@ const WorkerSyncPayload = z
           .describe("One environment's route rate limiters."),
       )
       .describe("The rate limiters the Worker's routes declare with `describeRoute({ rateLimit })`, per environment."),
+    snappyAlias: z
+      .enum(["written", "removed", "unchanged"])
+      .optional()
+      .describe(
+        "What happened to icebird's `hysnappy` alias, which a Worker composing a lakehouse with `schedules: true` needs: `written`, `removed` once no lakehouse there schedules, or `unchanged`.",
+      ),
     exports: z
       .discriminatedUnion("state", [
         z
@@ -786,6 +793,8 @@ interface WorkerSyncReport {
   limited: number;
   /** What the Workers test config could not be given. */
   testNotes: string[];
+  /** What happened to icebird's `hysnappy` alias, which a scheduling lakehouse needs. */
+  snappyAlias: SnappyAliasRun;
 }
 
 /** Reconcile one Worker's `wrangler.jsonc` in `projectDir` with what its `pithy.config.ts` declares. */
@@ -887,7 +896,12 @@ async function syncWorker(options: {
     ...(env === undefined ? {} : { env }),
   });
   const testNotes = await writeRouteRateLimitTestBindings(projectDir, target.name, routeLimits);
+  // icebird's alias, written for a Worker whose lakehouse schedules and taken out once none does.
+  const schedules = composesSchedulingLakehouse(target.capabilities);
+  const snappyAlias = await reconcileSnappyAlias({ workerDir: target.dir, needed: schedules });
   if (
+    !schedules &&
+    snappyAlias === "unchanged" &&
     !app &&
     domains === undefined &&
     !composesResources &&
@@ -963,6 +977,7 @@ async function syncWorker(options: {
     rateLimits,
     limited: routeLimits.length,
     testNotes,
+    snappyAlias,
   };
 }
 
@@ -1012,6 +1027,8 @@ function syncChanges(report: WorkerSyncReport): string[] {
     if (run.removed.length > 0) lines.push(`${run.env}: ${run.removed.join(", ")} removed.`);
   }
   lines.push(...report.testNotes);
+  if (report.snappyAlias === "written") lines.push("hysnappy aliased to basin's stand-in, for the scheduled runs.");
+  if (report.snappyAlias === "removed") lines.push("hysnappy alias removed: no lakehouse here schedules.");
   for (const change of report.ownedBindings) {
     lines.push(
       change.to === undefined
@@ -1091,10 +1108,22 @@ const sync = withContract(
         const { report, plan } = dryRun
           ? await planWorkerSync(projectDir, options)
           : { report: await syncWorker({ ...options, projectDir }), plan: undefined };
-        const { target, routes, bindings, runs, serviceRuns, ownedBindings, vars, owned, exports, rateLimits } = report;
+        const {
+          target,
+          routes,
+          bindings,
+          runs,
+          serviceRuns,
+          ownedBindings,
+          vars,
+          owned,
+          exports,
+          rateLimits,
+          snappyAlias,
+        } = report;
         if (args.json) {
           process.stdout.write(
-            `${formatJsonLine({ command: "worker.sync", dryRun, ...workerIdentity(target), routes, bindings, runs, serviceRuns, ownedBindings, vars, rateLimits, exports, plan })}\n`,
+            `${formatJsonLine({ command: "worker.sync", dryRun, ...workerIdentity(target), routes, bindings, runs, serviceRuns, ownedBindings, vars, rateLimits, snappyAlias, exports, plan })}\n`,
           );
           return;
         }
@@ -1113,6 +1142,7 @@ const sync = withContract(
           ownedBindings.length === 0 &&
           vars.every((run) => run.written.length === 0 && run.invalid.length === 0) &&
           rateLimits.every((run) => run.written.length === 0 && run.removed.length === 0) &&
+          snappyAlias === "unchanged" &&
           report.testNotes.length === 0
         ) {
           // "Nothing to sync" is about what was *declared*, not about how many environments were walked.
@@ -1125,6 +1155,7 @@ const sync = withContract(
             serviceRuns.length === 0 &&
             vars.length === 0 &&
             report.limited === 0 &&
+            !composesSchedulingLakehouse(target.capabilities) &&
             runs.every((run) => run.workflows.length === 0 && run.crons.length === 0);
           process.stdout.write(
             nothing ? `${target.name} declares nothing to sync.\n` : `${target.name} is already in sync.\n`,

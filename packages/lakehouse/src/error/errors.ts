@@ -196,3 +196,37 @@ export class LakehouseOverCapError extends PithyError {
     );
   }
 }
+
+/** No schedule has this id in the acting organization, or the caller may not see it. */
+export class LakehouseScheduleNotFoundError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/schedule_not_found",
+        status: 404,
+        message: args.message ?? "No schedule has that id.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}
+
+/** A schedule its saved query or the lakehouse cannot honor. Nothing was saved. */
+export class LakehouseInvalidScheduleError extends PithyError {
+  constructor(args: LakehouseErrorArgs = {}, options?: { cause?: unknown }) {
+    super(
+      {
+        code: "lakehouse/invalid_schedule",
+        status: 400,
+        message: args.message ?? "That schedule cannot run.",
+        action: args.action,
+        detail: args.detail,
+        params: args.params,
+      },
+      options,
+    );
+  }
+}

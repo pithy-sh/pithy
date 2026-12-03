@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import type { MemberStandingResolver } from "@pithy-sh/core/src/access/acting";
+import { composedAuditEmit } from "@pithy-sh/core/src/audit/composed";
 import type { BindingSpecInput } from "@pithy-sh/core/src/capability/bindings";
 import { type Capability, defineCapability } from "@pithy-sh/core/src/capability/capability";
 import type { LakehouseFactory } from "@pithy-sh/core/src/capability/lakehouse";
+import { runtimeTokenRegistry } from "@pithy-sh/secrets/src/tokens/runtimeTokenRegistry";
 import { LakehouseConfig, type SavedQueriesConfig } from "./config/config";
 import { lakehouseTables } from "./data/tables";
 import { type LakehouseDefinition, streamBindingName } from "./define/lakehouse";
@@ -11,14 +14,13 @@ import { LAKEHOUSE_SYNC, LakehouseInvalidConfigError } from "./error/errors";
 import { savedQueryRouteTable } from "./http/routeTable";
 import { EMPTY_LOCKFILE, type Lockfile, parseLockfile } from "./lock/lockfile";
 import { lakehouse_0001_init } from "./migrations/0001_init";
+import { lakehousePurge } from "./purge/contribution";
 import { QUERY_RUNS_NAMESPACE, QUERY_RUNS_TABLE } from "./queries/names";
 import { createLakehouse, type Lakehouse } from "./runtime/createLakehouse";
-import {
-  LAKEHOUSE_CI_PERMISSIONS,
-  LAKEHOUSE_RUNTIME_PERMISSIONS,
-  lakehouseSecretsRegistry,
-  readRuntimeToken,
-} from "./secret/registry";
+import type { AgentPowers } from "./schedules/owner";
+import { lakehouseScheduleWorkflows } from "./schedules/specs";
+import type { ScheduleWiring } from "./schedules/wiring";
+import { LAKEHOUSE_CI_PERMISSIONS, lakehouseRuntimePermissions, readRuntimeToken } from "./secret/registry";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./version.generated";
 
 /** The capability's name, and the domain of its error codes. */
@@ -40,6 +42,8 @@ export type LakehouseCapability<L extends readonly LakehouseDefinition[] = reado
   Capability & {
     readonly lakehouses: LakehouseFactoriesOf<L>;
     readonly lakehouseConfig: { readonly lakehouses: L; readonly lock: Lockfile };
+    /** What a scheduled run reads, when the lakehouse saved queries read declares `schedules: true`. */
+    readonly lakehouseSchedules?: ScheduleWiring;
   };
 
 /** How `lakehouse()` is configured. */
@@ -58,6 +62,12 @@ export interface LakehouseOptions<L extends readonly LakehouseDefinition[]> {
     readonly authorPower: string;
     readonly maxAdHocBytes?: number;
     readonly basePath?: string;
+    /**
+     * For schedules an agent owns acting for no one: the powers that agent holds in an organization, or null once it is
+     * revoked. Every scheduled run asks it first. Absent, such a schedule pauses at its next run, since nothing can say
+     * the agent still holds the power. A person, and an agent acting for one, are checked through `organization`.
+     */
+    readonly agentPowers?: AgentPowers;
   };
 }
 
@@ -131,8 +141,14 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
 
   const queries = config.queries;
   const queried = queries === undefined ? undefined : queriesLakehouse(definitions, queries);
+  const scheduling = queried?.schedules === true;
+  const runtimePermissions = lakehouseRuntimePermissions(definitions);
   /** Filled by `compose`, which runs before any route mounts. */
-  const wiring: { powers: readonly string[] } = { powers: [] };
+  const wiring: {
+    powers: readonly string[];
+    standing: MemberStandingResolver | undefined;
+    composition: readonly Capability[];
+  } = { powers: [], standing: undefined, composition: [] };
   const requiredBindings: BindingSpecInput[] = [];
   // The app database the saved-query records live in. Only saved queries use D1.
   if (queries !== undefined) requiredBindings.push({ type: "d1", name: "DB" });
@@ -143,8 +159,8 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
     package: PACKAGE_NAME,
     config: LakehouseConfig,
     dependsOn: ["secrets"],
-    secretRegistry: lakehouseSecretsRegistry,
-    runtimePermissions: LAKEHOUSE_RUNTIME_PERMISSIONS,
+    secretRegistry: runtimeTokenRegistry(runtimePermissions),
+    runtimePermissions,
     ciPermissions: LAKEHOUSE_CI_PERMISSIONS,
     lakehouses: factories,
     requiredBindings,
@@ -171,7 +187,16 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
               });
             }
             wiring.powers = powers;
+            wiring.standing = capabilities.find((candidate) => candidate.memberStanding)?.memberStanding;
+            wiring.composition = capabilities;
           },
+          purge: lakehousePurge({
+            definition: queried,
+            lock,
+            surface: (env: Record<string, unknown>) => factories[queried.name]?.(env),
+            token: readRuntimeToken,
+          }),
+          ...(scheduling ? { workflows: lakehouseScheduleWorkflows } : {}),
           databases: {
             app: {
               binding: "DB",
@@ -181,19 +206,34 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
             },
           },
           routes: {
-            declared: savedQueryRouteTable(queries.basePath),
+            declared: savedQueryRouteTable(queries.basePath, { schedules: scheduling }),
             load: async () =>
               (await import("./http/routes")).registerSavedQueryRoutes({
                 config: queries,
                 tables: queried.tables,
                 declaredPowers: () => wiring.powers,
+                schedules: scheduling,
               }),
           },
         }),
   });
+  const schedules: ScheduleWiring | undefined =
+    scheduling && queries !== undefined && queried !== undefined
+      ? {
+          definition: queried,
+          lock,
+          config: queries,
+          tables: queried.tables,
+          surface: (env) => (factories[queried.name] as LakehouseFactory)(env),
+          standing: () => wiring.standing,
+          ...(options.queries?.agentPowers === undefined ? {} : { agentPowers: options.queries.agentPowers }),
+          auditFor: (env) => composedAuditEmit(wiring.composition, env),
+        }
+      : undefined;
   return Object.assign(capability, {
     lakehouses: factories as LakehouseFactoriesOf<L>,
     lakehouseConfig: { lakehouses: definitions, lock },
+    ...(schedules === undefined ? {} : { lakehouseSchedules: schedules }),
   });
 }
 

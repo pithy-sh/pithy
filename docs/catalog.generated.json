@@ -1998,6 +1998,14 @@
       "remedy": "Fix the call"
     },
     {
+      "code": "lakehouse/invalid_schedule",
+      "status": 400,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
+    },
+    {
       "code": "lakehouse/not_synced",
       "status": 503,
       "exitClass": "precondition",
@@ -2036,6 +2044,14 @@
       "exit": 1,
       "retryable": false,
       "remedy": "Read the error"
+    },
+    {
+      "code": "lakehouse/schedule_not_found",
+      "status": 404,
+      "exitClass": "usage",
+      "exit": 2,
+      "retryable": false,
+      "remedy": "Fix the call"
     },
     {
       "code": "lakehouse/undeclared_power",

@@ -67,6 +67,7 @@ describe("lakehouse()", () => {
     expect(capability.dependsOn).toEqual(["secrets"]);
     expect(capability.requiredBindings).toEqual([]);
     expect(capability.runtimePermissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
+    expect(capability.runtimePermissions).not.toContain("r2:write");
     expect(capability.ciPermissions).toEqual([
       "basin-sql:read",
       "r2:write",
@@ -217,6 +218,32 @@ describe("c.var.lakehouse through createBackend", () => {
   });
 });
 
+describe("schedules: true", () => {
+  test("a lakehouse that schedules widens the runtime token with Basin Catalog Write and R2 Write", () => {
+    const scheduling = defineLakehouse({ name: "analytics", tables: [pageViews], schedules: true });
+    expect(scheduling.schedules).toBe(true);
+    const capability = lakehouse({ lakehouses: [scheduling, telemetry], lock });
+    expect(capability.runtimePermissions).toEqual([
+      "basin-sql:read",
+      "r2:read",
+      "pipelines:send",
+      "basin-catalog:write",
+      "r2:write",
+    ]);
+    const declared = capability.secretRegistry?.[RUNTIME_TOKEN_SECRET] as { origin?: { needs?: unknown } };
+    expect(declared.origin?.needs).toEqual({ cloudflare: capability.runtimePermissions });
+  });
+
+  test("every other lakehouse keeps R2 Read, and the runtime profile carries no write", () => {
+    expect(defineLakehouse({ name: "analytics", tables: [pageViews] }).schedules).toBe(false);
+    const plain = resolveTokenProfiles([lakehouse({ lakehouses: [analytics, telemetry], lock })]);
+    expect(plain.runtime?.permissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
+    const scheduling = defineLakehouse({ name: "analytics", tables: [pageViews], schedules: true });
+    const widened = resolveTokenProfiles([lakehouse({ lakehouses: [scheduling], lock })]);
+    expect(widened.runtime?.permissions).toEqual(expect.arrayContaining(["basin-catalog:write", "r2:write"]));
+  });
+});
+
 describe("lakehouse({ queries })", () => {
   const withLog = defineLakehouse({ name: "analytics", tables: [pageViews, queryRuns] });
   const queries = { lakehouse: "analytics", authorPower: "analytics:author" };
@@ -232,18 +259,74 @@ describe("lakehouse({ queries })", () => {
     expect(capability.databases).toBeUndefined();
   });
 
-  test("with queries, migrates one D1 table at its allocated order and declares every route lazily", () => {
+  test("with queries, migrates its D1 tables at its allocated order and declares every route lazily", () => {
     const capability = lakehouse({ lakehouses: [withLog], lock, queries });
     expect(capability.requiredBindings).toEqual([expect.objectContaining({ type: "d1", name: "DB" })]);
     expect(capability.powers).toEqual(["analytics:author"]);
     const app = capability.databases?.app;
     expect(app?.migrationOrder).toBe(LAKEHOUSE_MIGRATION_ORDER);
     expect(Object.keys(app?.migrations ?? {})).toEqual(["0001_init"]);
-    expect(Object.keys(app?.tables ?? {})).toEqual(["pithyLakehouseSavedQueries"]);
+    expect(Object.keys(app?.tables ?? {})).toEqual([
+      "pithyLakehouseSavedQueries",
+      "pithyLakehouseSchedules",
+      "pithyLakehouseScheduleWindows",
+    ]);
     const routes = capability.routes as { declared: readonly { method: string; path: string }[] };
-    expect(routes.declared.map((route) => `${route.method} ${route.path}`)).toContain(
-      "POST /lakehouse/queries/:name/run",
+    const declared = routes.declared.map((route) => `${route.method} ${route.path}`);
+    expect(declared).toContain("POST /lakehouse/queries/:name/run");
+    expect(declared.some((route) => route.includes("/schedules"))).toBe(false);
+    expect(capability.workflows).toBeUndefined();
+    expect(capability.lakehouseSchedules).toBeUndefined();
+  });
+
+  test("purges and exports a person's saved queries, schedules and runs, each its own step, and an organization's schedules", () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock, queries });
+    expect(capability.purge?.map((each) => `${each.subject}/${each.step}`)).toEqual([
+      "user/saved-queries",
+      "user/schedules",
+      "user/runs",
+      "organization/schedules",
+    ]);
+    expect(capability.purge?.every((each) => typeof each.export === "function")).toBe(true);
+    expect(lakehouse({ lakehouses: [withLog], lock }).purge).toBeUndefined();
+  });
+
+  test("saved queries alone keep R2 Read: only schedules: true widens the token", () => {
+    const capability = lakehouse({ lakehouses: [withLog], lock, queries });
+    expect(capability.runtimePermissions).toEqual(["basin-sql:read", "r2:read", "pipelines:send"]);
+    expect(resolveTokenProfiles([capability]).runtime?.permissions).toEqual([
+      "basin-sql:read",
+      "r2:read",
+      "pipelines:send",
+    ]);
+  });
+
+  test("with schedules, declares the tick and the run Workflows, the schedule routes, and the wiring a run reads", () => {
+    const scheduling = defineLakehouse({ name: "analytics", tables: [pageViews, queryRuns], schedules: true });
+    const capability = lakehouse({ lakehouses: [scheduling], lock, queries });
+    expect(Object.keys(capability.workflows ?? {})).toEqual(["schedule-tick", "schedule-run"]);
+    const tick = capability.workflows?.["schedule-tick"];
+    expect(tick).toMatchObject({ binding: "LAKEHOUSE_SCHEDULE_TICK", schedule: "*/15 * * * *", optional: true });
+    expect(tick?.instanceId?.({ firedAt: new Date("2026-12-02T02:15:00Z"), params: {} })).toBe(
+      "lakehouse-tick-20261202T0215",
     );
+    expect(capability.workflows?.["schedule-run"]).toMatchObject({ binding: "LAKEHOUSE_SCHEDULE_RUN", optional: true });
+    const routes = capability.routes as { declared: readonly { method: string; path: string }[] };
+    expect(routes.declared.map((route) => `${route.method} ${route.path}`)).toEqual(
+      expect.arrayContaining([
+        "POST /lakehouse/schedules",
+        "GET /lakehouse/schedules",
+        "POST /lakehouse/schedules/:id/pause",
+        "POST /lakehouse/schedules/:id/resume",
+        "DELETE /lakehouse/schedules/:id",
+      ]),
+    );
+    expect(capability.lakehouseSchedules?.definition).toBe(scheduling);
+    expect(capability.lakehouseSchedules?.standing()).toBeUndefined();
+    const standing = async () => ({ state: "refused" as const, reason: "not_member" as const });
+    const org = Object.assign(tenancy(["analytics:author"]), { memberStanding: standing });
+    capability.compose?.({ capabilities: [capability, org] } as never);
+    expect(capability.lakehouseSchedules?.standing()).toBe(standing);
   });
 
   test("refuses a queries lakehouse this Worker does not declare, or one with no run log", () => {

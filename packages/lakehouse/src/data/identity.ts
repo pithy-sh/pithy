@@ -3,6 +3,9 @@
 
 import { z } from "zod";
 
+/** What a purged person's id becomes on a record that stays: a saved query others call, a schedule kept paused. */
+export const ERASED_PRINCIPAL = "erased-user";
+
 /** What a saved query's name may be: lowercase words joined by hyphens, the address it is run by. */
 export const QUERY_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 

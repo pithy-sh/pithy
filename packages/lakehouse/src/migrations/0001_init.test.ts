@@ -13,7 +13,9 @@ function open() {
   const db = createDatabase(sqliteD1(connection), {}) as unknown as Kysely<unknown>;
   const catalog = () =>
     (
-      connection.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'pithy_lakehouse_%' ORDER BY name").all() as {
+      connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'pithy_lakehouse_%' ORDER BY name")
+        .all() as {
         name: string;
       }[]
     ).map((row) => row.name);
@@ -26,11 +28,26 @@ function open() {
   return { connection, db, catalog, insert };
 }
 
+const TABLES = ["pithy_lakehouse_saved_queries", "pithy_lakehouse_schedule_windows", "pithy_lakehouse_schedules"];
+
 describe("lakehouse_0001_init", () => {
-  test("up creates the saved-query table with its prefix", async () => {
+  test("up creates the saved-query, schedule and window-ledger tables with their prefix", async () => {
     const { db, catalog } = open();
     await lakehouse_0001_init.up(db);
-    expect(catalog()).toEqual(["pithy_lakehouse_saved_queries"]);
+    expect(catalog()).toEqual(TABLES);
+  });
+
+  test("the schedule table is indexed on its organization and its status", async () => {
+    const { connection, db } = open();
+    await lakehouse_0001_init.up(db);
+    const indexes = (
+      connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'pithy_lakehouse_schedules'")
+        .all() as { name: string }[]
+    ).map((row) => row.name);
+    expect(indexes).toEqual(
+      expect.arrayContaining(["pithy_lakehouse_schedules_organization", "pithy_lakehouse_schedules_status"]),
+    );
   });
 
   test("a name is unique: the second record with it is refused", async () => {
@@ -40,12 +57,33 @@ describe("lakehouse_0001_init", () => {
     expect(() => insert("top-pages")).toThrow(/UNIQUE|PRIMARY/);
   });
 
+  test("a window is keyed on its schedule and start, belongs to a schedule, and goes with it", async () => {
+    const { connection, db } = open();
+    await lakehouse_0001_init.up(db);
+    const window = () =>
+      connection
+        .prepare(
+          "INSERT INTO pithy_lakehouse_schedule_windows (schedule_id, window_start, window_end, attempt, state, updated_at) VALUES ('s', 0, 1, 0, 'open', 0)",
+        )
+        .run();
+    expect(() => window()).toThrow(/FOREIGN KEY/);
+    connection
+      .prepare(
+        "INSERT INTO pithy_lakehouse_schedules (id, query_name, target, cadence, offset_minutes, window_from, window_to, arguments, organization_id, owner_kind, owner_id, status, next_window_start, created_at, updated_at) VALUES ('s', 'q', 't', 'daily', 0, 'from', 'to', '{}', 'org', 'person', 'u', 'active', 0, 0, 0)",
+      )
+      .run();
+    window();
+    expect(() => window()).toThrow(/UNIQUE|PRIMARY/);
+    connection.prepare("DELETE FROM pithy_lakehouse_schedules WHERE id = 's'").run();
+    expect(connection.prepare("SELECT count(*) AS n FROM pithy_lakehouse_schedule_windows").all()).toEqual([{ n: 0 }]);
+  });
+
   test("down is the exact inverse, and re-runnable", async () => {
     const { db, catalog } = open();
     await lakehouse_0001_init.up(db);
     await lakehouse_0001_init.down?.(db);
     expect(catalog()).toEqual([]);
     await lakehouse_0001_init.up(db);
-    expect(catalog()).toEqual(["pithy_lakehouse_saved_queries"]);
+    expect(catalog()).toEqual(TABLES);
   });
 });

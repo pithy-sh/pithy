@@ -7,6 +7,7 @@ import { z } from "zod";
 import { providerExample } from "../capabilities/entitlementGap";
 import { undeclinableReason } from "../capabilities/reconcile";
 import type { DoctorReport } from "../commands/doctor";
+import { describeMissingSnappyAlias, snappyAliasFix } from "../lakehouse/snappyAlias";
 import { describeUndeclared } from "../migrations/ledger";
 import { describeTestAttestation } from "../project/attestationMode";
 import { describeOriginDrift, originDriftFix } from "../project/domains";
@@ -81,6 +82,7 @@ export const DoctorCheck = z
     "hostBindings",
     "featureRatelimitIds",
     "biomeIncludes",
+    "snappyAliases",
     "varStanzas",
     "environments",
     "environmentConfigs",
@@ -372,6 +374,15 @@ export function doctorFailures(report: DoctorReport): DoctorFailure[] {
     for (const finding of report.biomeIncludes.findings) add("biomeIncludes", finding, null);
   }
 
+  // A Worker composing a lakehouse with `schedules: true` and no `hysnappy` alias: its first scheduled run fails to
+  // load icebird, in a Workflow nobody watches. Established from the Worker's own config and wrangler.jsonc, and
+  // `pithy worker sync` writes it.
+  if (report.snappyAliases?.state === "missing") {
+    for (const entry of report.snappyAliases.missing) {
+      add("snappyAliases", describeMissingSnappyAlias(entry), snappyAliasFix(entry));
+    }
+  }
+
   // A var a Worker's own `pithy.config.ts` declares, which a stanza of its own `wrangler.jsonc` drops, holds at a
   // value the declaration refuses, or holds at the top level's value where the declaration gives that environment
   // its own. `env.<name>.vars` replaces the top level, so the deploy silently runs on the default. An undeclared
@@ -540,6 +551,7 @@ export const DOCTOR_GATES: { readonly [K in keyof DoctorReport]-?: DoctorGate } 
   hostBindings: gatesOn("hostBindings"),
   featureRatelimitIds: gatesOn("featureRatelimitIds"),
   biomeIncludes: gatesOn("biomeIncludes"),
+  snappyAliases: gatesOn("snappyAliases"),
   varStanzas: gatesOn("varStanzas"),
   environments: gatesOn("environments"),
   environmentConfigs: gatesOn("environmentConfigs"),

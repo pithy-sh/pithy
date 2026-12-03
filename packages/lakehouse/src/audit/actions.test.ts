@@ -3,7 +3,13 @@
 
 import { AuditAction, type AuditEventInput } from "@pithy-sh/core/src/audit/auditEvent";
 import { describe, expect, test } from "vitest";
-import { AUTHORING_ACTIONS, LakehouseAuditActions, MAX_AUDITED_STATEMENT, recordLakehouseAction } from "./actions";
+import {
+  AUTHORING_ACTIONS,
+  LakehouseAuditActions,
+  MAX_AUDITED_STATEMENT,
+  recordLakehouseAction,
+  recordScheduleAction,
+} from "./actions";
 
 describe("recordLakehouseAction", () => {
   test("records a person's act against the saved query and its tenant", async () => {
@@ -64,5 +70,57 @@ describe("recordLakehouseAction", () => {
     }
     expect(AUTHORING_ACTIONS).not.toContain(LakehouseAuditActions.queryRun);
     expect(AUTHORING_ACTIONS).not.toContain(LakehouseAuditActions.adhocRun);
+  });
+});
+
+describe("recordScheduleAction", () => {
+  test("records a run as the schedule, a service principal, on its owner's behalf", async () => {
+    const events: AuditEventInput[] = [];
+    await recordScheduleAction(async (event) => void events.push(event), {
+      action: LakehouseAuditActions.scheduleRun,
+      actor: { kind: "schedule", owner: { kind: "agent", id: "explorer", onBehalfOf: "user-1" } },
+      schedule: "sch-1",
+      query: "daily-pages",
+      tenant: "org-1",
+      facts: { rowsWritten: 12 },
+    });
+    expect(events).toEqual([
+      {
+        action: "lakehouse/schedule_run",
+        outcome: "success",
+        severity: "info",
+        actorType: "service",
+        actorId: "schedule:sch-1",
+        resourceType: "lakehouse_schedule",
+        resourceId: "sch-1",
+        tenant: "org-1",
+        metadata: {
+          rowsWritten: 12,
+          query: "daily-pages",
+          onBehalfOf: "explorer",
+          ownerKind: "agent",
+          ownerOnBehalfOf: "user-1",
+        },
+      },
+    ]);
+  });
+
+  test("records a person managing a schedule as that person, a refusal at warning", async () => {
+    const events: AuditEventInput[] = [];
+    await recordScheduleAction(async (event) => void events.push(event), {
+      action: LakehouseAuditActions.schedulePaused,
+      outcome: "denied",
+      actor: { kind: "agent", id: "helper", onBehalfOf: "user-2" },
+      schedule: "sch-1",
+      query: "daily-pages",
+      tenant: "org-1",
+    });
+    expect(events[0]).toMatchObject({
+      actorType: "user",
+      actorId: "helper",
+      actorKind: "agent",
+      severity: "warning",
+      metadata: { onBehalfOf: "user-2", query: "daily-pages" },
+    });
   });
 });

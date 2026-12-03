@@ -11604,9 +11604,38 @@
                               ],
                               "additionalProperties": false,
                               "description": "One aggregate."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "parameter",
+                                  "description": "Return a parameter's value."
+                                },
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is returned."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the value is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "param",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "A declared parameter's value, returned on every row."
                             }
                           ],
-                          "description": "One column or aggregate a query returns."
+                          "description": "One column, aggregate or parameter value a query returns."
                         },
                         "description": "What the query returns, in order."
                       },
@@ -11911,9 +11940,38 @@
                                 ],
                                 "additionalProperties": false,
                                 "description": "One aggregate."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "parameter",
+                                    "description": "Return a parameter's value."
+                                  },
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is returned."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the value is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "param",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "A declared parameter's value, returned on every row."
                               }
                             ],
-                            "description": "One column or aggregate a query returns."
+                            "description": "One column, aggregate or parameter value a query returns."
                           },
                           "description": "What the query returns, in order."
                         },
@@ -12276,9 +12334,38 @@
                                       ],
                                       "additionalProperties": false,
                                       "description": "One aggregate."
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "parameter",
+                                          "description": "Return a parameter's value."
+                                        },
+                                        "param": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The declared parameter whose value is returned."
+                                        },
+                                        "as": {
+                                          "type": "string",
+                                          "maxLength": 64,
+                                          "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                          "description": "The name the value is returned under."
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "param",
+                                        "as"
+                                      ],
+                                      "additionalProperties": false,
+                                      "description": "A declared parameter's value, returned on every row."
                                     }
                                   ],
-                                  "description": "One column or aggregate a query returns."
+                                  "description": "One column, aggregate or parameter value a query returns."
                                 },
                                 "description": "What the query returns, in order."
                               },
@@ -12658,9 +12745,38 @@
                                 ],
                                 "additionalProperties": false,
                                 "description": "One aggregate."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "parameter",
+                                    "description": "Return a parameter's value."
+                                  },
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is returned."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the value is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "param",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "A declared parameter's value, returned on every row."
                               }
                             ],
-                            "description": "One column or aggregate a query returns."
+                            "description": "One column, aggregate or parameter value a query returns."
                           },
                           "description": "What the query returns, in order."
                         },
@@ -13032,9 +13148,38 @@
                               ],
                               "additionalProperties": false,
                               "description": "One aggregate."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "parameter",
+                                  "description": "Return a parameter's value."
+                                },
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is returned."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the value is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "param",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "A declared parameter's value, returned on every row."
                             }
                           ],
-                          "description": "One column or aggregate a query returns."
+                          "description": "One column, aggregate or parameter value a query returns."
                         },
                         "description": "What the query returns, in order."
                       },
@@ -13338,9 +13483,38 @@
                                 ],
                                 "additionalProperties": false,
                                 "description": "One aggregate."
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "parameter",
+                                    "description": "Return a parameter's value."
+                                  },
+                                  "param": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The declared parameter whose value is returned."
+                                  },
+                                  "as": {
+                                    "type": "string",
+                                    "maxLength": 64,
+                                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                    "description": "The name the value is returned under."
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "param",
+                                  "as"
+                                ],
+                                "additionalProperties": false,
+                                "description": "A declared parameter's value, returned on every row."
                               }
                             ],
-                            "description": "One column or aggregate a query returns."
+                            "description": "One column, aggregate or parameter value a query returns."
                           },
                           "description": "What the query returns, in order."
                         },
@@ -13830,7 +14004,7 @@
         ],
         "responses": {
           "200": {
-            "description": "What a saved query has cost, read from the run log.",
+            "description": "What a saved query has cost, read from the run log: its runs by name and on a schedule.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13862,6 +14036,18 @@
                         "string",
                         "null"
                       ]
+                    },
+                    "refused": {
+                      "description": "Scheduled runs refused before anything was sent. Absent from a Worker before schedules.",
+                      "type": "number"
+                    },
+                    "skipped": {
+                      "description": "Rows recording periods a schedule skipped. Absent from a Worker before schedules.",
+                      "type": "number"
+                    },
+                    "rowsWritten": {
+                      "description": "Rows its scheduled runs wrote, summed. Absent from a Worker before schedules.",
+                      "type": "number"
                     }
                   },
                   "required": [
@@ -13872,7 +14058,7 @@
                     "durationMs",
                     "lastRanAt"
                   ],
-                  "description": "What a saved query has cost, read from the run log."
+                  "description": "What a saved query has cost, read from the run log: its runs by name and on a schedule."
                 }
               }
             }
@@ -13995,9 +14181,38 @@
                               ],
                               "additionalProperties": false,
                               "description": "One aggregate."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "parameter",
+                                  "description": "Return a parameter's value."
+                                },
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is returned."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the value is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "param",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "A declared parameter's value, returned on every row."
                             }
                           ],
-                          "description": "One column or aggregate a query returns."
+                          "description": "One column, aggregate or parameter value a query returns."
                         },
                         "description": "What the query returns, in order."
                       },
@@ -14345,9 +14560,38 @@
                               ],
                               "additionalProperties": false,
                               "description": "One aggregate."
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "kind": {
+                                  "type": "string",
+                                  "const": "parameter",
+                                  "description": "Return a parameter's value."
+                                },
+                                "param": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The declared parameter whose value is returned."
+                                },
+                                "as": {
+                                  "type": "string",
+                                  "maxLength": 64,
+                                  "pattern": "^[a-z][a-zA-Z0-9]*$",
+                                  "description": "The name the value is returned under."
+                                }
+                              },
+                              "required": [
+                                "kind",
+                                "param",
+                                "as"
+                              ],
+                              "additionalProperties": false,
+                              "description": "A declared parameter's value, returned on every row."
                             }
                           ],
-                          "description": "One column or aggregate a query returns."
+                          "description": "One column, aggregate or parameter value a query returns."
                         },
                         "description": "What the query returns, in order."
                       },
@@ -14637,6 +14881,1532 @@
         "x-pithy-tool": {
           "effect": "writes"
         }
+      }
+    },
+    "/lakehouse/schedules": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseSchedules",
+        "summary": "Run a saved query on a schedule into a derived table.",
+        "description": "Takes the saved query's power, and the caller becomes the owner each run runs as. The target must be a derived table the lakehouse declares. Caller-bound parameters are bound from the schedule, never from the body.",
+        "requestBody": {
+          "required": true,
+          "description": "A schedule to create: a saved query run into a derived table on a cadence, as you.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+                    "description": "The saved query each run runs. You must hold its power."
+                  },
+                  "target": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "pattern": "^[a-z][a-zA-Z0-9]*$",
+                    "description": "The derived table each run writes its window into, by its name in the lakehouse."
+                  },
+                  "cadence": {
+                    "type": "object",
+                    "properties": {
+                      "every": {
+                        "type": "string",
+                        "enum": [
+                          "hourly",
+                          "daily",
+                          "weekly"
+                        ],
+                        "description": "How often a schedule runs: `hourly`, `daily` or `weekly`. Each run covers the whole UTC period before it: `daily` covers yesterday, 00:00 to 24:00 UTC."
+                      },
+                      "at": {
+                        "default": "00:00",
+                        "description": "When in its period the run starts, `HH:MM` in UTC: `02:15` for daily at 02:15. An hourly schedule takes the minutes alone, so its hour is `00`. `00:00` by default.",
+                        "type": "string",
+                        "pattern": "^([01]\\d|2[0-3]):([0-5]\\d)$"
+                      },
+                      "on": {
+                        "description": "The day a weekly schedule runs on. Required for weekly, refused otherwise.",
+                        "type": "string",
+                        "enum": [
+                          "monday",
+                          "tuesday",
+                          "wednesday",
+                          "thursday",
+                          "friday",
+                          "saturday",
+                          "sunday"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "every"
+                    ],
+                    "additionalProperties": false,
+                    "description": "When it runs."
+                  },
+                  "window": {
+                    "description": "The parameters each run binds to its window. `from` and `to` by default.",
+                    "type": "object",
+                    "properties": {
+                      "from": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The timestamp parameter bound to the window's first instant."
+                      },
+                      "to": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "pattern": "^[a-z][a-zA-Z0-9]*$",
+                        "description": "The timestamp parameter bound to the instant after the window."
+                      }
+                    },
+                    "required": [
+                      "from",
+                      "to"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "arguments": {
+                    "default": {},
+                    "description": "Fixed arguments for every other parameter you supply, bound on every run. Never the window's, and never a caller-bound one: the schedule binds those.",
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[a-z][a-zA-Z0-9]*$",
+                      "description": "A declared parameter's name."
+                    },
+                    "additionalProperties": {
+                      "description": "The value."
+                    }
+                  },
+                  "maxBytesScanned": {
+                    "description": "A ceiling of the schedule's own, at or below the saved query's. Absent or null for the query's alone.",
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "agent": {
+                    "description": "The agent creating it, when one is. It becomes the owner.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "required": [
+                  "query",
+                  "target",
+                  "cadence"
+                ],
+                "additionalProperties": false,
+                "description": "A schedule to create: a saved query run into a derived table on a cadence, as you."
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "One schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule's id."
+                    },
+                    "query": {
+                      "type": "string",
+                      "description": "The saved query each run runs."
+                    },
+                    "target": {
+                      "type": "string",
+                      "description": "The derived table each run writes."
+                    },
+                    "cadence": {
+                      "type": "object",
+                      "properties": {
+                        "every": {
+                          "type": "string",
+                          "enum": [
+                            "hourly",
+                            "daily",
+                            "weekly"
+                          ],
+                          "description": "How often it runs."
+                        },
+                        "at": {
+                          "type": "string",
+                          "description": "When in its period it runs, HH:MM in UTC."
+                        },
+                        "on": {
+                          "description": "The day a weekly schedule runs on.",
+                          "type": "string",
+                          "enum": [
+                            "monday",
+                            "tuesday",
+                            "wednesday",
+                            "thursday",
+                            "friday",
+                            "saturday",
+                            "sunday"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "every",
+                        "at"
+                      ],
+                      "description": "When it runs."
+                    },
+                    "window": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "description": "The parameter bound to the window's first instant."
+                        },
+                        "to": {
+                          "type": "string",
+                          "description": "The parameter bound to the instant after the window."
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "to"
+                      ],
+                      "description": "The parameters each run binds to its window."
+                    },
+                    "arguments": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "description": "A parameter's name."
+                      },
+                      "additionalProperties": {
+                        "description": "Its value."
+                      },
+                      "description": "The fixed arguments each run binds."
+                    },
+                    "organizationId": {
+                      "type": "string",
+                      "description": "The organization it runs for."
+                    },
+                    "owner": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who it runs as."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Its own ceiling, or null for the saved query's alone."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "paused"
+                      ],
+                      "description": "Whether it runs."
+                    },
+                    "pausedReason": {
+                      "description": "Why it was paused, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "pausedAt": {
+                      "description": "When it was paused, ISO 8601, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "nextWindowStart": {
+                      "type": "string",
+                      "description": "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was created, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "query",
+                    "target",
+                    "cadence",
+                    "window",
+                    "arguments",
+                    "organizationId",
+                    "owner",
+                    "maxBytesScanned",
+                    "status",
+                    "pausedReason",
+                    "pausedAt",
+                    "nextWindowStart",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One schedule."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.create",
+        "x-pithy-tool": {
+          "effect": "writes"
+        }
+      },
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseSchedules",
+        "summary": "List the organization's schedules you may see.",
+        "responses": {
+          "200": {
+            "description": "The schedules a caller may see.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "schedules": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "description": "The schedule's id."
+                          },
+                          "query": {
+                            "type": "string",
+                            "description": "The saved query each run runs."
+                          },
+                          "target": {
+                            "type": "string",
+                            "description": "The derived table each run writes."
+                          },
+                          "cadence": {
+                            "type": "object",
+                            "properties": {
+                              "every": {
+                                "type": "string",
+                                "enum": [
+                                  "hourly",
+                                  "daily",
+                                  "weekly"
+                                ],
+                                "description": "How often it runs."
+                              },
+                              "at": {
+                                "type": "string",
+                                "description": "When in its period it runs, HH:MM in UTC."
+                              },
+                              "on": {
+                                "description": "The day a weekly schedule runs on.",
+                                "type": "string",
+                                "enum": [
+                                  "monday",
+                                  "tuesday",
+                                  "wednesday",
+                                  "thursday",
+                                  "friday",
+                                  "saturday",
+                                  "sunday"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "every",
+                              "at"
+                            ],
+                            "description": "When it runs."
+                          },
+                          "window": {
+                            "type": "object",
+                            "properties": {
+                              "from": {
+                                "type": "string",
+                                "description": "The parameter bound to the window's first instant."
+                              },
+                              "to": {
+                                "type": "string",
+                                "description": "The parameter bound to the instant after the window."
+                              }
+                            },
+                            "required": [
+                              "from",
+                              "to"
+                            ],
+                            "description": "The parameters each run binds to its window."
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string",
+                              "description": "A parameter's name."
+                            },
+                            "additionalProperties": {
+                              "description": "Its value."
+                            },
+                            "description": "The fixed arguments each run binds."
+                          },
+                          "organizationId": {
+                            "type": "string",
+                            "description": "The organization it runs for."
+                          },
+                          "owner": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string",
+                                "enum": [
+                                  "person",
+                                  "agent"
+                                ],
+                                "description": "A person or an agent."
+                              },
+                              "id": {
+                                "type": "string",
+                                "description": "A person's user id, or an agent's id."
+                              },
+                              "onBehalfOf": {
+                                "description": "For an agent, the person it acted for, or null.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "id",
+                              "onBehalfOf"
+                            ],
+                            "description": "Who it runs as."
+                          },
+                          "maxBytesScanned": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": -9007199254740991,
+                                "maximum": 9007199254740991
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Its own ceiling, or null for the saved query's alone."
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "active",
+                              "paused"
+                            ],
+                            "description": "Whether it runs."
+                          },
+                          "pausedReason": {
+                            "description": "Why it was paused, or null while it runs.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "pausedAt": {
+                            "description": "When it was paused, ISO 8601, or null while it runs.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "nextWindowStart": {
+                            "type": "string",
+                            "description": "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it."
+                          },
+                          "createdAt": {
+                            "type": "string",
+                            "description": "When it was created, ISO 8601."
+                          },
+                          "updatedAt": {
+                            "type": "string",
+                            "description": "When it last changed, ISO 8601."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "query",
+                          "target",
+                          "cadence",
+                          "window",
+                          "arguments",
+                          "organizationId",
+                          "owner",
+                          "maxBytesScanned",
+                          "status",
+                          "pausedReason",
+                          "pausedAt",
+                          "nextWindowStart",
+                          "createdAt",
+                          "updatedAt"
+                        ],
+                        "description": "One schedule."
+                      },
+                      "description": "Every schedule of the organization you may see."
+                    }
+                  },
+                  "required": [
+                    "schedules"
+                  ],
+                  "description": "The schedules a caller may see."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.list",
+        "x-pithy-tool": {
+          "effect": null
+        }
+      }
+    },
+    "/lakehouse/schedules/{id}": {
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseSchedulesById",
+        "summary": "Read one schedule.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The schedule's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule's id."
+                    },
+                    "query": {
+                      "type": "string",
+                      "description": "The saved query each run runs."
+                    },
+                    "target": {
+                      "type": "string",
+                      "description": "The derived table each run writes."
+                    },
+                    "cadence": {
+                      "type": "object",
+                      "properties": {
+                        "every": {
+                          "type": "string",
+                          "enum": [
+                            "hourly",
+                            "daily",
+                            "weekly"
+                          ],
+                          "description": "How often it runs."
+                        },
+                        "at": {
+                          "type": "string",
+                          "description": "When in its period it runs, HH:MM in UTC."
+                        },
+                        "on": {
+                          "description": "The day a weekly schedule runs on.",
+                          "type": "string",
+                          "enum": [
+                            "monday",
+                            "tuesday",
+                            "wednesday",
+                            "thursday",
+                            "friday",
+                            "saturday",
+                            "sunday"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "every",
+                        "at"
+                      ],
+                      "description": "When it runs."
+                    },
+                    "window": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "description": "The parameter bound to the window's first instant."
+                        },
+                        "to": {
+                          "type": "string",
+                          "description": "The parameter bound to the instant after the window."
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "to"
+                      ],
+                      "description": "The parameters each run binds to its window."
+                    },
+                    "arguments": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "description": "A parameter's name."
+                      },
+                      "additionalProperties": {
+                        "description": "Its value."
+                      },
+                      "description": "The fixed arguments each run binds."
+                    },
+                    "organizationId": {
+                      "type": "string",
+                      "description": "The organization it runs for."
+                    },
+                    "owner": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who it runs as."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Its own ceiling, or null for the saved query's alone."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "paused"
+                      ],
+                      "description": "Whether it runs."
+                    },
+                    "pausedReason": {
+                      "description": "Why it was paused, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "pausedAt": {
+                      "description": "When it was paused, ISO 8601, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "nextWindowStart": {
+                      "type": "string",
+                      "description": "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was created, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "query",
+                    "target",
+                    "cadence",
+                    "window",
+                    "arguments",
+                    "organizationId",
+                    "owner",
+                    "maxBytesScanned",
+                    "status",
+                    "pausedReason",
+                    "pausedAt",
+                    "nextWindowStart",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One schedule."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.get",
+        "x-pithy-tool": {
+          "effect": null
+        }
+      },
+      "delete": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "deleteLakehouseSchedulesById",
+        "summary": "Delete a schedule.",
+        "description": "Takes the saved query's power, or being the owner. Its derived table and its runs stay.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The schedule's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A deleted schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule deleted."
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "const": true,
+                      "description": "Always true."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ],
+                  "description": "A deleted schedule."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.delete"
+      }
+    },
+    "/lakehouse/schedules/{id}/pause": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseSchedulesByIdPause",
+        "summary": "Pause a schedule.",
+        "description": "Takes the saved query's power, or being the owner. A paused schedule runs nothing until resumed.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The schedule's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Who pauses or resumes a schedule. Resuming makes the resumer its owner.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agent": {
+                    "description": "The agent acting, when one is.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Who pauses or resumes a schedule. Resuming makes the resumer its owner."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule's id."
+                    },
+                    "query": {
+                      "type": "string",
+                      "description": "The saved query each run runs."
+                    },
+                    "target": {
+                      "type": "string",
+                      "description": "The derived table each run writes."
+                    },
+                    "cadence": {
+                      "type": "object",
+                      "properties": {
+                        "every": {
+                          "type": "string",
+                          "enum": [
+                            "hourly",
+                            "daily",
+                            "weekly"
+                          ],
+                          "description": "How often it runs."
+                        },
+                        "at": {
+                          "type": "string",
+                          "description": "When in its period it runs, HH:MM in UTC."
+                        },
+                        "on": {
+                          "description": "The day a weekly schedule runs on.",
+                          "type": "string",
+                          "enum": [
+                            "monday",
+                            "tuesday",
+                            "wednesday",
+                            "thursday",
+                            "friday",
+                            "saturday",
+                            "sunday"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "every",
+                        "at"
+                      ],
+                      "description": "When it runs."
+                    },
+                    "window": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "description": "The parameter bound to the window's first instant."
+                        },
+                        "to": {
+                          "type": "string",
+                          "description": "The parameter bound to the instant after the window."
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "to"
+                      ],
+                      "description": "The parameters each run binds to its window."
+                    },
+                    "arguments": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "description": "A parameter's name."
+                      },
+                      "additionalProperties": {
+                        "description": "Its value."
+                      },
+                      "description": "The fixed arguments each run binds."
+                    },
+                    "organizationId": {
+                      "type": "string",
+                      "description": "The organization it runs for."
+                    },
+                    "owner": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who it runs as."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Its own ceiling, or null for the saved query's alone."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "paused"
+                      ],
+                      "description": "Whether it runs."
+                    },
+                    "pausedReason": {
+                      "description": "Why it was paused, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "pausedAt": {
+                      "description": "When it was paused, ISO 8601, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "nextWindowStart": {
+                      "type": "string",
+                      "description": "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was created, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "query",
+                    "target",
+                    "cadence",
+                    "window",
+                    "arguments",
+                    "organizationId",
+                    "owner",
+                    "maxBytesScanned",
+                    "status",
+                    "pausedReason",
+                    "pausedAt",
+                    "nextWindowStart",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One schedule."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.pause"
+      }
+    },
+    "/lakehouse/schedules/{id}/resume": {
+      "post": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "postLakehouseSchedulesByIdResume",
+        "summary": "Resume a paused schedule, and own it.",
+        "description": "Takes the saved query's power. The resumer becomes the owner each run runs as. Missed periods run on the next tick, up to seven.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The schedule's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Who pauses or resumes a schedule. Resuming makes the resumer its owner.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agent": {
+                    "description": "The agent acting, when one is.",
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+                        "description": "The agent's own id."
+                      }
+                    },
+                    "required": [
+                      "id"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Who pauses or resumes a schedule. Resuming makes the resumer its owner."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One schedule.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule's id."
+                    },
+                    "query": {
+                      "type": "string",
+                      "description": "The saved query each run runs."
+                    },
+                    "target": {
+                      "type": "string",
+                      "description": "The derived table each run writes."
+                    },
+                    "cadence": {
+                      "type": "object",
+                      "properties": {
+                        "every": {
+                          "type": "string",
+                          "enum": [
+                            "hourly",
+                            "daily",
+                            "weekly"
+                          ],
+                          "description": "How often it runs."
+                        },
+                        "at": {
+                          "type": "string",
+                          "description": "When in its period it runs, HH:MM in UTC."
+                        },
+                        "on": {
+                          "description": "The day a weekly schedule runs on.",
+                          "type": "string",
+                          "enum": [
+                            "monday",
+                            "tuesday",
+                            "wednesday",
+                            "thursday",
+                            "friday",
+                            "saturday",
+                            "sunday"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "every",
+                        "at"
+                      ],
+                      "description": "When it runs."
+                    },
+                    "window": {
+                      "type": "object",
+                      "properties": {
+                        "from": {
+                          "type": "string",
+                          "description": "The parameter bound to the window's first instant."
+                        },
+                        "to": {
+                          "type": "string",
+                          "description": "The parameter bound to the instant after the window."
+                        }
+                      },
+                      "required": [
+                        "from",
+                        "to"
+                      ],
+                      "description": "The parameters each run binds to its window."
+                    },
+                    "arguments": {
+                      "type": "object",
+                      "propertyNames": {
+                        "type": "string",
+                        "description": "A parameter's name."
+                      },
+                      "additionalProperties": {
+                        "description": "Its value."
+                      },
+                      "description": "The fixed arguments each run binds."
+                    },
+                    "organizationId": {
+                      "type": "string",
+                      "description": "The organization it runs for."
+                    },
+                    "owner": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "person",
+                            "agent"
+                          ],
+                          "description": "A person or an agent."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "A person's user id, or an agent's id."
+                        },
+                        "onBehalfOf": {
+                          "description": "For an agent, the person it acted for, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id",
+                        "onBehalfOf"
+                      ],
+                      "description": "Who it runs as."
+                    },
+                    "maxBytesScanned": {
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Its own ceiling, or null for the saved query's alone."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "active",
+                        "paused"
+                      ],
+                      "description": "Whether it runs."
+                    },
+                    "pausedReason": {
+                      "description": "Why it was paused, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "pausedAt": {
+                      "description": "When it was paused, ISO 8601, or null while it runs.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "nextWindowStart": {
+                      "type": "string",
+                      "description": "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it."
+                    },
+                    "createdAt": {
+                      "type": "string",
+                      "description": "When it was created, ISO 8601."
+                    },
+                    "updatedAt": {
+                      "type": "string",
+                      "description": "When it last changed, ISO 8601."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "query",
+                    "target",
+                    "cadence",
+                    "window",
+                    "arguments",
+                    "organizationId",
+                    "owner",
+                    "maxBytesScanned",
+                    "status",
+                    "pausedReason",
+                    "pausedAt",
+                    "nextWindowStart",
+                    "createdAt",
+                    "updatedAt"
+                  ],
+                  "description": "One schedule."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.resume"
+      }
+    },
+    "/lakehouse/schedules/{id}/stats": {
+      "get": {
+        "tags": [
+          "lakehouse"
+        ],
+        "operationId": "getLakehouseSchedulesByIdStats",
+        "summary": "Read how often a schedule ran, what it scanned and what it wrote.",
+        "description": "Read from the run log, one Basin query.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The schedule's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Count runs that started at or after this instant.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Count runs that started before this instant.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What a schedule has cost, read from the run log.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "The schedule."
+                    },
+                    "runs": {
+                      "type": "number",
+                      "description": "Runs in the window that were sent, failures included."
+                    },
+                    "failures": {
+                      "type": "number",
+                      "description": "Runs that failed after they were sent."
+                    },
+                    "refused": {
+                      "type": "number",
+                      "description": "Runs refused before anything was sent."
+                    },
+                    "skipped": {
+                      "type": "number",
+                      "description": "Rows recording periods it skipped as too old to catch up."
+                    },
+                    "bytesScanned": {
+                      "type": "number",
+                      "description": "Bytes every run scanned, summed."
+                    },
+                    "rowsWritten": {
+                      "type": "number",
+                      "description": "Rows every run wrote, summed."
+                    },
+                    "durationMs": {
+                      "type": "number",
+                      "description": "Wall time every run took, summed, in milliseconds."
+                    },
+                    "lastRanAt": {
+                      "description": "When the latest run started, ISO 8601, or null when it never ran.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "runs",
+                    "failures",
+                    "refused",
+                    "skipped",
+                    "bytesScanned",
+                    "rowsWritten",
+                    "durationMs",
+                    "lastRanAt"
+                  ],
+                  "description": "What a schedule has cost, read from the run log."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ],
+        "x-pithy-operation": "schedules.stats"
       }
     },
     "/audit/events": {

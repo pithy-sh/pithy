@@ -11,9 +11,14 @@ export type AnyTables = Record<string, Record<string, unknown>>;
 /** A query built from a {@link QuerySpec}, ready to run or explain. */
 export type SpecQuery = SelectQueryBuilder<AnyTables, string, Record<string, unknown>>;
 
-function selection(eb: ExpressionBuilder<AnyTables, string>, chosen: Selection): AliasedExpression<unknown, string> {
+function selection(
+  eb: ExpressionBuilder<AnyTables, string>,
+  chosen: Selection,
+  values: Readonly<Record<string, ParameterValue>>,
+): AliasedExpression<unknown, string> {
   const name = selectedName(chosen);
   if (chosen.kind === "column") return eb.ref(chosen.column).as(name);
+  if (chosen.kind === "parameter") return eb.val(values[chosen.param]).as(name);
   const column = chosen.column === undefined ? undefined : eb.ref(chosen.column);
   switch (chosen.fn) {
     case "count":
@@ -46,7 +51,9 @@ export function compileSpec(
   spec: QuerySpec,
   values: Readonly<Record<string, ParameterValue>>,
 ): SpecQuery {
-  let query = db.selectFrom(spec.from).select((eb) => spec.select.map((chosen) => selection(eb, chosen))) as SpecQuery;
+  let query = db
+    .selectFrom(spec.from)
+    .select((eb) => spec.select.map((chosen) => selection(eb, chosen, values))) as SpecQuery;
   for (const condition of spec.where) {
     query = query.where(condition.column, condition.op, values[condition.value.param]);
   }

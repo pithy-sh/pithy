@@ -7,6 +7,7 @@ import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
 import { sync as basinSync } from "@pithy-sh/basin/src/sync/sync";
 import { defineTable, MINUTE } from "@pithy-sh/basin/src/table/define";
+import { deleteLiveBucket } from "@pithy-sh/basin/src/testing/liveBucket";
 import type { AuditEventInput } from "@pithy-sh/core/src/audit/auditEvent";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { Kysely } from "kysely";
@@ -104,18 +105,7 @@ describe.skipIf(!live)("live saved queries", () => {
       await catalog.dropNamespace(namespace).catch(() => undefined);
     }
     await cloudflare("POST", `/r2-catalog/${BUCKET}/disable`);
-    // A sink still flushing can leave objects behind the first empty listing, so the bucket is emptied and deleted
-    // until R2 answers 404 for it.
-    for (let round = 0; round < 40; round += 1) {
-      const listed = (await cloudflare("GET", `/r2/buckets/${BUCKET}/objects?per_page=1000`)).json as {
-        result?: { key: string }[];
-      } | null;
-      for (const object of listed?.result ?? [])
-        await cloudflare("DELETE", `/r2/buckets/${BUCKET}/objects/${encodeURIComponent(object.key)}`);
-      await cloudflare("DELETE", `/r2/buckets/${BUCKET}`);
-      if ((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status === 404) break;
-      await sleep(15_000);
-    }
+    await deleteLiveBucket({ accountId: ACCOUNT as string, token: TOKEN as string, bucket: BUCKET });
     expect((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status).toBe(404);
   });
 

@@ -114,6 +114,14 @@ const SHIPPED_DELEGATES = [
   // of them at once.
   "packages/core/src/workflow/faults.ts#classifiedSteps",
   "packages/email/src/workflows/sendBatch.ts#runSendBatch",
+  // A scheduling lakehouse's two bodies and their wiring. Their classes are the adopter's; the run's start time is
+  // read inside its check step, and the tick's clock inside its due step.
+  "packages/lakehouse/src/schedules/run.ts#runSchedule",
+  "packages/lakehouse/src/schedules/tick.ts#tickSchedules",
+  "packages/lakehouse/src/schedules/worker.ts#runFromComposition",
+  "packages/lakehouse/src/schedules/worker.ts#tickFromComposition",
+  "packages/lakehouse/src/schedules/workflow.ts#runLakehouseSchedule",
+  "packages/lakehouse/src/schedules/workflow.ts#runLakehouseScheduleTick",
   // #623. The organization purge's two bodies and the step each contribution runs in — the shape #622 gave a
   // user's. Their classes are the adopter's; the clock is read inside the transitions each step calls.
   "packages/organization/src/purge/run.ts#eraseStep",

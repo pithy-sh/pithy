@@ -47,10 +47,23 @@ export const AggregateSelection = z
   .strict()
   .describe("One aggregate.");
 
+/**
+ * A declared parameter's value, returned as a column: the start of a scheduled run's window as the day a rollup row
+ * is for. A constant, so it needs no grouping beside an aggregate.
+ */
+export const ParameterSelection = z
+  .object({
+    kind: z.literal("parameter").describe("Return a parameter's value."),
+    param: Name("The declared parameter whose value is returned."),
+    as: Name("The name the value is returned under."),
+  })
+  .strict()
+  .describe("A declared parameter's value, returned on every row.");
+
 /** One thing a query returns. */
 export const Selection = z
-  .discriminatedUnion("kind", [ColumnSelection, AggregateSelection])
-  .describe("One column or aggregate a query returns.");
+  .discriminatedUnion("kind", [ColumnSelection, AggregateSelection, ParameterSelection])
+  .describe("One column, aggregate or parameter value a query returns.");
 export type Selection = z.infer<typeof Selection>;
 
 /** The comparisons a filter may make. */
@@ -99,5 +112,5 @@ export type QuerySpec = z.output<typeof QuerySpec>;
 
 /** The name a selection is returned under. */
 export function selectedName(selection: Selection): string {
-  return selection.as ?? (selection.kind === "column" ? selection.column : selection.as);
+  return selection.kind === "column" ? (selection.as ?? selection.column) : selection.as;
 }

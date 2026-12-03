@@ -131,10 +131,11 @@ export const KIT_COMPOSITION: Readonly<Record<string, () => Capability>> = {
   i18n: () => i18n(),
   // Contributes a gate on other capabilities' routes, and no route of its own.
   turnstile: () => turnstile(),
-  // Serves c.var.lakehouse, and the saved-query routes once `queries` names a lakehouse holding the run log.
+  // Serves c.var.lakehouse, the saved-query routes once `queries` names a lakehouse holding the run log, and the
+  // schedule routes once that lakehouse declares `schedules: true`.
   lakehouse: () =>
     lakehouse({
-      lakehouses: [defineLakehouse({ name: "analytics", tables: [queryRuns] })],
+      lakehouses: [defineLakehouse({ name: "analytics", tables: [queryRuns], schedules: true })],
       queries: { lakehouse: "analytics", authorPower: "analytics:author" },
     }),
   audit: () => audit(),

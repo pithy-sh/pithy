@@ -323,7 +323,16 @@ describe("statistics", () => {
     await world.registry.save(input, author);
     world.sql.length = 0;
     const stats = await world.registry.stats("top-pages", {}, reader);
-    expect(stats).toEqual({ runs: 0, failures: 0, bytesScanned: 0, durationMs: 0, lastRanAt: null });
+    expect(stats).toEqual({
+      runs: 0,
+      failures: 0,
+      refused: 0,
+      skipped: 0,
+      bytesScanned: 0,
+      rowsWritten: 0,
+      durationMs: 0,
+      lastRanAt: null,
+    });
     const [sql] = sqlSent();
     expect(sql).toContain("query_runs__0000aaaa");
     expect(sql).toContain(`"query_name" = 'top-pages'`);

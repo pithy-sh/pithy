@@ -4,7 +4,7 @@
 import type { ExecutionContext, ForwardableEmailMessage } from "@cloudflare/workers-types";
 import type { Hono, MiddlewareHandler } from "hono";
 import type { z } from "zod";
-import type { ActingOrganizationResolver } from "../access/acting";
+import type { ActingOrganizationResolver, MemberStandingResolver } from "../access/acting";
 import type { AuditCitationReader } from "../audit/citations";
 import type { AuditEmit } from "../audit/recorder";
 import { type ConsentPurpose, parseConsentPurposes } from "../consent/purpose";
@@ -779,6 +779,12 @@ export interface Capability<
    * Read on demand, never carried.
    */
   addressOf?: (env: Record<string, unknown>, userId: string) => Promise<string | null>;
+  /**
+   * A person's membership in an organization, and what its role allows, for code with no request — the capability
+   * that owns memberships declares it (`@pithy-sh/organization`), so a Workflow that runs as a person checks the
+   * person's power without importing tenancy. Read on demand, never carried.
+   */
+  memberStanding?: MemberStandingResolver;
   /**
    * Named D1 databases this capability contributes tables to (database name → {@link DatabaseSpec}).
    * `createBackend` merges every capability's slices per database (via `composeDatabases`) and serves

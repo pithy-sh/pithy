@@ -2110,6 +2110,30 @@ function build() {
     })
     .describe("A lakehouse query's estimated scan is above its cap (400).");
 
+  const LakehouseScheduleNotFoundPublic = z
+    .object({
+      code: z
+        .literal("lakehouse/schedule_not_found")
+        .describe(
+          "No schedule has the id in the acting organization, or the caller may neither manage it nor holds its saved query's power.",
+        ),
+      status: z.literal(404).describe("Not Found."),
+      ...publicFields,
+    })
+    .describe("No lakehouse schedule has that id (404).");
+
+  const LakehouseInvalidSchedulePublic = z
+    .object({
+      code: z
+        .literal("lakehouse/invalid_schedule")
+        .describe(
+          "A schedule its saved query or the lakehouse cannot honor: a target that is not a declared derived table, window parameters the query does not declare as timestamps, no organization-bound tenant, arguments for the window or a caller-bound parameter, or a ceiling above the saved query's.",
+        ),
+      status: z.literal(400).describe("Bad Request."),
+      ...publicFields,
+    })
+    .describe("A lakehouse schedule cannot be honored (400).");
+
   // --- @pithy-sh/support: inbound inbox, taxonomy, and classification codes ---
 
   const SupportNotFoundPublic = z
@@ -2480,6 +2504,8 @@ function build() {
       LakehouseInvalidQueryPublic,
       LakehouseInvalidArgumentsPublic,
       LakehouseOverCapPublic,
+      LakehouseScheduleNotFoundPublic,
+      LakehouseInvalidSchedulePublic,
       SupportNotFoundPublic,
       SupportInvalidCategoryPublic,
       SupportUnparseableMessagePublic,
@@ -3028,6 +3054,12 @@ function build() {
   const LakehouseOverCap = LakehouseOverCapPublic.extend(internalFields).describe(
     LakehouseOverCapPublic.description ?? "",
   );
+  const LakehouseScheduleNotFound = LakehouseScheduleNotFoundPublic.extend(internalFields).describe(
+    LakehouseScheduleNotFoundPublic.description ?? "",
+  );
+  const LakehouseInvalidSchedule = LakehouseInvalidSchedulePublic.extend(internalFields).describe(
+    LakehouseInvalidSchedulePublic.description ?? "",
+  );
 
   const SupportNotFound = SupportNotFoundPublic.extend(internalFields).describe(
     SupportNotFoundPublic.description ?? "",
@@ -3228,6 +3260,8 @@ function build() {
       LakehouseInvalidQuery,
       LakehouseInvalidArguments,
       LakehouseOverCap,
+      LakehouseScheduleNotFound,
+      LakehouseInvalidSchedule,
       SupportNotFound,
       SupportInvalidCategory,
       SupportUnparseableMessage,

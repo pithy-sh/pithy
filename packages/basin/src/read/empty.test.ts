@@ -7,6 +7,7 @@ import {
   type Compilable,
   createQueryId,
   Kysely,
+  QueryNode,
   type SelectionNode,
   SelectQueryNode,
   sql,
@@ -349,5 +350,13 @@ describe("emptyAnswer", () => {
     };
     expect(() => emptyAnswer(unaliased, "")).toThrow(/a selection with no alias/);
     expect(() => emptyAnswer(SelectQueryNode.create(), "")).toThrow(/a select with no FROM/);
+  });
+
+  it("refuses an EXPLAIN, whose answer is a plan and never the query's rows", () => {
+    const read = node(db.selectFrom("gameEvents").select("gameId").groupBy("gameId")) as SelectQueryNode;
+    const explained = QueryNode.cloneWithExplain(read, "json", undefined);
+    expect(readsOnlyEmptyTables(explained)).toBe(true);
+    expect(() => emptyAnswer(explained, "explain")).toThrow(BasinError);
+    expect(() => emptyAnswer(explained, "explain")).toThrow(/has no rows yet, so there is no plan to explain/);
   });
 });

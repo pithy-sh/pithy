@@ -161,6 +161,7 @@ const OPEN_SUBTREES = [
   "doctor: $.settings|0.unchecked[]",
   "doctor: $.sharedRuntimes|0",
   "doctor: $.sharedRuntimes|0.copies",
+  "doctor: $.snappyAliases|0",
   "doctor: $.supportSearchTriggers|0",
   "doctor: $.supportSearchTriggers|0.environments[]",
   "doctor: $.testBindings|0",

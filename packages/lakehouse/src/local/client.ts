@@ -1,17 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { createBasin } from "@pithy-sh/basin/src/basin";
-import type { RowDeleter } from "@pithy-sh/basin/src/delete/deletes";
-import type { RowFilter } from "@pithy-sh/basin/src/iceberg/filter";
 import type { StreamField } from "@pithy-sh/basin/src/pipelines/client";
 import type { Fetch } from "@pithy-sh/basin/src/rest/http";
-import { createSqlClient } from "@pithy-sh/basin/src/sql/client";
 import type { Table } from "@pithy-sh/basin/src/table/define";
 import type { LakehouseDefinition } from "../define/lakehouse";
 import type { LakehouseTarget } from "../ops/run";
-import { type DevOrigin, fetchLocalVersions, LOCAL_ACCOUNT_ID, localLakehouseBucket } from "../runtime/devOrigin";
-import { bucketPath, callLocal, localTableWriter } from "../runtime/localWriter";
+import type { DevOrigin } from "../runtime/devOrigin";
+import { localTarget } from "../runtime/localTarget";
+import { callLocal } from "../runtime/localWriter";
 
 /** The route that syncs local tables from their specs. */
 export const SYNC_PATH = "/sync";
@@ -101,39 +98,9 @@ export interface LocalServiceClient {
  * `core/upstream_failed`.
  */
 export function localServiceClient(dev: DevOrigin, fetch?: Fetch): LocalServiceClient {
-  const deleter = (bucket: string): RowDeleter => ({
-    deleteRows: (namespace, table, filter: RowFilter) =>
-      callLocal(dev, fetch, bucketPath(bucket, "delete-rows"), { namespace, table, filter }),
-  });
-
   return {
     sync: (definitions) => callLocal(dev, fetch, SYNC_PATH, { lakehouses: definitions.map(lakehouseSpec) }),
-    async target(definition) {
-      const bucket = localLakehouseBucket(definition.name);
-      const versions = await fetchLocalVersions(dev, bucket, fetch);
-      const sql = createSqlClient({
-        accountId: LOCAL_ACCOUNT_ID,
-        bucket,
-        token: dev.token,
-        endpoint: dev.origin,
-        ...(fetch === undefined ? {} : { fetch }),
-      });
-      const writer = localTableWriter(dev, bucket, fetch);
-      return {
-        basin: createBasin({
-          tables: definition.tables,
-          versions,
-          sql,
-          writer,
-          ingest: { token: dev.token, ...(fetch === undefined ? {} : { fetch }) },
-        }),
-        bucket,
-        versions,
-        writer,
-        deleter: deleter(bucket),
-        sql,
-      };
-    },
+    target: (definition) => localTarget(dev, definition, fetch),
     reset: async () => {
       await callLocal(dev, fetch, RESET_PATH, {});
     },

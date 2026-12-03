@@ -6,6 +6,7 @@ import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
 import { sync as basinSync } from "@pithy-sh/basin/src/sync/sync";
 import { defineTable, MINUTE } from "@pithy-sh/basin/src/table/define";
+import { deleteLiveBucket } from "@pithy-sh/basin/src/testing/liveBucket";
 import { CloudflareAccountTokensManager } from "@pithy-sh/cloudflare/src/tokens/accountTokensManager";
 import type { PermissionKey } from "@pithy-sh/cloudflare/src/tokens/permissions";
 import { permissionsForKeys } from "@pithy-sh/cloudflare/src/tokens/profiles";
@@ -142,16 +143,7 @@ describe.skipIf(!live)("live lakehouse", () => {
       await catalog.dropTable(NAMESPACE, table);
     await catalog.dropNamespace(NAMESPACE).catch(() => undefined);
     await cloudflare("POST", `/r2-catalog/${BUCKET}/disable`);
-    for (let round = 0; round < 20; round += 1) {
-      const listed = (await cloudflare("GET", `/r2/buckets/${BUCKET}/objects?per_page=1000`)).json as {
-        result?: { key: string }[];
-      } | null;
-      const objects = listed?.result ?? [];
-      if (objects.length === 0) break;
-      for (const object of objects)
-        await cloudflare("DELETE", `/r2/buckets/${BUCKET}/objects/${encodeURIComponent(object.key)}`);
-    }
-    await cloudflare("DELETE", `/r2/buckets/${BUCKET}`);
+    await deleteLiveBucket({ accountId: ACCOUNT as string, token: TOKEN as string, bucket: BUCKET });
     expect((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status).toBe(404);
   });
 
