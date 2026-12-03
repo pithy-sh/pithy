@@ -28,9 +28,16 @@ export function checkSpec(spec: QuerySpec, tables: readonly Table[], parameters:
     if (!columns.has(name)) refuse(`${table.name} has no column named ${name}.`, `${where} names ${name}`);
   };
 
+  const declared = (param: string, where: string) => {
+    if (!Object.hasOwn(parameters, param)) {
+      refuse(`The query names ${param}, which it does not declare.`, `undeclared parameter ${param}: ${where}`);
+    }
+  };
+
   const names = new Set<string>();
   for (const selection of spec.select) {
     if (selection.kind === "column") column(selection.column, "select");
+    else if (selection.kind === "parameter") declared(selection.param, `${selection.as} returns ${selection.param}`);
     else if (selection.column !== undefined) column(selection.column, `${selection.fn}`);
     else if (selection.fn !== "count") refuse(`${selection.fn} needs a column.`, `${selection.as} has no column`);
     const name = selectedName(selection);

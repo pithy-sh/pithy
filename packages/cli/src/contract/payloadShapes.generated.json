@@ -765,7 +765,7 @@
       }
     },
     "doctor": {
-      "schemaVersion": 9,
+      "schemaVersion": 10,
       "payload": {
         "$": "object",
         "$.cli": "object",
@@ -1063,6 +1063,13 @@
         "$.biomeIncludes.findings": "array",
         "$.biomeIncludes.findings[]": "string",
         "$.biomeIncludes{}": "unknown",
+        "$.snappyAliases": "null | object",
+        "$.snappyAliases.state": "string",
+        "$.snappyAliases.missing": "array",
+        "$.snappyAliases.missing[]": "string",
+        "$.snappyAliases.findings": "array",
+        "$.snappyAliases.findings[]": "string",
+        "$.snappyAliases{}": "unknown",
         "$.docsMcp": "null | object",
         "$.docsMcp.state": "string",
         "$.docsMcp.findings": "array",
@@ -1305,7 +1312,7 @@
         "$.node": "string",
         "$.failures": "array",
         "$.failures[]": "object",
-        "$.failures[].check": "\"attestation\" | \"biomeIncludes\" | \"cloudflare\" | \"devPreferences\" | \"environmentConfigs\" | \"environments\" | \"featureRatelimitIds\" | \"hostBindings\" | \"origins\" | \"project\" | \"projectName\" | \"secretRotations\" | \"selfBinding\" | \"serviceBindings\" | \"settings\" | \"supportSearchTriggers\" | \"varStanzas\" | \"workerNames\" | \"workflows\"",
+        "$.failures[].check": "\"attestation\" | \"biomeIncludes\" | \"cloudflare\" | \"devPreferences\" | \"environmentConfigs\" | \"environments\" | \"featureRatelimitIds\" | \"hostBindings\" | \"origins\" | \"project\" | \"projectName\" | \"secretRotations\" | \"selfBinding\" | \"serviceBindings\" | \"settings\" | \"snappyAliases\" | \"supportSearchTriggers\" | \"varStanzas\" | \"workerNames\" | \"workflows\"",
         "$.failures[].detail": "string",
         "$.failures[].fix": "null | string"
       }
@@ -3862,6 +3869,7 @@
         "$.rateLimits[].written[]": "string",
         "$.rateLimits[].removed": "array",
         "$.rateLimits[].removed[]": "string",
+        "$.snappyAlias": "\"removed\" | \"unchanged\" | \"written\"?",
         "$.exports": "object",
         "$.exports<state=\"exported\">.state": "\"exported\"",
         "$.exports<state=\"missing\">.state": "\"missing\"",

@@ -28,6 +28,11 @@ export interface LakehouseDefinition<Name extends string = string, T extends rea
   readonly tables: T;
   /** The materializations `pithy lakehouse materialize <name>` runs. Empty when it declares none. */
   readonly materializations: readonly LakehouseMaterialization[];
+  /**
+   * Whether saved queries run on a schedule into this lakehouse's derived tables. True widens the application's one
+   * runtime token with Basin Catalog Write and R2 Write, which a scheduled run writes with, for every Worker holding it.
+   */
+  readonly schedules: boolean;
 }
 
 function checkMaterializations(
@@ -77,6 +82,13 @@ export function defineLakehouse<const Name extends string, const T extends reado
    * sync creates it, and every table its query reads is one of `tables` too.
    */
   readonly materializations?: readonly LakehouseMaterialization[];
+  /**
+   * Run saved queries on a schedule into this lakehouse's derived tables, as a Workflow in the Worker, and let the
+   * account purge erase the saved-query run log this lakehouse holds. Widens the application's one runtime token with
+   * Basin Catalog Write and R2 Write, so every Worker holding that token, and every table it loads in any lakehouse,
+   * can write R2. Off by default; a project keeps R2 Read only while none of its lakehouses sets it.
+   */
+  readonly schedules?: boolean;
 }): LakehouseDefinition<Name, T> {
   if (!LAKEHOUSE_NAME.test(definition.name)) {
     throw new LakehouseInvalidConfigError({
@@ -99,7 +111,13 @@ export function defineLakehouse<const Name extends string, const T extends reado
   }
   const materializations = definition.materializations ?? [];
   checkMaterializations(definition.name, definition.tables, materializations);
-  return { kind: "pithy-lakehouse", name: definition.name, tables: definition.tables, materializations };
+  return {
+    kind: "pithy-lakehouse",
+    name: definition.name,
+    tables: definition.tables,
+    materializations,
+    schedules: definition.schedules === true,
+  };
 }
 
 /** One materialization a lakehouse declares, by name, or `undefined` when it declares none of that name. */

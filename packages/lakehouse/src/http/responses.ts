@@ -5,6 +5,7 @@ import { z } from "zod";
 import { PrincipalKind } from "../data/identity";
 import { ParameterDeclarations } from "../queries/declarations";
 import { QuerySpec } from "../queries/spec";
+import { Cadence, Weekday } from "../schedules/cadence";
 
 /**
  * What the saved-query routes return. JSON on the wire, so nothing here carries a codec. **A field added here later
@@ -89,6 +90,84 @@ export const QueryStatsView = z
     bytesScanned: z.number().describe("Bytes every run scanned, summed."),
     durationMs: z.number().describe("Wall time every run took, summed, in milliseconds."),
     lastRanAt: z.string().nullable().describe("When the latest run started, ISO 8601, or null when it never ran."),
+    refused: z
+      .number()
+      .optional()
+      .describe("Scheduled runs refused before anything was sent. Absent from a Worker before schedules."),
+    skipped: z
+      .number()
+      .optional()
+      .describe("Rows recording periods a schedule skipped. Absent from a Worker before schedules."),
+    rowsWritten: z
+      .number()
+      .optional()
+      .describe("Rows its scheduled runs wrote, summed. Absent from a Worker before schedules."),
   })
-  .describe("What a saved query has cost, read from the run log.");
+  .describe("What a saved query has cost, read from the run log: its runs by name and on a schedule.");
 export type QueryStatsView = z.infer<typeof QueryStatsView>;
+
+export const ScheduleView = z
+  .object({
+    id: z.string().describe("The schedule's id."),
+    query: z.string().describe("The saved query each run runs."),
+    target: z.string().describe("The derived table each run writes."),
+    cadence: z
+      .object({
+        every: Cadence.describe("How often it runs."),
+        at: z.string().describe("When in its period it runs, HH:MM in UTC."),
+        on: Weekday.optional().describe("The day a weekly schedule runs on."),
+      })
+      .describe("When it runs."),
+    window: z
+      .object({
+        from: z.string().describe("The parameter bound to the window's first instant."),
+        to: z.string().describe("The parameter bound to the instant after the window."),
+      })
+      .describe("The parameters each run binds to its window."),
+    arguments: z
+      .record(z.string().describe("A parameter's name."), z.unknown().describe("Its value."))
+      .describe("The fixed arguments each run binds."),
+    organizationId: z.string().describe("The organization it runs for."),
+    owner: PrincipalView.describe("Who it runs as."),
+    maxBytesScanned: z.number().int().nullable().describe("Its own ceiling, or null for the saved query's alone."),
+    status: z.enum(["active", "paused"]).describe("Whether it runs."),
+    pausedReason: z.string().nullable().describe("Why it was paused, or null while it runs."),
+    pausedAt: z.string().nullable().describe("When it was paused, ISO 8601, or null while it runs."),
+    nextWindowStart: z
+      .string()
+      .describe(
+        "The start of the next window to fall due, ISO 8601. An earlier window handed back while it was paused runs before it.",
+      ),
+    createdAt: z.string().describe("When it was created, ISO 8601."),
+    updatedAt: z.string().describe("When it last changed, ISO 8601."),
+  })
+  .describe("One schedule.");
+export type ScheduleView = z.infer<typeof ScheduleView>;
+
+export const ScheduleList = z
+  .object({ schedules: z.array(ScheduleView).describe("Every schedule of the organization you may see.") })
+  .describe("The schedules a caller may see.");
+export type ScheduleList = z.infer<typeof ScheduleList>;
+
+export const DeletedSchedule = z
+  .object({
+    id: z.string().describe("The schedule deleted."),
+    deleted: z.literal(true).describe("Always true."),
+  })
+  .describe("A deleted schedule.");
+export type DeletedSchedule = z.infer<typeof DeletedSchedule>;
+
+export const ScheduleStatsView = z
+  .object({
+    id: z.string().describe("The schedule."),
+    runs: z.number().describe("Runs in the window that were sent, failures included."),
+    failures: z.number().describe("Runs that failed after they were sent."),
+    refused: z.number().describe("Runs refused before anything was sent."),
+    skipped: z.number().describe("Rows recording periods it skipped as too old to catch up."),
+    bytesScanned: z.number().describe("Bytes every run scanned, summed."),
+    rowsWritten: z.number().describe("Rows every run wrote, summed."),
+    durationMs: z.number().describe("Wall time every run took, summed, in milliseconds."),
+    lastRanAt: z.string().nullable().describe("When the latest run started, ISO 8601, or null when it never ran."),
+  })
+  .describe("What a schedule has cost, read from the run log.");
+export type ScheduleStatsView = z.infer<typeof ScheduleStatsView>;

@@ -6,6 +6,7 @@ import { z } from "zod";
 import { QueryName } from "../data/identity";
 import { ParameterDeclarations } from "../queries/declarations";
 import { QuerySpec } from "../queries/spec";
+import { CadenceInput } from "../schedules/cadence";
 
 /**
  * What the saved-query routes accept, each declared on its route line after the guards. Arguments always travel in a
@@ -104,3 +105,57 @@ export const StatsQuery = z
   })
   .describe("An optional window on when the runs counted started. Absent, every run counts.");
 export type StatsQuery = z.output<typeof StatsQuery>;
+
+export const ScheduleParams = z
+  .object({ id: z.uuid().describe("The schedule's id.") })
+  .describe("The path params of a route about one schedule.");
+export type ScheduleParams = z.output<typeof ScheduleParams>;
+
+const ParameterName = z
+  .string()
+  .regex(/^[a-z][a-zA-Z0-9]*$/)
+  .max(64)
+  .describe("A declared parameter's name.");
+
+export const CreateScheduleBody = z
+  .object({
+    query: QueryName.describe("The saved query each run runs. You must hold its power."),
+    target: z
+      .string()
+      .regex(/^[a-z][a-zA-Z0-9]*$/)
+      .max(64)
+      .describe("The derived table each run writes its window into, by its name in the lakehouse."),
+    cadence: CadenceInput.describe("When it runs."),
+    window: z
+      .object({
+        from: ParameterName.describe("The timestamp parameter bound to the window's first instant."),
+        to: ParameterName.describe("The timestamp parameter bound to the instant after the window."),
+      })
+      .strict()
+      .optional()
+      .describe("The parameters each run binds to its window. `from` and `to` by default."),
+    arguments: z
+      .record(ParameterName, z.unknown().describe("The value."))
+      .default({})
+      .describe(
+        "Fixed arguments for every other parameter you supply, bound on every run. Never the window's, and never a caller-bound one: the schedule binds those.",
+      ),
+    maxBytesScanned: z
+      .int()
+      .min(1)
+      .nullable()
+      .optional()
+      .describe(
+        "A ceiling of the schedule's own, at or below the saved query's. Absent or null for the query's alone.",
+      ),
+    agent: AgentClaim.optional().describe("The agent creating it, when one is. It becomes the owner."),
+  })
+  .strict()
+  .describe("A schedule to create: a saved query run into a derived table on a cadence, as you.");
+export type CreateScheduleBody = z.output<typeof CreateScheduleBody>;
+
+export const ScheduleActionBody = z
+  .object({ agent: AgentClaim.optional().describe("The agent acting, when one is.") })
+  .strict()
+  .describe("Who pauses or resumes a schedule. Resuming makes the resumer its owner.");
+export type ScheduleActionBody = z.output<typeof ScheduleActionBody>;

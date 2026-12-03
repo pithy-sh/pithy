@@ -4,6 +4,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pageViews } from "@pithy-sh/basin/src/testing/exampleTables";
 import { CloudflareNotConfiguredError } from "@pithy-sh/cloudflare/src/client/errors";
 import type {
   AccountTokenSummary,
@@ -15,6 +16,9 @@ import { RUNTIME_PROFILE, RUNTIME_TOKEN_SECRET } from "@pithy-sh/cloudflare/src/
 import { defineCapability } from "@pithy-sh/core/src/capability/capability";
 import { PithyError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { NAMESPACE_LIMITS } from "@pithy-sh/core/src/naming/limits";
+import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
+import { defineLakehouse } from "@pithy-sh/lakehouse/src/define/lakehouse";
+import { queryRuns } from "@pithy-sh/lakehouse/src/queries/runLog";
 import { media } from "@pithy-sh/media/src/capability";
 import { SECRETS_RUNTIME_PERMISSIONS } from "@pithy-sh/secrets/src/manager/managerRegistry";
 import {
@@ -743,6 +747,47 @@ describe("which operations read the profile registry", () => {
  *
  * Asserted on the policy sets handed to Cloudflare, because that is the token.
  */
+describe("mintProfileToken — a lakehouse's runtime grants", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "pithy-lakehouse-mint-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** The permission group names the runtime mint handed Cloudflare, across every policy it sent. */
+  async function mintedGroups(schedules: boolean, withQueries = false): Promise<string[]> {
+    const tokens = fakeControl();
+    const analytics = defineLakehouse({ name: "analytics", tables: [pageViews, queryRuns], schedules });
+    const queries = withQueries ? { lakehouse: "analytics", authorPower: "analytics:author" } : undefined;
+    const profiles = resolveTokenProfiles([secretsCap, lakehouse({ lakehouses: [analytics], queries })]);
+    await mintProfileToken(engineWith(dir, tokens, { profiles, putSecret: vi.fn(async () => {}) }), "runtime", "prod");
+    return (tokens.policies[0] ?? []).flatMap((policy) => policy.permissionGroupNames);
+  }
+
+  test("a lakehouse with schedules: true mints the runtime token with Basin Catalog Write and R2 Write", async () => {
+    const groups = await mintedGroups(true);
+    expect(groups).toEqual(
+      expect.arrayContaining(["Workers R2 SQL Read", "Workers R2 Data Catalog Write", "Workers R2 Storage Write"]),
+    );
+  });
+
+  test("a lakehouse without it keeps R2 Read, and asks for no write", async () => {
+    const groups = await mintedGroups(false);
+    expect(groups).toEqual(expect.arrayContaining(["Workers R2 SQL Read", "Workers R2 Storage Read"]));
+    expect(groups).not.toContain("Workers R2 Storage Write");
+    expect(groups).not.toContain("Workers R2 Data Catalog Write");
+  });
+
+  test("a lakehouse saved queries record their runs in, without schedules: true, keeps R2 Read too", async () => {
+    const groups = await mintedGroups(false, true);
+    expect(groups).toEqual(expect.arrayContaining(["Workers R2 SQL Read", "Workers R2 Storage Read"]));
+    expect(groups).not.toContain("Workers R2 Storage Write");
+    expect(groups).not.toContain("Workers R2 Data Catalog Write");
+  });
+});
+
 describe("mintProfileToken — route zones", () => {
   let dir: string;
   beforeEach(async () => {

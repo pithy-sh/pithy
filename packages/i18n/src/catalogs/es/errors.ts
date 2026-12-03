@@ -261,6 +261,8 @@ export const esErrors: MessageCatalog = {
   "lakehouse/invalid_query": "Esa consulta no se puede ejecutar en estos datos.",
   "lakehouse/invalid_arguments": "Esos argumentos no encajan con los parámetros de la consulta.",
   "lakehouse/over_cap": "Esa consulta leería más de lo que permite su límite. No se ejecutó nada.",
+  "lakehouse/schedule_not_found": "No hay ninguna programación con ese identificador.",
+  "lakehouse/invalid_schedule": "Esa programación no se puede cumplir.",
 
   // Testers.
   "testers/cohort_not_found": "Ese grupo de pruebas no existe.",

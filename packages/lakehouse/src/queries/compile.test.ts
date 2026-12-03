@@ -95,6 +95,16 @@ describe("compileSpec", () => {
     expect(sql).toContain(`max("occurred_at") as "last"`);
   });
 
+  test("returns a parameter's value as an inlined literal under its name", () => {
+    const daily = QuerySpec.parse({
+      ...spec,
+      select: [...spec.select, { kind: "parameter", param: "from", as: "day" }],
+    });
+    const compiled = compileSpec(db, daily, bindArguments(parameters, body, caller)).compile();
+    expect(compiled.parameters).toEqual([]);
+    expect(compiled.sql).toContain(`TIMESTAMP '2026-11-01T00:00:00.000Z' as "day"`);
+  });
+
   test("a guarded table missing its tenant filter is refused before anything is sent", () => {
     const unbound = QuerySpec.parse({ ...spec, where: spec.where.filter((each) => each.column !== "tenantId") });
     expect(codeOf(() => compileSpec(db, unbound, bindArguments(parameters, body, caller)).compile())).toBe(

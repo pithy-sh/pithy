@@ -170,7 +170,7 @@ Sync creates the derived table, since it is one of the lakehouse's tables. `pith
 
 `pithy lakehouse delete purge`, `expire` and `erase` run `@pithy-sh/basin`'s deletes on a table, in every version: one tenant's rows, the rows ingested before a day, or the rows whose fields match. `--dry-run` counts what each version would lose and deletes nothing. A real run needs `--confirm-delete` or a person's yes, and exits 5 without one. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md).
 
-The saved-query run log, `queryRuns`, is a table like any other. `pithy lakehouse delete expire --table queryRuns --before <date>` ages runs out, and `pithy lakehouse delete erase --table queryRuns --where '{"callerId":"u_123"}'` drops one caller's. An erased run no longer counts in a record's stats.
+The saved-query run log, `queryRuns`, is a table like any other, declared with `stream: "fixed"`: a version that adds a required field syncs with a stream of its own rather than being refused, and its binding moves the way a fixed table's does. `pithy lakehouse delete expire --table queryRuns --before <date>` ages runs out, and `pithy lakehouse delete erase --table queryRuns --where '{"callerId":"u_123"}'` drops one caller's. An erased run no longer counts in a record's stats. The account purge erases a deleted person's runs for you: [The account purge](#the-account-purge).
 
 ## Saved queries
 
@@ -190,7 +190,7 @@ export const analytics = defineLakehouse({ name: "analytics", tables: [pageViews
 // capabilities: [secrets(...), organization({ roles }), lakehouse({ lakehouses: [analytics], lock, queries: { lakehouse: "analytics", authorPower: "analytics:author" } }), …]
 ```
 
-Bind `DB`, run `pithy lakehouse sync` for the run log and `pithy migrate` for `pithy_lakehouse_saved_queries`. Saved queries need `organization`: its role catalog must declare `authorPower` and every power a record names.
+Bind `DB`, run `pithy lakehouse sync` for the run log and `pithy migrate` for `pithy_lakehouse_saved_queries`, `pithy_lakehouse_schedules` and `pithy_lakehouse_schedule_windows`. Saved queries need `organization`: its role catalog must declare `authorPower` and every power a record names.
 
 A query is data, not SQL: one table, the columns and aggregates it returns, filters that compare a column with a declared parameter, and its grouping, order and limit.
 
@@ -230,7 +230,7 @@ curl -X POST https://api.example.com/lakehouse/queries/top-pages/run -H 'content
 - **Arguments are validated, then inlined as escaped literals** by kysely-basin's literal encoder. Basin SQL takes no bind parameters, so a value is written into the query, quotes doubled, and never interpolated.
 - **A caller-bound parameter is filled from the caller**: `bind: "organization"` with the organization the request acts for, `bind: "caller"` with the signed-in person, even when the request names an agent acting for them. Only an agent principal that acts for no one, from code in the Worker, binds its own id. A body that sets one is refused with `lakehouse/invalid_arguments`. The guard proves a tenant filter exists; the binding proves it is the caller's.
 - **A guarded table is guarded here too.** A query on a table with a `tenantField` is refused at save unless it filters the tenant with `=` and bounds the time from both sides, each on a parameter.
-- **Every run appends one row to the run log**, `queryRuns`, through the lakehouse's own insert path: the query, the caller, bytes scanned, duration and outcome. A run writes nothing to D1. A row the log refuses is written to the Worker's log instead, and the run's answer still goes back. `GET /lakehouse/queries/:name/stats` reads a record's run count and bytes from the log, which, like any table, shows a run about two minutes after it.
+- **Every run appends one row to the run log**, `queryRuns`, through the lakehouse's own insert path: a run id of its own, the query, the caller, bytes scanned, duration and outcome. A run writes nothing to D1. A row the log refuses is written to the Worker's log instead, and the run's answer still goes back. `GET /lakehouse/queries/:name/stats` reads a record's run count and bytes from the log, which, like any table, shows a run about two minutes after it.
 - **The ad-hoc path estimates before it runs.** `POST /lakehouse/adhoc/run` takes an unsaved query, reads `EXPLAIN FORMAT JSON`'s scan nodes for `bytes` and `rows_estimate`, which scans nothing, and refuses above `maxAdHocBytes` (one GiB by default) with `lakehouse/over_cap`. `POST /lakehouse/adhoc/estimate` returns the estimate alone. A record's `maxBytesScanned` holds its runs to a ceiling the same way.
 - **Authoring and running are distinct audit actions**, written when `audit` is composed: `lakehouse/query_saved`, `query_updated` and `query_deleted`, then `lakehouse/query_run` and `lakehouse/adhoc_run`, the ad-hoc row carrying its statement.
 - **A creator may be an agent.** A signed-in person's request may name the agent acting for them as `agent: { id }`, recorded as the principal with the person beside it. It is the person's claim: it names who acted and grants nothing the person's role does not. Code in the Worker calls `createSavedQueries` from `@pithy-sh/lakehouse/src/queries/registry` with an agent principal of its own, and is held to the same checks.
@@ -244,9 +244,124 @@ curl -X POST https://api.example.com/lakehouse/queries/top-pages/run -H 'content
 | `lakehouse/invalid_arguments` | 400 | Arguments the parameters refuse, or a value for a caller-bound one |
 | `lakehouse/over_cap` | 400 | The estimate is above the ad-hoc cap or the record's ceiling. Nothing ran |
 
+A query can return a parameter's value as a column, `{ "kind": "parameter", "param": "from", "as": "day" }`: the same value on every row, which needs no grouping beside an aggregate. A scheduled rollup uses it to stamp each row with its window.
+
+## Schedules
+
+A schedule runs a saved query on a cadence into a derived table, as the person or agent who made it, within the query's ceiling. Dashboards read the rollup instead of the raw events. A schedule is a row in D1, so owners and agents create one at runtime, with no deploy.
+
+Turn it on per lakehouse. It must be the one saved queries read:
+
+```ts
+export const pageViewsDaily = defineTable({
+  name: "pageViewsDaily",
+  namespace: "analytics",
+  schema: PageViewsDaily, // tenantId, page, day, views, sessions
+  timeField: "day",
+  tenantField: "tenantId",
+  derived: true,
+});
+
+export const analytics = defineLakehouse({
+  name: "analytics",
+  tables: [pageViews, pageViewsDaily, queryRuns],
+  schedules: true,
+});
+```
+
+`schedules: true` widens the application's `runtime` token with Basin Catalog Write and R2 Write, which a run writes the derived table with. The application holds one `runtime` token per environment, bound into every Worker that calls Cloudflare, so once any lakehouse schedules, every Worker holding that token holds R2 Write, and every table it loads, in any lakehouse, comes with credentials that can write R2. A project keeps R2 Read only while none of its lakehouses schedules. Rotate `runtime` after turning it on: `pithy token rotate runtime --env <env>`.
+
+Export the two Workflow classes from the Worker's entry, beside `createEntrypoint`. The bodies are the kit's:
+
+```ts
+// apps/api/src/index.ts
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { NonRetryableError } from "cloudflare:workflows";
+import { runLakehouseSchedule, runLakehouseScheduleTick } from "@pithy-sh/lakehouse/src/schedules/workflow";
+
+export class LakehouseScheduleTickWorkflow extends WorkflowEntrypoint<Record<string, unknown>> {
+  override run(event: WorkflowEvent<unknown>, step: WorkflowStep) {
+    return runLakehouseScheduleTick(this.env, event, step);
+  }
+}
+export class LakehouseScheduleRunWorkflow extends WorkflowEntrypoint<Record<string, unknown>> {
+  override run(event: WorkflowEvent<unknown>, step: WorkflowStep) {
+    return runLakehouseSchedule(this.env, event, step, NonRetryableError);
+  }
+}
+```
+
+Bind them, with the tick's cron:
+
+```jsonc
+// apps/api/wrangler.jsonc, in each environment's stanza
+"workflows": [
+  { "binding": "LAKEHOUSE_SCHEDULE_TICK", "name": "acme-prod-lakehouse-schedule-tick", "class_name": "LakehouseScheduleTickWorkflow" },
+  { "binding": "LAKEHOUSE_SCHEDULE_RUN", "name": "acme-prod-lakehouse-schedule-run", "class_name": "LakehouseScheduleRunWorkflow" }
+],
+"triggers": { "crons": ["*/15 * * * *"] }
+```
+
+`pithy worker sync` leaves these entries and the cron where you wrote them. Until they are bound, schedules wait, and their periods catch up once they are.
+
+`pithy worker sync` writes icebird's `hysnappy` alias into the Worker's `wrangler.jsonc`, which the writer needs in workerd, and takes it out once no lakehouse there schedules. `pithy doctor` and `pithy deploy` refuse a Worker that schedules without it. Neither Workflow class loads anything at Worker startup: each body imports the run's code on its first call.
+
+Create one over REST:
+
+```sh
+curl -X POST https://api.example.com/lakehouse/schedules -H 'content-type: application/json' -d '{
+  "query": "daily-pages",
+  "target": "pageViewsDaily",
+  "cadence": { "every": "daily", "at": "02:15" }
+}'
+```
+
+- **A cadence is named.** `hourly`, `daily` or `weekly`, each with an offset in UTC: `{ "every": "daily", "at": "02:15" }`, `{ "every": "hourly", "at": "00:30" }`, `{ "every": "weekly", "on": "monday", "at": "06:00" }`. A run never starts in the first five minutes after its period ends, so the window's last rows are visible first: Basin shows a row about two minutes after it is inserted, and a window that settled is never run again. An offset under five minutes, `00:00` included, counts as five, so `daily` at `00:00` runs at the 00:15 tick.
+- **A window is the whole UTC period before the run.** `daily` covers yesterday, 00:00 to 24:00 UTC. The run binds the window to two timestamp parameters, `from` and `to` by default, which the saved query declares; `window: { "from": "since", "to": "until" }` names others. A new schedule runs the latest complete period on the next tick.
+- **A run reads what any time-bounded query reads.** A row ingested more than its table's `maxLateness` after its time sits outside every window bounded on that time, so a source table fed late declares the lateness it takes.
+- **One Cron Trigger fires every 15 minutes.** It finds the due schedules and records each due window in `pithy_lakehouse_schedule_windows`, a ledger in D1 with one row per schedule and window. It claims each window there with a compare-and-set before it starts one Workflow instance for it, under an id naming the schedule, the window and the claim. A trigger that fires twice, or two ticks that overlap, start one run per claim.
+- **The scheduler settles each window once.** Only the run holding a window's current claim may settle it in the ledger, with its outcome. A window that succeeded, failed or was refused is never claimed again, so the scheduler never materializes it twice; a run of a window settled already, or claimed again since, does nothing and records nothing. A window whose run never settles it, because the instance never started or ended before it reached D1, stays claimed and owed: each tick asks for its instance again, which Cloudflare answers as already there until it forgets the instance id, and then the window runs again.
+- **The run log is appended after the ledger settles, and can miss a run.** The append is a step of its own, retried by the platform. Every row of one claim carries the same `runId`, so an append retried after Basin took it is stored twice and counted once: stats read `queryRunsDeduped`. An append that fails through every retry leaves the window settled in the ledger and the run absent from the run log and its stats. Its audit event is lost too, since the audit step comes after the append. The Workflow instance ends in error, where Cloudflare's dashboard shows it.
+- **A pause holds windows, it does not lose them.** A run that finds its schedule paused hands its window back, open, and records nothing. The first tick after a resume claims it again, so it runs once, like a window that fell due while paused. A run already past its owner check when the pause lands finishes.
+- **Missed periods catch up, up to seven.** They run on the next tick, oldest first. Older ones are recorded in the run log as skipped, in one row, and so is a window handed back while paused that falls more than seven periods behind before the resume, or one whose run starts that late.
+- **It runs as its owner.** Creating one takes the saved query's power, and the creator owns it. Every run first checks the owner still holds that power, through the same membership and role catalog a route checks. An owner who lost the power, left the organization, or whose account is deleted or suspended, pauses the schedule with the reason. So does a revoked agent. Restoring the power does not resume it: someone who holds the power resumes it, and becomes its owner. An agent acting for a person is checked as that person, and owns the schedule only while acting for that same person, since an agent's id is self-asserted. An agent acting for no one is checked through `lakehouse({ queries: { agentPowers } })`, your own agent registry, and pauses without it.
+- **It writes one organization's rows.** The target must be a derived table the lakehouse declares, with a `tenantField`, and the saved query must bind a parameter to the organization. A run replaces that organization's rows in its window and no other's, and a row of another tenant fails the run before anything is written.
+- **A ceiling holds every run.** A run estimates with `EXPLAIN FORMAT JSON` first, and refuses above the saved query's `maxBytesScanned`, or the schedule's own when it is lower. A schedule can lower the ceiling, never raise it. A refused run is recorded, and the schedule keeps running. A plan with no scan the estimate can read fails the run, recorded, rather than passing it as free: Basin plans a window it prunes to nothing as an empty scan, so a schedule with a ceiling over a window with no rows fails that run. So does a schedule with a ceiling over a source table that has had no rows yet: there is no plan to estimate.
+- **Parameters come from the schedule.** The window is computed per run, fixed `arguments` are saved with it, and a caller-bound parameter is bound from the schedule: its organization, or its owner. A request that sets one is refused.
+- **Retries follow the error.** The Workflow retries what `materialize()` marks retryable, with backoff. A final failure is recorded and not retried, and so is a check, of the owner or the estimate, that fails until the Workflow gives up on it.
+- **Each run is one row in the run log**: its `runId`, the saved query, the schedule, the owner, the window, bytes scanned, rows written, duration and outcome. `GET /lakehouse/schedules/:id/stats` reads a schedule's runs, bytes and rows written from it, and a saved query's stats count its scheduled runs too. The run log gained these columns, so `pithy lakehouse sync` mints a new version of it; reads span both. A row from before `runId` reads it as `NULL`, so stats count two such runs once only when one caller started both in the same millisecond.
+- **Every act is audited.** `lakehouse/schedule_created`, `schedule_paused`, `schedule_resumed` and `schedule_deleted` record who managed it. `lakehouse/schedule_run` records each run as the schedule, `schedule:<id>`, on its owner's behalf.
+
+| Method | Path | Who |
+|---|---|---|
+| POST | `/lakehouse/schedules` | The saved query's power |
+| GET | `/lakehouse/schedules` | Any signed-in person: the schedules they hold the power for, or own |
+| GET | `/lakehouse/schedules/:id` | The power, or the owner |
+| POST | `/lakehouse/schedules/:id/pause` | The power, or the owner |
+| POST | `/lakehouse/schedules/:id/resume` | The power. The resumer becomes the owner |
+| DELETE | `/lakehouse/schedules/:id` | The power, or the owner |
+| GET | `/lakehouse/schedules/:id/stats` | The power, or the owner |
+
+| Code | Status | When |
+|---|---|---|
+| `lakehouse/schedule_not_found` | 404 | No schedule has the id in the acting organization, or the caller neither owns it nor holds its saved query's power |
+| `lakehouse/invalid_schedule` | 400 | A target that is not a declared derived table with a `tenantField`, window parameters the query does not declare as timestamps, no organization-bound parameter, arguments for the window, or a ceiling above the saved query's |
+
+## The account purge
+
+Saved queries, schedules and the run log hold a person's id, and the account purge reaches all three. Each is its own step, so one that fails retries alone:
+
+- **`lakehouse/saved-queries`** replaces the person's id on every query they created, or an agent created for them, with `erased-user`. The queries stay callable.
+- **`lakehouse/schedules`** replaces their id as owner the same way, and pauses each schedule. Someone who holds the power resumes it as its new owner.
+- **`lakehouse/runs`** erases their runs from the run log, in every version, through `@pithy-sh/basin`'s `erase()`. Reads stop returning them at once. The bytes leave R2 once catalog maintenance expires the snapshots that still hold them, after the catalog's `max_snapshot_age`, and the erasure attestation says so.
+
+The data-subject export lists the queries they created, the schedules they own and the runs they made. An organization's purge deletes its schedules and their window ledger. The ledger names no one, only a schedule id, a window, a claim count and an outcome, so a person's purge and export have nothing to do there.
+
+The purge erases the run log from the Worker, which writes R2, so it needs the lakehouse saved queries record their runs in to declare `schedules: true`: that is what widens the runtime token and has `pithy worker sync` write the `hysnappy` alias the writer loads with. Saved queries alone never widen the token. In a lakehouse that does not schedule, `lakehouse/runs` fails, naming both fixes: declare `schedules: true` and rotate `runtime`, or erase the person's runs from CI with `pithy lakehouse delete erase --table queryRuns --where '{"callerId":"<their id>"}'`.
+
 ## Tokens
 
-Lakehouse adds Basin SQL Read, R2 Read and Pipelines Send to the application's one `runtime` token, and nothing else: a table's S3 credentials inherit the R2 level of the token that loads it, so the query token never holds R2 Write. `ci-system` gains Basin SQL Read, Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write, for sync, backfill, materializations and deletes, which run with it in CI and with your own credential on your machine, never with the runtime token. Each sink writes with a token of its own, which Cloudflare holds and no Worker sees. [`docs/TOKENS.md`](../../docs/TOKENS.md) says why.
+Lakehouse adds Basin SQL Read, R2 Read and Pipelines Send to the application's one `runtime` token: a table's S3 credentials inherit the R2 level of the token that loads it, so a query token holds R2 Write only where something in the Worker writes. A lakehouse with `schedules: true` adds Basin Catalog Write and R2 Write: a scheduled run writes its derived table, and the account purge erases a person's runs, from the Worker. The application holds one `runtime` token, so that widening reaches every Worker holding it and every table those Workers load, in any lakehouse. A project with no scheduling lakehouse keeps R2 Read. `ci-system` gains Basin SQL Read, Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write, for sync, backfill, materializations and deletes, which run with it in CI and with your own credential on your machine, never with the runtime token. Each sink writes with a token of its own, which Cloudflare holds and no Worker sees. [`docs/TOKENS.md`](../../docs/TOKENS.md) says why.
 
 `pithy cloudflare connect` asks for the four Basin scopes in a project that composes lakehouse, and only there.
 

@@ -7,12 +7,16 @@ import { InternalError, UnauthorizedError } from "@pithy-sh/core/src/error/pithy
 import { describeRoute } from "@pithy-sh/core/src/http/routeSpec";
 import { validate } from "@pithy-sh/core/src/http/validation";
 import type { Context, Hono, MiddlewareHandler } from "hono";
+import type { Kysely } from "kysely";
 import type { SavedQueriesConfig } from "../config/config";
 import type { QueryPrincipal } from "../data/identity";
+import { scheduleStore } from "../data/scheduleStore";
 import { savedQueryStore } from "../data/store";
 import { type D1Binding, lakehouseDatabase } from "../data/tables";
 import { LakehouseNotSyncedError } from "../error/errors";
+import type { AnyTables } from "../queries/compile";
 import { createSavedQueries, type QueryCaller, type QueryLakehouse, type SavedQueries } from "../queries/registry";
+import { createSchedules, type Schedules } from "../schedules/registry";
 import {
   AdHocResultView,
   CostEstimateView,
@@ -22,6 +26,7 @@ import {
   SavedQueryList,
   SavedQueryView,
 } from "./responses";
+import { registerScheduleRoutes } from "./scheduleRoutes";
 import {
   AdHocBody,
   type AgentClaim,
@@ -49,7 +54,8 @@ import { savedQueryView, statsView } from "./views";
  * | POST | `/adhoc/run` | `authorPower` | Run an unsaved query under the cap. |
  *
  * A record's power is read from the record, so the run and read routes check it in the handler. A caller who could
- * neither run nor author a query gets the 404 a missing one gets.
+ * neither run nor author a query gets the 404 a missing one gets. With `schedules`, the schedule routes in
+ * `./scheduleRoutes` mount beside these.
  */
 
 export interface SavedQueryRoutesOptions {
@@ -58,6 +64,8 @@ export interface SavedQueryRoutesOptions {
   readonly tables: readonly Table[];
   /** Every power the role catalog declares, read after composition. */
   readonly declaredPowers: () => readonly string[];
+  /** Mount the schedule routes too: the lakehouse declares `schedules: true`. */
+  readonly schedules?: boolean;
 }
 
 function requireAuth(): MiddlewareHandler<PithyHonoEnv> {
@@ -93,19 +101,37 @@ export function registerSavedQueryRoutes(options: SavedQueryRoutesOptions): (app
     };
   }
 
-  function registryOf(c: Context<PithyHonoEnv>): SavedQueries {
+  function databaseOf(c: Context<PithyHonoEnv>) {
     const d1 = c.env.DB as D1Binding | undefined;
     if (!d1) throw new InternalError({ detail: "The saved-query routes require a `DB` D1 binding." });
+    return lakehouseDatabase(d1);
+  }
+
+  function lakehouseOf(c: Context<PithyHonoEnv>): QueryLakehouse {
+    const surface = (c.var.lakehouse as Record<string, unknown> | undefined)?.[config.lakehouse];
+    if (surface === undefined) {
+      throw new LakehouseNotSyncedError({ detail: `no lakehouse named ${config.lakehouse} is composed` });
+    }
+    return surface as QueryLakehouse;
+  }
+
+  function schedulesOf(c: Context<PithyHonoEnv>): Schedules {
+    const db = databaseOf(c);
+    return createSchedules({
+      schedules: scheduleStore(db),
+      queries: savedQueryStore(db),
+      tables: options.tables,
+      authorPower: config.authorPower,
+      emit: c.var.emit,
+      db: () => lakehouseOf(c).db as Kysely<AnyTables>,
+    });
+  }
+
+  function registryOf(c: Context<PithyHonoEnv>): SavedQueries {
     const log = c.var.log;
     return createSavedQueries({
-      store: savedQueryStore(lakehouseDatabase(d1)),
-      lakehouse: () => {
-        const surface = (c.var.lakehouse as Record<string, unknown> | undefined)?.[config.lakehouse];
-        if (surface === undefined) {
-          throw new LakehouseNotSyncedError({ detail: `no lakehouse named ${config.lakehouse} is composed` });
-        }
-        return surface as QueryLakehouse;
-      },
+      store: savedQueryStore(databaseOf(c)),
+      lakehouse: () => lakehouseOf(c),
       tables: options.tables,
       declaredPowers: options.declaredPowers(),
       authorPower: config.authorPower,
@@ -309,5 +335,7 @@ export function registerSavedQueryRoutes(options: SavedQueryRoutesOptions): (app
         } satisfies AdHocResultView);
       },
     );
+
+    if (options.schedules === true) registerScheduleRoutes(app, { base, requireAuth, callerOf, schedulesOf });
   };
 }

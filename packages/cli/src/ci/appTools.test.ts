@@ -24,6 +24,9 @@ const PUBLISHED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     "queries.save": "POST /lakehouse/queries writes",
     "queries.run": "POST /lakehouse/queries/:name/run writes",
     "adhoc.run": "POST /lakehouse/adhoc/run writes",
+    "schedules.create": "POST /lakehouse/schedules writes",
+    "schedules.list": "GET /lakehouse/schedules read",
+    "schedules.get": "GET /lakehouse/schedules/:id read",
   },
   leaderboard: {
     "boards.list": "GET /leaderboard read",

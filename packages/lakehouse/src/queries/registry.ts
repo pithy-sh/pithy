@@ -21,7 +21,7 @@ import { type AnyTables, compileSpec, type SpecQuery } from "./compile";
 import type { ParameterDeclarations } from "./declarations";
 import { type CostEstimate, planEstimate } from "./estimate";
 import { bindArguments, type ParameterValue, sampleArguments } from "./parameters";
-import type { QueryRun } from "./runLog";
+import { type QueryRun, UNSCHEDULED } from "./runLog";
 import type { QuerySpec } from "./spec";
 import { foldStats, type RunStats, type RunWindow, statsQuery } from "./stats";
 
@@ -209,12 +209,14 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
   ): Promise<QueryResult & { readonly ranAt: Date }> {
     const ranAt = now();
     const base = {
+      runId: crypto.randomUUID(),
       queryName: name,
       kind: name === null ? ("adhoc" as const) : ("named" as const),
       callerKind: caller.principal.kind,
       callerId: caller.principal.id,
       organizationId: caller.organizationId,
       ranAt,
+      ...UNSCHEDULED,
     };
     let result: ExecuteResult<Record<string, unknown>>;
     try {

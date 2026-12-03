@@ -21,6 +21,8 @@ import { effectiveProcessing } from "@pithy-sh/core/src/processing/composed";
 import { email } from "@pithy-sh/email/src/capability";
 import { i18n } from "@pithy-sh/i18n/src/capability";
 import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
+import { defineLakehouse } from "@pithy-sh/lakehouse/src/define/lakehouse";
+import { queryRuns } from "@pithy-sh/lakehouse/src/queries/runLog";
 import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { ledger } from "@pithy-sh/ledger/src/capability";
 import { matchmaking } from "@pithy-sh/matchmaking/src/capability";
@@ -87,7 +89,12 @@ const KIT: Record<string, () => Capability> = {
   core: () => controlplane(),
   email: () => email({ fromAddress: "noreply@acme.test", baseUrl: "https://api.acme.test" }),
   i18n: () => i18n(),
-  lakehouse: () => lakehouse(),
+  // With saved queries on, so its D1 tables, which name each record's creator and each schedule's owner, are walked.
+  lakehouse: () =>
+    lakehouse({
+      lakehouses: [defineLakehouse({ name: "analytics", tables: [queryRuns], schedules: true })],
+      queries: { lakehouse: "analytics", authorPower: "analytics:author" },
+    }),
   leaderboard: () => leaderboard({ boards: [{ key: "weekly", direction: "desc" }] }),
   ledger: () => ledger({ currencies: [{ code: "coins", name: "Coins" }] }),
   matchmaking: () => matchmaking({ games: [{ key: "duel", snapshot: { kind: "connect-n", rules: {} } }] }),
@@ -216,7 +223,7 @@ describe("a project composing the whole kit answers an export from every one of 
 
   test("the export lists every composed capability that holds rows about the person, each one answered", async () => {
     const entries = await purgeExports(purgeSteps(capabilities, "user"), context());
-    expect(entries.map((entry) => entry.capability).sort()).toEqual([...holding].sort());
+    expect([...new Set(entries.map((entry) => entry.capability))].sort()).toEqual([...holding].sort());
     expect(entries.filter((entry) => entry.state !== "exported")).toEqual([]);
     const kept = entries.filter((entry) => entry.disposition === "retain").map((entry) => entry.capability);
     expect(kept.sort()).toEqual(["audit", "consent", "controlplane", "email", "payments"]);

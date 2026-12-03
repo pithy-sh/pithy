@@ -14,6 +14,7 @@ import { EVENTS_ARG, EVENTS_NEED_JSON, eventsOption, eventsRecord } from "../con
 import { dashboardOfferLine, dashboardOffers } from "../dashboard/deployOffer";
 import { branchIdentityWithoutWorkers } from "../feature/identity";
 import { assertProjectDeclaresNoFeatureIds } from "../feature/ratelimits";
+import { assertSnappyAliasesDeployable } from "../lakehouse/snappyAlias";
 import { establishedPending } from "../migrations/pendingCount";
 import { planMigrateProject, readProjectLedger } from "../migrations/run";
 import { DRY_RUN_ARG, PlanKey, planText } from "../plan/plan";
@@ -381,6 +382,9 @@ export default withContract(
           // use, so a wrong MCP tool declaration is refused when the table is read, never at startup. Read here, for
           // every deploy of `apps/`, so it refuses the deploy rather than every MCP request after it.
           if (selection.apps) await assertRouteTablesDeployable(projectDir, env ?? LOCAL_ENVIRONMENT);
+          // And a Worker whose lakehouse schedules saved queries with no `hysnappy` alias: its first scheduled run
+          // would fail to load icebird, in a Workflow nobody watches. `pithy worker sync` writes it.
+          if (selection.apps) await assertSnappyAliasesDeployable(projectDir, env ?? LOCAL_ENVIRONMENT);
 
           const account = await projectCloudflareAccount(projectDir);
           // **The account is settled here, before anything best-effort runs.** `pendingFor` swallows

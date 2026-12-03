@@ -117,4 +117,15 @@ describe("checkSpec", () => {
   test("refuses a plain column beside an aggregate unless the query groups on it", () => {
     expect(refusal(() => checkSpec({ ...topPages, groupBy: [] }, tables, parameters))).toMatch(/must group on it/);
   });
+
+  test("returns a declared parameter's value beside an aggregate with no grouping on it", () => {
+    const select = [...topPages.select, { kind: "parameter" as const, param: "from", as: "day" }];
+    expect(checkSpec({ ...topPages, select }, tables, parameters)).toBe(pageViews);
+    expect(selectedName({ kind: "parameter", param: "from", as: "day" })).toBe("day");
+  });
+
+  test("refuses a returned parameter the query does not declare", () => {
+    const select = [...topPages.select, { kind: "parameter" as const, param: "since", as: "day" }];
+    expect(refusal(() => checkSpec({ ...topPages, select }, tables, parameters))).toMatch(/names since/);
+  });
 });

@@ -57,3 +57,29 @@ export function memoizeActing(resolve: ActingOrganizationResolver): ActingOrgani
     return answer;
   };
 }
+
+/** Who an out-of-request check is about: one person, in one organization. */
+export interface MemberLookup {
+  readonly userId: string;
+  readonly organizationId: string;
+  /** The instant a suspension is judged against. Now when absent. */
+  readonly now?: Date;
+}
+
+/**
+ * Why a member check refused: `not_member` (no membership, or the organization is gone), `account_inactive` (the
+ * person's account is deleted or suspended), or `organization_inactive` (the organization is suspended).
+ */
+export type MemberRefusal = "not_member" | "account_inactive" | "organization_inactive";
+
+/** What a member check answered: the membership, with the one question a capability may ask of it, or why not. */
+export type MemberStanding =
+  | { readonly state: "member"; readonly acting: ActingOrganization }
+  | { readonly state: "refused"; readonly reason: MemberRefusal };
+
+/**
+ * The acting-organization question for code with no request: does this person, in this organization, hold a
+ * membership whose role a capability may ask about. A Workflow that runs as a person asks it at the start of each run,
+ * with the same membership row and role catalog a request's {@link ActingOrganizationResolver} reads.
+ */
+export type MemberStandingResolver = (env: Record<string, unknown>, lookup: MemberLookup) => Promise<MemberStanding>;

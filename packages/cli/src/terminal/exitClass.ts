@@ -98,6 +98,8 @@ export const EXIT_CLASS_BY_CODE = {
   "lakehouse/invalid_arguments": "usage",
   "lakehouse/invalid_query": "usage",
   "lakehouse/over_cap": "usage",
+  "lakehouse/invalid_schedule": "usage",
+  "lakehouse/schedule_not_found": "usage",
   "lakehouse/query_name_taken": "usage",
   "lakehouse/query_not_found": "usage",
   "lakehouse/undeclared_power": "usage",

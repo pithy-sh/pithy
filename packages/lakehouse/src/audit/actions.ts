@@ -21,6 +21,16 @@ export const LakehouseAuditActions = {
   queryRun: "lakehouse/query_run",
   /** An ad-hoc query ran, or was refused at the cap. Records the statement. */
   adhocRun: "lakehouse/adhoc_run",
+  /** A schedule was created. */
+  scheduleCreated: "lakehouse/schedule_created",
+  /** A schedule was paused: by a person, or by a run whose owner lost the power. */
+  schedulePaused: "lakehouse/schedule_paused",
+  /** A paused schedule was resumed, and the resumer became its owner. */
+  scheduleResumed: "lakehouse/schedule_resumed",
+  /** A schedule was deleted. */
+  scheduleDeleted: "lakehouse/schedule_deleted",
+  /** A schedule ran its saved query for one window, failed, or was refused before anything was sent. */
+  scheduleRun: "lakehouse/schedule_run",
 } as const;
 
 /** One of the registry's audit actions. */
@@ -68,6 +78,59 @@ export async function recordLakehouseAction(emit: AuditEmit, entry: LakehouseAud
     ...(entry.actor.kind === "agent" ? { actorKind: "agent" as const } : {}),
     resourceType: entry.query === null ? "lakehouse_adhoc_query" : "lakehouse_saved_query",
     resourceId: entry.query,
+    tenant: entry.tenant,
+    metadata: facts,
+  });
+}
+
+/** One recorded act on a schedule: by a person or an agent managing it, or by the schedule itself running. */
+export interface ScheduleAuditEntry {
+  readonly action: LakehouseAuditAction;
+  readonly outcome?: "success" | "failure" | "denied";
+  /**
+   * Who acted: a person or an agent managing the schedule, or `schedule`, the schedule itself on its owner's behalf,
+   * for a run and for the pause a run makes.
+   */
+  readonly actor: QueryPrincipal | { readonly kind: "schedule"; readonly owner: QueryPrincipal };
+  readonly schedule: string;
+  readonly query: string;
+  /** The organization the schedule runs for. */
+  readonly tenant: string;
+  readonly facts?: Record<string, string | number | boolean | null>;
+}
+
+/**
+ * Record one act on a schedule, against the schedule as the resource. A run is recorded as the schedule acting, a
+ * `service` principal named `schedule:<id>`, with its owner in `metadata.onBehalfOf` and `metadata.ownerKind`, so the
+ * trail says the run was the schedule's and whose power it ran on. A person or an agent managing it is recorded as
+ * {@link recordLakehouseAction} records them.
+ */
+export async function recordScheduleAction(emit: AuditEmit, entry: ScheduleAuditEntry): Promise<void> {
+  const facts: Record<string, string | number | boolean | null> = { ...(entry.facts ?? {}), query: entry.query };
+  const outcome = entry.outcome ?? "success";
+  const actor = entry.actor;
+  const who =
+    actor.kind === "schedule"
+      ? { actorType: "service" as const, actorId: `schedule:${entry.schedule}` }
+      : {
+          actorType: "user" as const,
+          actorId: actor.id,
+          ...(actor.kind === "agent" ? { actorKind: "agent" as const } : {}),
+        };
+  if (actor.kind === "schedule") {
+    facts.onBehalfOf = actor.owner.id;
+    facts.ownerKind = actor.owner.kind;
+    if (actor.owner.kind === "agent") facts.ownerOnBehalfOf = actor.owner.onBehalfOf;
+  } else if (actor.kind === "agent") {
+    facts.onBehalfOf = actor.onBehalfOf;
+  }
+  await emit({
+    action: entry.action,
+    outcome,
+    severity: outcome === "denied" ? "warning" : "info",
+    ...who,
+    resourceType: "lakehouse_schedule",
+    resourceId: entry.schedule,
     tenant: entry.tenant,
     metadata: facts,
   });
