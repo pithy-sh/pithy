@@ -5,7 +5,7 @@ import type { Compilable, Kysely } from "kysely";
 import type { z } from "zod";
 import type { BasinDatabase } from "../basin";
 import { BasinError } from "../error";
-import { inScope, type ReplaceScope, type Scalar } from "../iceberg/filter";
+import { type BackfillScope, inScope, type ReplaceScope, type Scalar } from "../iceberg/filter";
 import type { Table } from "../table/define";
 import type { TableVersion, VersionManifest } from "../versions/manifest";
 import { encodeRow, validateRows } from "../write/insert";
@@ -94,15 +94,27 @@ export interface WindowWrite {
 }
 
 /**
- * Writes one window of one table version: its rows in the scope go, and the given ones arrive, in one
- * commit. Basin's goes through Basin Catalog (`createCatalogWriter` in `src/materialize/catalog`); the
- * local Basin's runs on DuckDB (`emulator.writer`).
+ * Writes one table version in one commit. Basin's goes through Basin Catalog (`createCatalogWriter` in
+ * `src/materialize/catalog`); the local Basin's runs on DuckDB (`emulator.writer`).
  */
 export interface TableWriter {
+  /** Replace one window of a derived table: its rows in the scope go, and the given ones arrive. */
   replaceWindow(
     namespace: string,
     table: string,
     scope: ReplaceScope,
+    records: readonly Readonly<Record<string, unknown>>[],
+  ): Promise<WindowWrite>;
+  /**
+   * Write one UTC day of history into a table a sink writes. Each row's `__ingest_ts` is its own time, so it
+   * lands in that day. With a key, the rows of that day carrying a given row's key go first. With an order, a
+   * given row a read would not keep over a copy of its key already in the day is not written, and that copy stays.
+   * A version whose table the sink has not made yet is a `not_found`.
+   */
+  backfillDay(
+    namespace: string,
+    table: string,
+    scope: BackfillScope,
     records: readonly Readonly<Record<string, unknown>>[],
   ): Promise<WindowWrite>;
 }

@@ -73,8 +73,10 @@ export interface SeedPlanLakehouseEntry {
   table: string;
   /** How many rows the fixture holds. */
   rows: number;
-  /** Rows the stream accepted. Absent from a dry-run plan. */
+  /** Rows written: those the stream accepted and those backfilled into their own days. Absent from a dry-run plan. */
   written?: number;
+  /** Of those, rows older than now less the table's `maxLateness`, backfilled into their own days. Absent from a dry-run plan. */
+  backfilled?: number;
   /** Why nothing was written: the environment has no synced version of the table. */
   skipped?: "not_synced";
 }

@@ -210,6 +210,7 @@ describe("@pithy-sh/basin's Worker entries load in workerd", () => {
   it("keeps createBasin's query and insert path free of icebird, which only a writer or a deleter loads", () => {
     const graph = reachable(["./basin.ts"]);
     expect(graph.has("./materialize/materialize.ts")).toBe(true);
+    expect(graph.has("./backfill/backfill.ts")).toBe(true);
     const offenders = [...graph].flatMap((path) =>
       specifiers(sources[path] as string)
         .filter((specifier) => specifier.startsWith("icebird"))
@@ -217,6 +218,7 @@ describe("@pithy-sh/basin's Worker entries load in workerd", () => {
     );
     expect(offenders).toEqual([]);
     expect(reachable(["./materialize/catalog.ts"]).has("./iceberg/overwrite.ts")).toBe(true);
+    expect(reachable(["./materialize/catalog.ts"]).has("./iceberg/backfill.ts")).toBe(true);
   });
 
   it("never imports icebird's package root or its AWS subpath, which reach the SQL engine and the AWS SDK", () => {

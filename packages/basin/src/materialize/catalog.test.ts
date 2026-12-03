@@ -142,3 +142,97 @@ describe("createCatalogWriter under materialize, against Basin Catalog in memory
     expect(await stored()).toEqual(["acme:/:2026-11-01:3"]);
   });
 });
+
+describe("createCatalogWriter under backfill, against Basin Catalog in memory", () => {
+  const SINK_TABLE = "conversions__c0de0002";
+  const KEY = ["tenant_id", "event_id"];
+  const day = (from: Date) => ({
+    timeColumn: "occurred_at",
+    from,
+    to: new Date(from.getTime() + 86_400_000),
+    key: KEY,
+  });
+  const conversion = (eventId: string, occurredAt: string) => ({
+    event_id: eventId,
+    tenant_id: "acme",
+    session_id: "s1",
+    goal: "signup",
+    revenue: null,
+    occurred_at: occurredAt,
+  });
+  const live = (eventId: string) => ({
+    __ingest_ts: RAN,
+    event_id: eventId,
+    tenant_id: "acme",
+    session_id: "s1",
+    goal: "signup",
+    revenue: null,
+    occurred_at: RAN,
+  });
+  const writer = () =>
+    createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "t",
+      fetch: basin.fetch,
+      sleep: async () => {},
+      now: () => RAN,
+    });
+  const ids = async () =>
+    (await basin.rows(NS, SINK_TABLE))
+      .map((row) => `${row.event_id}@${(row.__ingest_ts as Date).toISOString().slice(0, 10)}`)
+      .sort();
+
+  beforeEach(() => {
+    basin.createTable(NS, SINK_TABLE, [
+      { name: "event_id", type: "string", required: true },
+      { name: "goal", type: "string", required: true },
+      { name: "occurred_at", type: "timestamp", required: true },
+      { name: "revenue", type: "double" },
+      { name: "session_id", type: "string", required: true },
+      { name: "tenant_id", type: "string", required: true },
+    ]);
+  });
+
+  it("commits one day through the Iceberg REST catalog, never a pipeline, into that day's partition", async () => {
+    const written = await writer().backfillDay(NS, SINK_TABLE, day(NOV_1), [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+    ]);
+    expect(written).toEqual({ replacedRows: 0, writtenRows: 1, attempts: 1 });
+    expect(await ids()).toEqual(["e1@2026-11-01"]);
+    expect(basin.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+    expect(basin.requests.some((request) => /ingest|pipelines|streams/.test(request.url))).toBe(false);
+    expect(operation(basin.metadata(NS, SINK_TABLE))).toBe("append");
+  });
+
+  it("stages again on the fresh snapshot when a sink commit lands between attempts: nothing lost, nothing doubled", async () => {
+    await basin.append(NS, SINK_TABLE, [live("live-1")]);
+    let raced = false;
+    basin.beforeCommit = async () => {
+      if (raced) return;
+      raced = true;
+      await basin.append(NS, SINK_TABLE, [live("live-2")]);
+    };
+    const written = await writer().backfillDay(NS, SINK_TABLE, day(NOV_1), [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+    ]);
+    basin.beforeCommit = undefined;
+    expect(basin.commits.refused).toBe(1);
+    expect(written).toEqual({ replacedRows: 0, writtenRows: 1, attempts: 2 });
+    expect(await ids()).toEqual(["e1@2026-11-01", "live-1@2026-11-02", "live-2@2026-11-02"]);
+    const parquet = [...basin.objects.keys()].filter((key) => key.endsWith(".parquet"));
+    expect(parquet).toHaveLength(3);
+  });
+
+  it("replaces by key on a rerun, leaving one copy, and a table that does not exist is a not_found", async () => {
+    await writer().backfillDay(NS, SINK_TABLE, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")]);
+    const again = await writer().backfillDay(NS, SINK_TABLE, day(NOV_1), [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+    ]);
+    expect(again).toMatchObject({ replacedRows: 1, writtenRows: 1 });
+    expect(await ids()).toEqual(["e1@2026-11-01"]);
+    await expect(writer().backfillDay(NS, "missing__00000000", day(NOV_1), [])).rejects.toMatchObject({
+      kind: "not_found",
+    });
+  });
+});

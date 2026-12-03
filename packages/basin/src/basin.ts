@@ -12,6 +12,7 @@ import {
 } from "kysely";
 import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
 import type { z } from "zod";
+import { type BackfillOptions, type BackfillResult, runBackfill } from "./backfill/backfill";
 import { BasinError } from "./error";
 import {
   type Materialization,
@@ -69,12 +70,12 @@ export interface BasinOptions<T extends readonly Table[]> {
    * that declares none refuses every cross-tenant read.
    */
   readonly systemJobs?: SystemJobsOptions;
-  /** The clock `insert()` judges lateness by, and `materialize()` times a run on. */
+  /** The clock `insert()` judges lateness by, `backfill()` refuses a recent row by, and `materialize()` times a run on. */
   readonly now?: () => Date;
   /**
-   * Where `materialize()` writes a derived table: `createCatalogWriter()` from `src/materialize/catalog`
-   * on Basin, or `emulator.writer` locally. A Basin given none still queries and inserts, and loads no
-   * Iceberg writer.
+   * Where `materialize()` writes a derived table and `backfill()` writes history: `createCatalogWriter()`
+   * from `src/materialize/catalog` on Basin, or `emulator.writer` locally. A Basin given none still queries
+   * and inserts, and loads no Iceberg writer.
    */
   readonly writer?: TableWriter;
 }
@@ -107,6 +108,18 @@ export interface Basin<T extends readonly Table[]> {
     definition: Materialization<P, R>,
     options: MaterializeOptions<P>,
   ): Promise<MaterializeResult>;
+  /**
+   * Write history into a table, each row into its own day: validated against the table's Zod object, grouped
+   * by the UTC day of its time field, and committed one day at a time through Basin Catalog into the newest
+   * version, with its `__ingest_ts` set to its own time, so a read bounded on the time field finds it. A row
+   * newer than `now - maxLateness` is refused: it belongs to `insert()`. On a table with a latest-wins or
+   * dedupe key a rerun leaves one copy; a table with neither needs `append: true`.
+   */
+  backfill<N extends NameOf<T[number]>>(
+    table: N,
+    rows: readonly InputOf<T, N>[],
+    options?: BackfillOptions,
+  ): Promise<BackfillResult>;
 }
 
 /**
@@ -225,6 +238,16 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
       if (table.derived)
         throw new BasinError("refused", `${name} is derived. Only materialize() writes it; insert() never does.`);
       return insertRows(table, newest, rows, options.ingest ?? {}, options.now?.() ?? new Date());
+    },
+    async backfill(name, rows, backfillOptions) {
+      const table = byName.get(name);
+      if (table === undefined) throw new BasinError("refused", `${name} is not a table this Basin was given.`);
+      return runBackfill(
+        { versions: options.versions, writer: options.writer, now: options.now ?? (() => new Date()) },
+        table,
+        rows,
+        backfillOptions,
+      );
     },
     async materialize(definition, materializeOptions) {
       const missing = [...definition.tables, materializeOptions.into].find((table) => byName.get(table.name) !== table);

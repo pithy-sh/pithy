@@ -17,10 +17,10 @@ import { runtimeTokenRegistry } from "@pithy-sh/secrets/src/tokens/runtimeTokenR
 export const LAKEHOUSE_RUNTIME_PERMISSIONS: readonly PermissionKey[] = ["basin-sql:read", "r2:read", "pipelines:send"];
 
 /**
- * What `pithy lakehouse sync`, `materialize`, `delete` and `pithy seed` call Cloudflare with, unioned into
- * `ci-system`: the bucket and the files a materialization or a delete writes (R2 Write), its catalog and the commits
- * (Basin Catalog Write), the streams, sinks and pipelines (Pipelines Write), seeded rows (Pipelines Send), and the
- * query a materialization runs and a dry-run delete counts with (Basin SQL Read).
+ * What `pithy lakehouse sync`, `materialize`, `delete`, `backfill` and `pithy seed` call Cloudflare with, unioned into
+ * `ci-system`: the bucket and the files a materialization, a delete or a backfill writes (R2 Write), its catalog and
+ * the commits (Basin Catalog Write), the streams, sinks and pipelines (Pipelines Write), seeded rows (Pipelines Send),
+ * and the query a materialization runs and a dry-run delete counts with (Basin SQL Read).
  */
 export const LAKEHOUSE_CI_PERMISSIONS: readonly PermissionKey[] = [
   "basin-sql:read",

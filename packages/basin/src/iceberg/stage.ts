@@ -54,7 +54,7 @@ export interface FileWrite {
 export interface SnapshotChange {
   readonly removed: ReadonlySet<ManifestEntry>;
   readonly writes: readonly FileWrite[];
-  readonly operation: "delete" | "overwrite";
+  readonly operation: "append" | "delete" | "overwrite";
   readonly timestampMs: number;
 }
 

@@ -3,7 +3,7 @@
 
 import type { Basin } from "@pithy-sh/basin/src/basin";
 import { createDeletes, type DeleteReport, type RowDeleter } from "@pithy-sh/basin/src/delete/deletes";
-import type { MaterializeResult } from "@pithy-sh/basin/src/materialize/materialize";
+import type { MaterializeResult, TableWriter } from "@pithy-sh/basin/src/materialize/materialize";
 import type { SqlClient } from "@pithy-sh/basin/src/sql/client";
 import type { Table } from "@pithy-sh/basin/src/table/define";
 import type { VersionManifest } from "@pithy-sh/basin/src/versions/manifest";
@@ -15,13 +15,17 @@ import { translated } from "../error/wrap";
 import { countingDeleter } from "./countingDeleter";
 
 /**
- * Where a materialization or a delete runs: a Basin over one lakehouse's tables, with the writer `materialize()`
- * commits through, the deleter a delete commits through, and the SQL client a dry run counts with. The CLI builds it
+ * Where a materialization, a backfill or a delete runs: a Basin over one lakehouse's tables, with the writer
+ * `materialize()` and `backfill()` commit through, the deleter a delete commits through, and the SQL client a dry run counts with. The CLI builds it
  * on Basin with the `ci-system` credential, and `pithy dev`'s service builds it on the local emulator.
  */
 export interface LakehouseTarget {
   readonly basin: Basin<readonly Table[]>;
+  /** The bucket the lakehouse's tables live in. */
+  readonly bucket: string;
   readonly versions: VersionManifest;
+  /** The writer window writes and backfilled days commit through. */
+  readonly writer: TableWriter;
   readonly deleter: RowDeleter;
   readonly sql: SqlClient;
 }

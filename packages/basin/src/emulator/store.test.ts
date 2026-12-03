@@ -279,3 +279,64 @@ describe("BasinStore.replaceWindow", () => {
     });
   });
 });
+
+describe("BasinStore.backfillDay", () => {
+  const day = (key: readonly string[] | undefined) => ({
+    timeColumn: "occurred_at",
+    from: new Date("2026-11-01T00:00:00.000Z"),
+    to: new Date("2026-11-02T00:00:00.000Z"),
+    key,
+  });
+  const rows = async () =>
+    (
+      await store.read(
+        `SELECT page, views, strftime(__ingest_ts, '%Y-%m-%dT%H:%M') AS ingested FROM analytics.page_views__abcd1234 ORDER BY page, views`,
+      )
+    ).rows.map((row) => `${String(row.page)}:${String(row.views)}@${String(row.ingested)}`);
+
+  it("stores each record's own time as its __ingest_ts", async () => {
+    await store.append(target, [{ page: "/live", views: 1, occurred_at: at.toISOString() }], at);
+    const result = await store.backfillDay(target, day(["page"]), [
+      { page: "/", views: 3, occurred_at: "2026-11-01T09:30:00.000Z" },
+    ]);
+    expect(result).toEqual({ replaced: 0, written: 1 });
+    expect(await rows()).toEqual(["/:3@2026-11-01T09:30", "/live:1@2026-12-01T12:00"]);
+  });
+
+  it("replaces rows of that day carrying a written key, and none of another day", async () => {
+    await store.append(target, [{ page: "/", views: 1, occurred_at: at.toISOString() }], at);
+    await store.backfillDay(target, day(["page"]), [
+      { page: "/", views: 3, occurred_at: "2026-11-01T09:30:00.000Z" },
+      { page: "/a", views: 4, occurred_at: "2026-11-01T10:00:00.000Z" },
+    ]);
+    const again = await store.backfillDay(target, day(["page"]), [
+      { page: "/", views: 5, occurred_at: "2026-11-01T09:30:00.000Z" },
+    ]);
+    expect(again).toEqual({ replaced: 1, written: 1 });
+    expect(await rows()).toEqual(["/:1@2026-12-01T12:00", "/:5@2026-11-01T09:30", "/a:4@2026-11-01T10:00"]);
+  });
+
+  it("appends without a key", async () => {
+    await store.append(target, [{ page: "/live", views: 1, occurred_at: at.toISOString() }], at);
+    const record = { page: "/", views: 3, occurred_at: "2026-11-01T09:30:00.000Z" };
+    await store.backfillDay(target, day(undefined), [record]);
+    await store.backfillDay(target, day(undefined), [record]);
+    expect(await rows()).toEqual(["/:3@2026-11-01T09:30", "/:3@2026-11-01T09:30", "/live:1@2026-12-01T12:00"]);
+  });
+
+  it("changes nothing for a record outside the day or one that does not fit, and answers a table not there as not found", async () => {
+    await store.append(target, [{ page: "/live", views: 1, occurred_at: at.toISOString() }], at);
+    await expect(
+      store.backfillDay(target, day(["page"]), [{ page: "/", views: 1, occurred_at: "2026-11-02T00:00:00.000Z" }]),
+    ).rejects.toMatchObject({ kind: "invalid_row" });
+    await expect(
+      store.backfillDay(target, day(["page"]), [{ page: "/", views: "x", occurred_at: "2026-11-01T01:00:00.000Z" }]),
+    ).rejects.toMatchObject({ kind: "invalid_row" });
+    expect(await rows()).toEqual(["/live:1@2026-12-01T12:00"]);
+    await expect(
+      store.backfillDay({ ...target, table: "missing__00000000" }, day(undefined), []),
+    ).rejects.toMatchObject({
+      kind: "not_found",
+    });
+  });
+});

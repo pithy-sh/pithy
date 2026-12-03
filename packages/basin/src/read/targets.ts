@@ -16,6 +16,15 @@ function partitionOf(table: Table, key: readonly string[]): readonly string[] {
   return tenant === undefined || key.includes(tenant) ? key : [tenant, ...key];
 }
 
+/**
+ * The columns that name one row of a table, as its reads keep one per: its latest-wins or dedupe key, the
+ * tenant leading on a table with one. `undefined` for a table with neither.
+ */
+export function rowKeyColumns(table: Table): readonly string[] | undefined {
+  const key = table.latestWins?.key ?? table.dedupe?.key;
+  return key === undefined ? undefined : partitionOf(table, key);
+}
+
 /** The window every read of a latest-wins table keeps one row per key by. */
 function latestWindow(table: Table): ReadWindow | undefined {
   const latest = table.latestWins;

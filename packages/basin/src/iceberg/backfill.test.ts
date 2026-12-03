@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { beforeEach, describe, expect, it } from "vitest";
+import { DAY } from "../table/define";
+import { type MemoryBasin, memoryBasin } from "../testing/memoryBasin";
+import { keyOf, stageBackfill } from "./backfill";
+import { type BackfillScope, partitionDay } from "./filter";
+import type { IcebergTableMetadata } from "./metadata";
+import { liveEntries, scanTable } from "./stage";
+import type { IcebergStorage } from "./storage";
+
+const NS = "analytics";
+const TABLE = "conversions__c0de0002";
+const NOV_1 = new Date("2026-11-01T00:00:00.000Z");
+const NOV_2 = new Date("2026-11-02T00:00:00.000Z");
+const NOV_3 = new Date("2026-11-03T00:00:00.000Z");
+const TODAY = new Date("2026-12-02T10:00:00.000Z");
+
+const at = (day: Date, hour: number) => new Date(day.getTime() + hour * 3_600_000);
+const record = (tenant: string, eventId: string, occurredAt: Date, goal = "signup") => ({
+  event_id: eventId,
+  tenant_id: tenant,
+  goal,
+  occurred_at: occurredAt.toISOString(),
+});
+
+const KEY = ["tenant_id", "event_id"];
+const day = (from: Date, key: readonly string[] | "append" = KEY): BackfillScope => ({
+  timeColumn: "occurred_at",
+  from,
+  to: new Date(from.getTime() + DAY),
+  key: key === "append" ? undefined : key,
+});
+
+let basin: MemoryBasin;
+
+beforeEach(() => {
+  basin = memoryBasin();
+  basin.createTable(NS, TABLE, [
+    { name: "event_id", type: "string", required: true },
+    { name: "goal", type: "string", required: true },
+    { name: "occurred_at", type: "timestamp", required: true },
+    { name: "tenant_id", type: "string", required: true },
+  ]);
+});
+
+async function backfill(scope: BackfillScope, records: readonly Record<string, unknown>[], storage?: IcebergStorage) {
+  const staged = await stageBackfill({
+    metadata: basin.metadata(NS, TABLE),
+    storage: storage ?? basin.storage,
+    scope,
+    records,
+    now: () => TODAY,
+  });
+  if (staged !== undefined) expect(await basin.commit(NS, TABLE, staged.staged)).toBe(true);
+  return staged;
+}
+
+/** A row as the sink writes it, landed at its ingest time. */
+const landed = (tenant: string, eventId: string, occurredAt: Date, ingestedAt: Date, goal = "signup") => ({
+  __ingest_ts: ingestedAt,
+  event_id: eventId,
+  goal,
+  occurred_at: occurredAt,
+  tenant_id: tenant,
+});
+
+const stored = async () =>
+  (await basin.rows(NS, TABLE))
+    .map(
+      (row) =>
+        `${row.tenant_id}:${row.event_id}:${row.goal}:${(row.__ingest_ts as Date).toISOString()}=${(row.occurred_at as Date).toISOString()}`,
+    )
+    .sort();
+
+function operation(metadata: IcebergTableMetadata): unknown {
+  const current = metadata.snapshots?.find((snapshot) => snapshot["snapshot-id"] === metadata["current-snapshot-id"]);
+  return (current as { summary?: { operation?: string } } | undefined)?.summary?.operation;
+}
+
+/** The ingest day of every live data file, as a date. */
+async function ingestDays(): Promise<string[]> {
+  const metadata = basin.metadata(NS, TABLE);
+  const scan = await scanTable(metadata, basin.storage);
+  return liveEntries(scan)
+    .map(({ entry }) => {
+      const day = partitionDay(entry.data_file.partition.__ingest_ts_day) as number;
+      return new Date(day * DAY).toISOString().slice(0, 10);
+    })
+    .sort();
+}
+
+describe("keyOf", () => {
+  it("compares a whole number and a bigint alike, and a moment by its milliseconds", () => {
+    expect(keyOf({ a: 3n, b: new Date(5) }, ["a", "b"])).toBe(keyOf({ a: 3, b: new Date(5) }, ["a", "b"]));
+    expect(keyOf({ a: "x" }, ["a"])).not.toBe(keyOf({ a: "y" }, ["a"]));
+    expect(keyOf({ a: "1" }, ["a"])).toBe(keyOf({ a: 1 }, ["a"]));
+  });
+});
+
+describe("stageBackfill", () => {
+  it("sets each row's __ingest_ts to its own time, so it lands in its own day's partition", async () => {
+    const staged = await backfill(day(NOV_1), [
+      record("acme", "e1", at(NOV_1, 9)),
+      record("acme", "e2", at(NOV_1, 23)),
+    ]);
+    expect(staged?.counts).toEqual({ replacedRows: 0, writtenRows: 2, deletedFiles: 0, rewrittenFiles: 0 });
+    expect(await stored()).toEqual([
+      "acme:e1:signup:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+      "acme:e2:signup:2026-11-01T23:00:00.000Z=2026-11-01T23:00:00.000Z",
+    ]);
+    expect(operation(basin.metadata(NS, TABLE))).toBe("append");
+    await backfill(day(NOV_3), [record("acme", "e3", at(NOV_3, 0))]);
+    expect(await ingestDays()).toEqual(["2026-11-01", "2026-11-03"]);
+  });
+
+  it("replaces the rows of that day carrying a written key, and leaves one copy on a rerun", async () => {
+    await backfill(day(NOV_1), [record("acme", "e1", at(NOV_1, 9)), record("acme", "e2", at(NOV_1, 10))]);
+    const second = await backfill(day(NOV_1), [
+      record("acme", "e1", at(NOV_1, 9), "purchase"),
+      record("acme", "e2", at(NOV_1, 10)),
+    ]);
+    expect(second?.counts).toEqual({ replacedRows: 2, writtenRows: 2, deletedFiles: 1, rewrittenFiles: 0 });
+    expect(await stored()).toEqual([
+      "acme:e1:purchase:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+      "acme:e2:signup:2026-11-01T10:00:00.000Z=2026-11-01T10:00:00.000Z",
+    ]);
+    expect(operation(basin.metadata(NS, TABLE))).toBe("overwrite");
+  });
+
+  it("keeps another tenant's row with the same event id, and rows of that day whose key it does not carry", async () => {
+    await basin.append(NS, TABLE, [
+      landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+      landed("other", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+      landed("acme", "e9", at(NOV_1, 11), at(NOV_1, 11)),
+    ]);
+    const staged = await backfill(day(NOV_1), [record("acme", "e1", at(NOV_1, 9), "purchase")]);
+    expect(staged?.counts).toEqual({ replacedRows: 1, writtenRows: 1, deletedFiles: 0, rewrittenFiles: 1 });
+    expect(await stored()).toEqual([
+      "acme:e1:purchase:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+      "acme:e9:signup:2026-11-01T11:00:00.000Z=2026-11-01T11:00:00.000Z",
+      "other:e1:signup:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+    ]);
+  });
+
+  it("reads no data file outside its day: the live sink's files are never touched", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "live", TODAY, TODAY)]);
+    await backfill(day(NOV_2), [record("acme", "e1", at(NOV_2, 9))]);
+    const read: string[] = [];
+    const storage: IcebergStorage = {
+      ...basin.storage,
+      reader(path, byteLength) {
+        read.push(path);
+        return basin.storage.reader(path, byteLength);
+      },
+    };
+    await backfill(day(NOV_2), [record("acme", "e1", at(NOV_2, 9))], storage);
+    expect(read.filter((path) => path.endsWith(".parquet"))).toHaveLength(1);
+    expect(await stored()).toHaveLength(2);
+  });
+
+  it("appends without a key, reading no data file, so a rerun leaves two copies", async () => {
+    const read: string[] = [];
+    const storage: IcebergStorage = {
+      ...basin.storage,
+      reader(path, byteLength) {
+        read.push(path);
+        return basin.storage.reader(path, byteLength);
+      },
+    };
+    await backfill(day(NOV_3, "append"), [record("acme", "e1", at(NOV_3, 1))], storage);
+    await backfill(day(NOV_3, "append"), [record("acme", "e1", at(NOV_3, 1))], storage);
+    expect(read.filter((path) => path.endsWith(".parquet"))).toEqual([]);
+    expect(await stored()).toHaveLength(2);
+    expect(operation(basin.metadata(NS, TABLE))).toBe("append");
+  });
+
+  it("refuses a row outside its day, before anything is written", async () => {
+    await expect(backfill(day(NOV_1), [record("acme", "e1", at(NOV_2, 1))])).rejects.toMatchObject({
+      kind: "invalid_row",
+    });
+    expect(basin.objects.size).toBe(0);
+  });
+
+  it("refuses a window that is not one UTC day, a column the table lacks, and a table not partitioned by ingest day", async () => {
+    await expect(backfill({ ...day(NOV_1), to: NOV_3 }, [])).rejects.toThrow(/one UTC day/);
+    await expect(backfill({ ...day(NOV_1), key: ["session_id"] }, [])).rejects.toThrow(/no column session_id/);
+    basin.createTable(NS, "derived", [{ name: "occurred_at", type: "timestamp", required: true }], {
+      partitionOn: "occurred_at",
+    });
+    await expect(
+      stageBackfill({
+        metadata: basin.metadata(NS, "derived"),
+        storage: basin.storage,
+        scope: day(NOV_1),
+        records: [],
+      }),
+    ).rejects.toThrow(/not partitioned day\(__ingest_ts\)/);
+  });
+
+  it("on a latest-wins table, keeps a copy already in the day that a read keeps over the given one, and replaces one it does not", async () => {
+    const SESSIONS = "sessions__5e550001";
+    basin.createTable(NS, SESSIONS, [
+      { name: "closed_at", type: "timestamp", required: true },
+      { name: "page_views", type: "long", required: true },
+      { name: "session_id", type: "string", required: true },
+      { name: "started_at", type: "timestamp", required: true },
+      { name: "tenant_id", type: "string", required: true },
+    ]);
+    const scope: BackfillScope = {
+      timeColumn: "started_at",
+      from: NOV_1,
+      to: NOV_2,
+      key: ["tenant_id", "session_id"],
+      order: "closed_at",
+    };
+    const visit = (session: string, closedAt: Date, pageViews: number) => ({
+      tenant_id: "acme",
+      session_id: session,
+      started_at: at(NOV_1, 10).toISOString(),
+      closed_at: closedAt.toISOString(),
+      page_views: pageViews,
+    });
+    await basin.append(NS, SESSIONS, [
+      {
+        __ingest_ts: new Date(at(NOV_1, 10).getTime() + 30 * 60_000),
+        closed_at: new Date(at(NOV_1, 10).getTime() + 30 * 60_000),
+        page_views: 9n,
+        session_id: "s1",
+        started_at: at(NOV_1, 10),
+        tenant_id: "acme",
+      },
+    ]);
+    const write = async (records: readonly Record<string, unknown>[]) => {
+      const staged = await stageBackfill({
+        metadata: basin.metadata(NS, SESSIONS),
+        storage: basin.storage,
+        scope,
+        records,
+        now: () => TODAY,
+      });
+      if (staged !== undefined) expect(await basin.commit(NS, SESSIONS, staged.staged)).toBe(true);
+      return staged;
+    };
+    const views = async () =>
+      (await basin.rows(NS, SESSIONS)).map((row) => `${row.session_id}:${Number(row.page_views)}`).sort();
+
+    const older = await write([
+      visit("s1", new Date(at(NOV_1, 10).getTime() + 5 * 60_000), 2),
+      visit("s2", at(NOV_1, 11), 4),
+    ]);
+    expect(older?.counts).toEqual({ replacedRows: 0, writtenRows: 1, deletedFiles: 0, rewrittenFiles: 0 });
+    expect(await views()).toEqual(["s1:9", "s2:4"]);
+
+    expect(await write([visit("s1", new Date(at(NOV_1, 10).getTime() + 5 * 60_000), 2)])).toBeUndefined();
+    expect(await views()).toEqual(["s1:9", "s2:4"]);
+
+    const newer = await write([visit("s1", at(NOV_1, 12), 11)]);
+    expect(newer?.counts).toMatchObject({ replacedRows: 1, writtenRows: 1 });
+    expect(await views()).toEqual(["s1:11", "s2:4"]);
+
+    const rerun = await write([visit("s1", at(NOV_1, 12), 11)]);
+    expect(rerun?.counts).toMatchObject({ replacedRows: 1, writtenRows: 1 });
+    expect(await views()).toEqual(["s1:11", "s2:4"]);
+  });
+
+  it("stages nothing for no rows", async () => {
+    expect(await backfill(day(NOV_1), [])).toBeUndefined();
+  });
+
+  it("asserts the snapshot it read, so a sink commit racing it is refused", async () => {
+    const staged = await stageBackfill({
+      metadata: basin.metadata(NS, TABLE),
+      storage: basin.storage,
+      scope: day(NOV_1),
+      records: [record("acme", "e1", at(NOV_1, 9))],
+    });
+    await basin.append(NS, TABLE, [landed("acme", "live", TODAY, TODAY)]);
+    expect(await basin.commit(NS, TABLE, staged?.staged as NonNullable<typeof staged>["staged"])).toBe(false);
+  });
+});

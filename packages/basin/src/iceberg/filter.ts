@@ -68,3 +68,20 @@ export function inScope(row: Readonly<Record<string, unknown>>, scope: ReplaceSc
   const time = at.getTime();
   return time >= scope.from.getTime() && time < scope.to.getTime() && rowMatches(row, { equals: scope.equals });
 }
+
+/**
+ * One UTC day of a backfill: rows go into `[from, to)` of `__ingest_ts`, each at its own time in `timeColumn`.
+ * With `key`, a written row replaces every row of that day carrying its key. Without one, rows are appended.
+ */
+export interface BackfillScope {
+  readonly timeColumn: string;
+  readonly from: Date;
+  readonly to: Date;
+  /** The columns one row is named by, the tenant leading on a table with one. Absent for an append. */
+  readonly key: readonly string[] | undefined;
+  /**
+   * On a latest-wins table, the column a read keeps the highest of per key, `__ingest_ts` breaking a tie. A row
+   * already in the day that a read keeps over a given one stays, and the given one is not written.
+   */
+  readonly order?: string;
+}

@@ -85,6 +85,11 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+/** Whether two stream schemas are the same columns, types and requiredness, whatever order their keys are in. */
+export function sameFields(a: readonly StreamField[], b: readonly StreamField[]): boolean {
+  return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+}
+
 /**
  * The hash that names a version: SHA-256 of the stream schema, every key sorted.
  *

@@ -64,7 +64,7 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const QUERY_PATH = /^\/api\/v1\/accounts\/[^/]+\/basin-sql\/query\/([^/]+)$/;
 const INGEST_PATH = /^\/ingest\/([0-9a-f]{32})$/;
 const VERSIONS_PATH = /^\/versions\/([^/]+)$/;
-const BUCKET_PATH = /^\/buckets\/([^/]+)\/(replace-window|delete-rows)$/;
+const BUCKET_PATH = /^\/buckets\/([^/]+)\/(replace-window|backfill-day|delete-rows)$/;
 
 const Scalar = z.union([z.string(), z.number(), z.boolean()]).describe("A value a column is matched against.");
 
@@ -118,6 +118,26 @@ const ReplaceWindowBody = z
     records: z.array(z.record(z.string(), z.unknown()).describe("One encoded row.")).describe("The window's rows."),
   })
   .describe("One window write.");
+
+const BackfillDayBody = z
+  .object({
+    namespace: z.string().min(1).describe("The table's namespace."),
+    table: z.string().min(1).describe("The version's physical table."),
+    scope: z
+      .object({
+        timeColumn: z.string().min(1).describe("The column the day bounds."),
+        from: Isodate,
+        to: Isodate,
+        key: z
+          .array(z.string().min(1).describe("A column."))
+          .optional()
+          .describe("The columns one row is named by. Absent for an append."),
+        order: z.string().min(1).optional().describe("On a latest-wins table, the column a read keeps the highest of."),
+      })
+      .describe("The day written."),
+    records: z.array(z.record(z.string(), z.unknown()).describe("One encoded row.")).describe("The day's rows."),
+  })
+  .describe("One backfilled day.");
 
 const DeleteRowsBody = z
   .object({
@@ -188,8 +208,9 @@ function json(text: string): unknown {
  * - `POST /ingest/{streamId}`, standing in for each live stream's endpoint and binding;
  * - `GET /versions/{bucket}`, the version manifest the runtime unions reads over;
  * - `POST /sync`, which syncs local tables from the specs a process that loaded the definitions sends;
- * - `POST /buckets/{bucket}/replace-window` and `/delete-rows`, the writer `materialize()` and the deleter a delete
- *   run through, so a CLI run reaches the files the session holds open;
+ * - `POST /buckets/{bucket}/replace-window`, `/backfill-day` and `/delete-rows`, the writer `materialize()` and
+ *   `backfill()` run through and the deleter a delete runs through, so a CLI run reaches the files the session holds
+ *   open;
  * - `POST /reset`, which empties every table.
  *
  * Every request carries the session's bearer token, so nothing else on the machine reads or writes it. Every Worker
@@ -210,6 +231,7 @@ export async function startLocalLakehouses(options: LocalLakehouseOptions): Prom
       accountId: LOCAL_ACCOUNT_ID,
       bucket: localLakehouseBucket(lakehouse),
       token,
+      backfillMakesTables: true,
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     emulators.set(lakehouse, started);
@@ -300,6 +322,18 @@ export async function startLocalLakehouses(options: LocalLakehouseOptions): Prom
         const body = ReplaceWindowBody.parse(json(text));
         const scope = { ...body.scope, from: new Date(body.scope.from), to: new Date(body.scope.to) };
         succeed(response, await emulator.writer.replaceWindow(body.namespace, body.table, scope, body.records));
+        return;
+      }
+      if (operation === "backfill-day") {
+        const body = BackfillDayBody.parse(json(text));
+        const scope = {
+          timeColumn: body.scope.timeColumn,
+          from: new Date(body.scope.from),
+          to: new Date(body.scope.to),
+          key: body.scope.key,
+          ...(body.scope.order === undefined ? {} : { order: body.scope.order }),
+        };
+        succeed(response, await emulator.writer.backfillDay(body.namespace, body.table, scope, body.records));
         return;
       }
       const body = DeleteRowsBody.parse(json(text));

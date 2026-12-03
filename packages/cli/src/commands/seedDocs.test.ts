@@ -348,3 +348,22 @@ describe("docs/commands/seed.md — Resetting data", () => {
     expect(transcript(REDO_BLOCKS, "Resetting data", 2, "$ pithy seed --env staging --redo --dry-run")).toBe(rendered);
   });
 });
+
+/**
+ * `docs/SEED.md` says what to do when a backfill into a freshly synced environment is refused for want of a table.
+ * Rerunning the seed is that answer only for a group that posts a recent row first: a group made only of rows older
+ * than `maxLateness` posts nothing live, so its rerun is refused the same way every time, which
+ * `@pithy-sh/lakehouse`'s `seed/write.test.ts` holds. The page has to name the step that makes the table first.
+ */
+describe("docs/SEED.md — a backfill refused for want of a table", () => {
+  const seedGuide = readFileSync(join(REPO_ROOT, "docs", "SEED.md"), "utf8");
+
+  test("never promises that a rerun alone makes the table", () => {
+    expect(seedGuide).not.toContain("run the seed again once they have landed");
+  });
+
+  test("names the recent row, or the app's own traffic, that a group of only old rows needs first", () => {
+    expect(seedGuide).toContain("A group whose every row is older than that posts nothing live");
+    expect(seedGuide).toContain("add one recent row to the group, or let the app's own traffic reach the table");
+  });
+});

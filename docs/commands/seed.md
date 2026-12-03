@@ -58,7 +58,7 @@ On a feature, a prepared set that asks for a secret is refused, as on `staging` 
 
 ### Idempotency
 
-Every `pithy seed` run is safe to repeat. D1 rows insert with `INSERT OR IGNORE`; KV entries `put` by key; a `once` media asset uploads on its first run only and skips on every run after. Re-running `pithy seed` against an environment that already has the fixtures loaded writes nothing new and changes nothing existing. Lakehouse rows are the exception: a lakehouse table is append-only, so a re-run writes them again.
+Every `pithy seed` run is safe to repeat. D1 rows insert with `INSERT OR IGNORE`; KV entries `put` by key; a `once` media asset uploads on its first run only and skips on every run after. Re-running `pithy seed` against an environment that already has the fixtures loaded writes nothing new and changes nothing existing. Lakehouse rows are the exception, and depend on the table and on their age. A row older than now less the table's `maxLateness` is backfilled into its own day, and on a table with a `latestWins` or `dedupe` key that replaces the day's copy, so a re-run leaves one; on a table with neither key the backfill appends, so a re-run writes old rows again. Newer rows go to the stream, so a re-run writes those again too. [`docs/SEED.md`](../SEED.md) has the rest.
 
 **In `dev`, lakehouse rows go to the local lakehouse.** When `.dev-state.json` names a running `pithy dev`, seed posts them to its local service. Otherwise it opens the store under `.wrangler/state/v3/basin/` itself, syncs the lakehouse, writes the rows and closes it, so it never contends with a session for the DuckDB file. Neither reaches an account, and neither needs `pithy lakehouse sync`.
 
@@ -171,7 +171,8 @@ $ pithy seed --env dev --dry-run --json
 | `workers[].sets[].kv[].written` | integer, optional | A real run only: the entries put. An existing key is left alone, so a re-run reports `0`. Absent on a dry run. |
 | `workers[].sets[].r2[].written` | boolean, optional | A real run only: whether the object was put. An existing key is left alone, so a re-run reports `false`. Absent on a dry run. |
 | `workers[].sets[].lakehouse` | object[], optional | Present only for a set that declares lakehouse rows: one entry per table, with `lakehouse`, `table` and the `rows` the fixture carries. |
-| `workers[].sets[].lakehouse[].written` | integer, optional | A real run only: the rows the stream accepted. A lakehouse table is append-only, so a re-run writes them again. Absent on a dry run. |
+| `workers[].sets[].lakehouse[].written` | integer, optional | A real run only: the rows written, those the stream accepted and those backfilled into their own days. Absent on a dry run. |
+| `workers[].sets[].lakehouse[].backfilled` | integer, optional | A real run only: of those, the rows older than now less the table's `maxLateness`, backfilled into their own days. On a keyed table a re-run replaces them, so it leaves one copy. Absent on a dry run and on a skipped table. |
 | `workers[].sets[].lakehouse[].skipped` | `"not_synced"`, optional | A real run only: the environment has no synced version of the table, so nothing was written. Run `pithy lakehouse sync --env <env>` first. In `dev` the local lakehouse is synced as it is written, so this is never set there. |
 | `workers[].skippedByEnv` | string[] | The sets the registry carries that this environment disallows — surfaced, never silently dropped. |
 | `workers[].shared` | string[] | The sets an earlier Worker in the fan-out already wrote to the same store. Two Workers sharing a binding share one store, so the fixture runs once and the second says so rather than double-counting. |

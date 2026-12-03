@@ -1331,6 +1331,49 @@ export const COMMANDS = {
     },
     "groups": []
   },
+  "lakehouse backfill": {
+    "positionals": [
+      {
+        "name": "table",
+        "required": true,
+        "variadic": false
+      }
+    ],
+    "flags": {
+      "--file": {
+        "type": "string",
+        "required": true,
+        "repeatable": false
+      },
+      "--env": {
+        "type": "string",
+        "required": false,
+        "repeatable": false,
+        "default": "dev"
+      },
+      "--lakehouse": {
+        "type": "string",
+        "required": false,
+        "repeatable": false
+      },
+      "--append": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
+      "--dry-run": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      },
+      "--json": {
+        "type": "boolean",
+        "required": false,
+        "repeatable": false
+      }
+    },
+    "groups": []
+  },
   "lakehouse delete": {
     "positionals": [
       {

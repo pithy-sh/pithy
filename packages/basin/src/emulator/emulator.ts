@@ -34,6 +34,12 @@ export interface EmulatorOptions extends StateLocation {
   readonly port?: number;
   /** The clock each row's `__ingest_ts` is read from. */
   readonly now?: () => Date;
+  /**
+   * Whether a backfill into a live version with no table yet makes the table, as a sink that had already landed rows
+   * would have. Default `false`: as on Basin, a live version's table appears with its first ingested rows, and a
+   * backfill before then is a `not_found`.
+   */
+  readonly backfillMakesTables?: boolean;
 }
 
 /** Everything a SQL client needs to reach the emulator, as `createBasin({ sql })` takes it. Plain JSON. */
@@ -71,8 +77,9 @@ export interface BasinEmulator {
    */
   readonly deleter: RowDeleter;
   /**
-   * Writes derived tables, as `createCatalogWriter` writes them on Basin: pass it to
-   * `createBasin({ writer })` and `materialize()` replaces a window's rows here in one transaction.
+   * Writes as `createCatalogWriter` writes on Basin: pass it to `createBasin({ writer })`. `materialize()`
+   * replaces a window's rows here in one transaction, and `backfill()` writes each day in one, storing each
+   * row's `__ingest_ts` as its own time.
    */
   readonly writer: TableWriter;
   /** A Kysely instance over the same tables, compiled by `kysely-duckdb`, with `kysely-basin`'s guards. */
@@ -149,6 +156,17 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   let closed = false;
 
+  const versionTable = (namespace: string, table: string) => {
+    const version = Object.values(manifest.tables)
+      .filter((entry) => entry.namespace === namespace)
+      .flatMap((entry) => entry.versions)
+      .find((candidate) => candidate.tableName === table);
+    if (version === undefined) {
+      throw new BasinError("not_found", `iceberg table not found "${namespace}.${table}"`, { status: 404 });
+    }
+    return { namespace, table, fields: version.fields };
+  };
+
   return {
     origin,
     path,
@@ -201,19 +219,13 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
     },
     writer: {
       async replaceWindow(namespace, table, scope, records) {
-        const version = Object.values(manifest.tables)
-          .filter((entry) => entry.namespace === namespace)
-          .flatMap((entry) => entry.versions)
-          .find((candidate) => candidate.tableName === table);
-        if (version === undefined) {
-          throw new BasinError("not_found", `iceberg table not found "${namespace}.${table}"`, { status: 404 });
-        }
-        const { replaced, written } = await store.replaceWindow(
-          { namespace, table, fields: version.fields },
-          scope,
-          records,
-          now(),
-        );
+        const { replaced, written } = await store.replaceWindow(versionTable(namespace, table), scope, records, now());
+        return { replacedRows: replaced, writtenRows: written, attempts: replaced + written > 0 ? 1 : 0 };
+      },
+      async backfillDay(namespace, table, scope, records) {
+        const target = versionTable(namespace, table);
+        if (options.backfillMakesTables === true) await store.createTable(target);
+        const { replaced, written } = await store.backfillDay(target, scope, records);
         return { replacedRows: replaced, writtenRows: written, attempts: replaced + written > 0 ? 1 : 0 };
       },
     },

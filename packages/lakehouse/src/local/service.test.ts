@@ -211,6 +211,34 @@ describe("startLocalLakehouses", () => {
     expect(await acmeViews(fresh)).toEqual([]);
   });
 
+  test("backfills another process's history into its own days, into a version no row has reached yet", async () => {
+    const { service } = await started();
+    const target = await localServiceClient({ origin: service.origin, token: service.token }).target(analytics);
+    const OCT_20 = new Date("2026-10-20T00:00:00.000Z");
+    const old = (sessionId: string, hours: number) => ({
+      ...view("acme", sessionId),
+      occurredAt: new Date(OCT_20.getTime() + hours * 3_600_000),
+    });
+    const result = await target.basin.backfill("pageViews", [old("h1", 9), old("h2", 33)], { append: true });
+    expect(result.days.map((day) => [day.day, day.rows])).toEqual([
+      ["2026-10-20", 1],
+      ["2026-10-21", 1],
+    ]);
+    const surface = createLakehouse(workerEnv(service, []), analytics, {
+      lock: { format: 1, environments: {} },
+      token: neverToken,
+      now,
+    });
+    const dayOne = await surface.pageViews
+      .query()
+      .select(["sessionId"])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", OCT_20)
+      .where("occurredAt", "<", new Date(OCT_20.getTime() + 86_400_000))
+      .execute();
+    expect(dayOne).toEqual([{ sessionId: "h1" }]);
+  });
+
   test("syncs another process's definitions, and sends a local Basin failure back as the BasinError it was", async () => {
     const { service } = await started();
     const client = localServiceClient({ origin: service.origin, token: service.token });

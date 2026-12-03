@@ -274,6 +274,81 @@ describe("README examples", () => {
     ]);
   });
 
+  it("K: backfilling history into its own days, one past day read bounded on its time field, a rerun leaving one copy", async () => {
+    const catalog = memoryBasin();
+    catalog.createTable("analytics", "conversions__c0de0002", [
+      { name: "event_id", type: "string", required: true },
+      { name: "goal", type: "string", required: true },
+      { name: "occurred_at", type: "timestamp", required: true },
+      { name: "revenue", type: "double" },
+      { name: "session_id", type: "string", required: true },
+      { name: "tenant_id", type: "string", required: true },
+    ]);
+    const now = new Date("2026-12-02T12:00:00.000Z");
+    await catalog.append("analytics", "conversions__c0de0002", [
+      {
+        __ingest_ts: now,
+        event_id: "live",
+        goal: "signup",
+        occurred_at: now,
+        revenue: null,
+        session_id: "s0",
+        tenant_id: "acme",
+      },
+    ]);
+    const conversion = (eventId: string, occurredAt: string) => ({
+      eventId,
+      tenantId: "acme",
+      sessionId: "s1",
+      goal: "signup",
+      revenue: null,
+      occurredAt: new Date(occurredAt),
+    });
+    const history = [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+      conversion("e2", "2026-11-02T14:00:00.000Z"),
+      conversion("e3", "2026-11-02T23:30:00.000Z"),
+      conversion("e4", "2026-11-03T08:00:00.000Z"),
+    ];
+    const writer = createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "write-token",
+      fetch: catalog.fetch,
+    });
+    const backfiller = createBasin({
+      tables: [conversions],
+      versions: manifest,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "read-token" },
+      writer,
+      now: () => now,
+    });
+
+    const { days } = await backfiller.backfill("conversions", history);
+    expect(days.map(({ day, rows }) => ({ day, rows }))).toEqual([
+      { day: "2026-11-01", rows: 1 },
+      { day: "2026-11-02", rows: 2 },
+      { day: "2026-11-03", rows: 1 },
+    ]);
+    await backfiller.backfill("conversions", history);
+
+    const stored = await catalog.rows("analytics", "conversions__c0de0002");
+    expect(stored).toHaveLength(history.length + 1);
+    const engine = sqliteBasin(manifest, () => new DatabaseSync(":memory:"));
+    engine.land("conversions__c0de0002", stored);
+    const basin = createBasin({ tables: [conversions], versions: manifest, sql: engine.client });
+    const day = await basin.db
+      .selectFrom("conversions")
+      .select("eventId")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", new Date("2026-11-02T00:00:00.000Z"))
+      .where("occurredAt", "<", new Date("2026-11-03T00:00:00.000Z"))
+      .orderBy("eventId")
+      .execute();
+    expect(day.map((row) => row.eventId)).toEqual(["e2", "e3"]);
+    expect(engine.queries.at(-1)).toContain(`"__ingest_ts" < TIMESTAMP '2026-11-03T01:00:00.000Z'`);
+  });
+
   it("J: a cron job closes quiet sessions for every tenant in one time-bounded query, refused without the opt-in or a time bound", async () => {
     const timestamp = { type: { name: "timestamp", time_unit: "microsecond", time_zone: null }, nullable: false };
     const sqlFetch = fakeFetch({

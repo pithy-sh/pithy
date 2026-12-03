@@ -58,6 +58,7 @@ describe("--dry-run, across the tree", () => {
       "add",
       "deploy",
       "feature prune",
+      "lakehouse backfill",
       "lakehouse delete",
       "migrate",
       "payments reconcile",
