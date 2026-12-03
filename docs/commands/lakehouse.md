@@ -2,25 +2,41 @@
 
 _The site renders this for readers: [pithy.sh/docs/cli/commands/lakehouse](https://pithy.sh/docs/cli/commands/lakehouse). This page is the specification it renders, so it stays here._
 
-Build each lakehouse table's stream, sink and pipeline on Cloudflare Basin, write the stream bindings and the lockfile, and tear the write paths down again.
+Build each lakehouse table's stream, sink and pipeline on Cloudflare Basin, write the stream bindings and the lockfile, and tear the write paths down again. Run a materialization the lakehouse declares, and purge, expire or erase rows, against the local store in `dev` and against Basin everywhere else.
 
 ## Synopsis
 
 ```
 pithy lakehouse sync [--env <environment>] [--keep-superseded] [--json]
 pithy lakehouse teardown [--env <environment>] [--confirm-reset <phrase>] [--json]
+pithy lakehouse materialize <name> [--params <json>] [--lakehouse <name>] [--env <environment>] [--json]
+pithy lakehouse delete purge --table <table> --tenant <tenant> [delete flags]
+pithy lakehouse delete expire --table <table> --before <date> [--tenant <tenant>] [delete flags]
+pithy lakehouse delete erase --table <table> --where <json> [--tenant <tenant>] [delete flags]
+
+delete flags: [--lakehouse <name>] [--env <environment>] [--dry-run] [--confirm-delete] [--json]
 ```
 
-**Both subcommands need a Cloudflare account, `--env dev` included.** A lakehouse is a real Basin bucket in your account in every environment. A session from `pithy cloudflare connect` made after the project composed lakehouse carries the Basin scopes these calls need; one made before does not, so connect again. CI runs on `ci-system`, which lakehouse extends with Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write.
+**`dev` is local.** In `dev` a lakehouse runs on DuckDB in the project's local wrangler state, under `.wrangler/state/v3/basin/`, one file per lakehouse beside the local D1. `sync --env dev` syncs those local tables, `materialize` and `delete` run against them, and none of them reaches an account or writes `lakehouse.lock.json`, which holds real environments only. `teardown --env dev` is the exception: it still acts on Basin, removing whatever `dev` write paths the lockfile records there. While `pithy dev` runs it holds the DuckDB files open, so each of these commands goes through its local lakehouse service, found through `.dev-state.json`; with no session running, the command opens the store itself and closes it when done. The DuckDB packages must be installed: `pithy add lakehouse` writes `@duckdb/node-api` and `kysely-duckdb` as root `devDependencies`, and a run without them is refused with the install command.
+
+**Every other environment needs a Cloudflare account.** A lakehouse is a real Basin bucket in your account. A session from `pithy cloudflare connect` made after the project composed lakehouse carries the Basin scopes these calls need; one made before does not, so connect again. CI runs on `ci-system`, which lakehouse extends with Basin SQL Read, Basin Catalog Write, Pipelines Write, Pipelines Send and R2 Write. `materialize` and `delete` run with the CLI's credential, your session or `ci-system` in CI, never the runtime token, which stays R2 Read.
 
 ## Flags
 
 | Flag | Applies to | Default | Purpose |
 |---|---|---|---|
-| `--env <environment>` | both | `dev` | The environment to act on: `dev`, `staging`, `prod`, or a custom one |
+| `--env <environment>` | all | `dev` | The environment to act on: `dev`, `staging`, `prod`, or a custom one |
 | `--keep-superseded` | `sync` | `false` | Keep a superseded version's stream, sink and pipeline while deployed Workers still write to it. Sync again after the deploy to retire them |
 | `--confirm-reset <phrase>` | `teardown` | — | Unlock a non-`dev` teardown non-interactively. The exact, environment-named phrase: `yes, i really want to reset <env>` |
-| `--json` | both | `false` | One line of machine-readable output |
+| `--params <json>` | `materialize` | `{}` | The run's parameters, a JSON object its Zod object takes. A field the object takes as a date is read from an ISO string |
+| `--lakehouse <name>` | `materialize`, `delete` | the only one | The lakehouse, as `defineLakehouse` names it. Needed only when the project composes more than one |
+| `--table <table>` | `delete` | — | The table, as `defineTable` names it |
+| `--tenant <tenant>` | `delete` | — | The tenant, as the table's `tenantField` holds it. Required for `purge`; scopes `expire` and `erase` to one tenant |
+| `--before <date>` | `delete expire` | — | An ISO-8601 date. Every row ingested on a UTC day before its day goes |
+| `--where <json>` | `delete erase` | — | A JSON object of fields to match, such as `{"userId":"u_123"}` |
+| `--dry-run` | `delete` | `false` | Count what the delete would remove, version by version, and delete nothing |
+| `--confirm-delete` | `delete` | `false` | Confirm a real delete without being asked. Required under `--json` |
+| `--json` | all | `false` | One line of machine-readable output |
 
 ## What `sync` does
 
@@ -38,17 +54,35 @@ For every lakehouse any Worker composes, once, however many Workers compose it:
 
 A Worker composing two lakehouses gets one bucket, one set of bindings and one `c.var.lakehouse.<name>` per lakehouse. Two Workers naming one lakehouse share it, so they must declare the same tables; a lakehouse declared differently by two Workers is refused before anything is created.
 
+### `sync --env dev`
+
+Syncs each lakehouse's local tables into `.wrangler/state/v3/basin/`, with the same versioning rules as Basin: a changed Zod object mints a version, and the superseded one keeps its table, so local reads union both. It writes no lockfile and no binding: a Worker under `pithy dev` reads its versions from the local service. `pithy dev` syncs on start and runs this after every save to a composing Worker's `src/` or `pithy.config.ts`, so it is rarely typed by hand.
+
 ## What `teardown` does
 
 Deletes every lakehouse's live streams, sinks and pipelines in the environment, each sink's token and the maintenance token, removes the environment's entries from the lockfile, and removes the stream bindings from each Worker's stanza. **The bucket and its tables stay.** R2 refuses to delete a bucket that holds objects, and the rows are yours to delete. Running it again deletes nothing more.
 
 It is gated like `pithy seed --redo` ([`docs/CLI.md`](../CLI.md) §8.5): `dev` is free; any other environment needs the exact phrase, and a headless run without `--confirm-reset` is refused `core/person_required`, exit 5.
 
+## What `materialize` does
+
+Runs one materialization a lakehouse declares on `defineLakehouse({ materializations })`, by name: its query for the window its parameters name, then the rows written into its derived table, replacing what that window held, in one commit. A rerun of a window leaves one result. `--params` is validated by the materialization's Zod object before any store is opened or query sent: refused parameters exit 2 having run no query and written nothing. In `dev` the rows go into the local store; elsewhere the query runs on Basin SQL and the write commits through Basin Catalog, both with the CLI's credential. The derived table is created by `sync`, since it is one of the lakehouse's tables. A scheduler runs the same code by name.
+
+## What `delete` does
+
+Runs one of `@pithy-sh/basin`'s deletes on a table, in every version it has, retired ones included:
+
+- **`purge`** deletes every row of one tenant. The table needs a `tenantField`.
+- **`expire`** deletes every row ingested on a UTC day before `--before`'s day, as whole files. With `--tenant`, only that tenant's rows in those days. A derived table is refused: clear a window by materializing it, or erase by field.
+- **`erase`** deletes every row whose fields equal `--where`, such as one person's id. With `--tenant`, only within that tenant.
+
+`--dry-run` counts what each version would lose, with one read-only query apiece, and deletes nothing. A real run needs `--confirm-delete` or a person's yes at the prompt. Without either it is refused `core/person_required`, exit 5, before anything is read, as `teardown` without its phrase is; under `--json` the flag is required. On Basin a delete commits copy-on-write through Basin Catalog: Basin SQL stops returning the rows at once, and the files holding them stay in R2 until snapshot expiration removes them. In `dev` the rows go at once.
+
 ## `--json`
 
 ```
 $ pithy lakehouse sync --env staging --json
-{"command":"lakehouse sync","schemaVersion":1,"env":"staging","lockfile":"lakehouse.lock.json","lakehouses":[{"lakehouse":"analytics","bucket":"shop-staging-lakehouse-analytics","bucketCreated":true,"catalogEnabled":true,"actions":[{"table":"pageViews","action":"create-stream","name":"shop_staging_analytics_analytics_page_views__3f1c2a9d_stream"},…],"tables":[{"table":"pageViews","binding":"LAKEHOUSE_ANALYTICS_PAGE_VIEWS","stream":"…","tableName":"page_views__3f1c2a9d"}],"workers":["api"]}]}
+{"command":"lakehouse sync","schemaVersion":2,"env":"staging","lockfile":"lakehouse.lock.json","lakehouses":[{"lakehouse":"analytics","bucket":"shop-staging-lakehouse-analytics","bucketCreated":true,"catalogEnabled":true,"actions":[{"table":"pageViews","action":"create-stream","name":"shop_staging_analytics_analytics_page_views__3f1c2a9d_stream"},…],"tables":[{"table":"pageViews","binding":"LAKEHOUSE_ANALYTICS_PAGE_VIEWS","stream":"…","tableName":"page_views__3f1c2a9d"}],"workers":["api"]}]}
 ```
 
 | key | type | meaning |
@@ -56,7 +90,7 @@ $ pithy lakehouse sync --env staging --json
 | `command` | `"lakehouse sync"` | The subcommand that produced the line |
 | `schemaVersion` | integer | The version of this payload's shape. Bumped only when a key is removed or retyped; `pithy schema` publishes the current one. |
 | `env` | `string` | The environment synced |
-| `lockfile` | `string` | The lockfile written, relative to the project root |
+| `lockfile` | `string \| null` | The lockfile written, relative to the project root. `null` under `--env dev` |
 | `lakehouses` | `object[]` | One entry per lakehouse the project composes |
 | `lakehouses[].lakehouse` | `string` | The lakehouse's name |
 | `lakehouses[].bucket` | `string` | Its bucket |
@@ -66,7 +100,41 @@ $ pithy lakehouse sync --env staging --json
 | `lakehouses[].tables[]` | `object` | Each table's write path: `table`, the `binding` written, the `stream` it names, and the newest `tableName` |
 | `lakehouses[].workers` | `string[]` | The Workers whose `wrangler.jsonc` received the bindings |
 
+Under `--env dev`, `schemaVersion` is 2, `lockfile` is `null`, `lakehouses` is empty, and `local` lists each lakehouse's local tables: `lakehouse`, its local `bucket`, and per table its newest `tableName` and whether this run `minted` it.
+
 `teardown --json` prints `{"command":"lakehouse teardown","schemaVersion":1,"env":…,"lakehouses":[{"lakehouse":…,"bucket":…,"deleted":[…]}]}`, where `deleted` lists the stream, sink and pipeline ids removed and `bucket` is `null` for a lakehouse never synced there.
+
+`materialize --json` prints one line:
+
+```
+$ pithy lakehouse materialize dailyPageRollup --params '{"tenantId":"acme","from":"2026-11-01","to":"2026-11-02"}' --env staging --json
+{"command":"lakehouse materialize","schemaVersion":1,"env":"staging","lakehouse":"analytics","materialization":"dailyPageRollup","into":"pageViewsDaily","rowsWritten":42,"rowsReplaced":42,"bytesScanned":183204,"durationMs":2140}
+```
+
+| key | type | meaning |
+|---|---|---|
+| `env` | `string` | The environment it ran in |
+| `lakehouse`, `materialization`, `into` | `string` | The lakehouse, the materialization and its derived table |
+| `rowsWritten` | integer | Rows written into the window |
+| `rowsReplaced` | integer | Rows the window held before, now replaced |
+| `bytesScanned` | number | What the query scanned, which Basin SQL bills on. 0 locally |
+| `durationMs` | number | The query, the write and the commit |
+
+`delete --json` prints one line, whichever delete it ran. A delete missing the flag it needs, `--tenant` for `purge`, `--before` for `expire` or `--where` for `erase`, is refused exit 2 before anything is read.
+
+```
+$ pithy lakehouse delete purge --table pageViews --tenant acme --env staging --dry-run --json
+{"command":"lakehouse delete","schemaVersion":1,"operation":"purge","env":"staging","lakehouse":"analytics","table":"pageViews","dryRun":true,"deletedRows":1204,"versions":[{"tableName":"page_views__3f1c2a9d","deletedRows":1204,"deletedFiles":0,"rewrittenFiles":0,"attempts":0}],"plan":{"files":[],"resources":[],"migrations":[],"secrets":[],"data":[],"notes":["…"]}}
+```
+
+| key | type | meaning |
+|---|---|---|
+| `operation` | `"purge" \| "expire" \| "erase"` | The delete run |
+| `lakehouse`, `table` | `string` | Where it ran |
+| `dryRun` | `boolean` | Whether this was `--dry-run`. Nothing was deleted when it is `true` |
+| `deletedRows` | integer | Rows deleted, or under `--dry-run` the rows that would be |
+| `versions[]` | `object` | Each version: `tableName`, `deletedRows`, `deletedFiles` and `rewrittenFiles` (0 locally and under `--dry-run`), `attempts`, and `skipped` (`no-table`, `no-column`, `column-type`) when none of its rows can match |
+| `plan` | `object` | Under `--dry-run` only, the shared plan ([`docs/CLI.md`](../CLI.md) §1.2). Its lists are empty; the counts are `deletedRows` and `versions` |
 
 ## Errors
 
@@ -74,6 +142,8 @@ $ pithy lakehouse sync --env staging --json
 |---|---|---|
 | `core/precondition_failed` | 3 | No Worker composes a lakehouse. Run `pithy add lakehouse` and declare one with `defineLakehouse()` |
 | `validation/invalid_input` | 2 | Two Workers declare one lakehouse with different tables |
-| `lakehouse/invalid_config` | 1 | A lockfile that does not parse, or a table that moved namespace |
+| `lakehouse/invalid_config` | 1 | A lockfile that does not parse, a table that moved namespace, a materialization or table the lakehouse does not declare, or a delete the table cannot take, such as a `purge` of a table with no `tenantField` |
 | `core/upstream_failed` | 4 | Basin refused or failed a call. The `fix` line names the sign-in when the session lacks the Basin scopes |
-| `core/person_required` | 5 | `teardown` of a non-`dev` environment without the confirm phrase |
+| `core/person_required` | 5 | `teardown` of a non-`dev` environment without the confirm phrase, or a `delete` without `--confirm-delete` or a yes |
+| `core/precondition_failed` | 3 | A `materialize` or `delete` in an environment `sync` has not reached, or a local lakehouse without the DuckDB packages, naming the install command |
+| `validation/invalid_input` | 2 | `--params` that is not JSON or that its Zod object refuses, a `--before` that is not a date, a `--where` that is not an object, a `--lakehouse` no Worker composes, or several lakehouses and no `--lakehouse` |

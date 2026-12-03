@@ -113,6 +113,12 @@ import {
 import { checkHostBindings, describeHostBinding, type HostBindingsCheck } from "../doctor/hostBindings";
 import { checkLocalDelivery, describeLocalDelivery, type LocalDeliveryCheck } from "../doctor/localDelivery";
 import {
+  checkLocalLakehouse,
+  describeLocalLakehouse,
+  LOCAL_LAKEHOUSE_ACTION,
+  type LocalLakehouseCheck,
+} from "../doctor/localLakehouse";
+import {
   checkPaymentsAllowances,
   describePaymentsAllowances,
   namesUnrestricted,
@@ -442,6 +448,11 @@ export interface DoctorReport {
    * finding prints in both forms and never fails the exit.
    */
   expoReact: ExpoReactCheck | null;
+  /**
+   * Whether the DuckDB packages `pithy dev` runs a composed lakehouse on are installed. `null` outside a project, and
+   * `could-not-check` when the check threw. A finding prints in both forms and never fails the exit.
+   */
+  localLakehouse: LocalLakehouseCheck | null;
   /**
    * Whether the project root declares a capability as a runtime dependency beside a Worker that declares it. `null`
    * outside a project, and `could-not-check` when the check threw. A finding prints in both forms and never fails
@@ -965,6 +976,8 @@ export interface DoctorReportOptions {
   checkRootImports?: (projectDir: string) => Promise<RootImportsCheck>;
   /** Expo React seam; defaults to {@link checkExpoReact}. Reads files only. */
   checkExpoReact?: (projectDir: string) => Promise<ExpoReactCheck>;
+  /** Local lakehouse seam; defaults to {@link checkLocalLakehouse}. Reads files and each Worker's config. */
+  checkLocalLakehouse?: (projectDir: string) => Promise<LocalLakehouseCheck>;
   /** Duplicate-capability seam; defaults to {@link checkDuplicateCapabilities}. Reads files only. */
   checkDuplicateCapabilities?: (projectDir: string) => Promise<DuplicateCapabilitiesCheck>;
   /** Var-stanza seam; defaults to {@link checkVarStanzas}. Reads files, and each Worker's `pithy.config.ts`. */
@@ -1186,6 +1199,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
   const probeTestBindings = options.checkTestBindings ?? checkTestBindings;
   const probeRootImports = options.checkRootImports ?? checkRootImports;
   const probeExpoReact = options.checkExpoReact ?? checkExpoReact;
+  const probeLocalLakehouse = options.checkLocalLakehouse ?? ((projectDir: string) => checkLocalLakehouse(projectDir));
   const probeDuplicateCapabilities = options.checkDuplicateCapabilities ?? checkDuplicateCapabilities;
   const probeVarStanzas = options.checkVarStanzas ?? ((projectDir: string) => checkVarStanzas(projectDir));
   const probeEnvironments = options.checkEnvironments ?? checkEnvironments;
@@ -1899,6 +1913,15 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
       })
     : null;
 
+  // The DuckDB a composed lakehouse runs on under `pithy dev`. Files, and each Worker's config.
+  const localLakehouse = inProject
+    ? await probed<LocalLakehouseCheck>(() => probeLocalLakehouse(options.projectDir), {
+        state: "could-not-check",
+        missing: [],
+        command: null,
+      })
+    : null;
+
   // A capability the root declares at runtime beside a Worker that declares it. Files only.
   const duplicateCapabilities = inProject
     ? await probed<DuplicateCapabilitiesCheck>(() => probeDuplicateCapabilities(options.projectDir), {
@@ -1976,6 +1999,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
     testBindings,
     rootImports,
     expoReact,
+    localLakehouse,
     duplicateCapabilities,
     varStanzas,
     sharedRuntimes,
@@ -3866,6 +3890,17 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
     );
   }
 
+  // A composed lakehouse whose DuckDB is not installed. Printed in both forms.
+  if (report.localLakehouse?.state === "missing") {
+    blocks.push(
+      [
+        "Local lakehouse:",
+        ...describeLocalLakehouse(report.localLakehouse).map((finding) => `${HEALTH_INDENT}${finding}`),
+        `${HEALTH_INDENT}${LOCAL_LAKEHOUSE_ACTION}`,
+      ].join("\n"),
+    );
+  }
+
   // A capability the root declares beside a Worker. Printed in both forms.
   if (report.duplicateCapabilities?.state === "duplicated") {
     blocks.push(
@@ -4173,6 +4208,9 @@ export function renderDoctorJson(report: DoctorReport): Record<string, unknown> 
           })),
           findings: describeExpoReact(report.expoReact),
         }
+      : null,
+    localLakehouse: report.localLakehouse
+      ? { ...report.localLakehouse, findings: describeLocalLakehouse(report.localLakehouse) }
       : null,
     duplicateCapabilities: report.duplicateCapabilities
       ? {
@@ -4824,6 +4862,18 @@ const DoctorPayload = z
         .describe("One entry per mismatched app, in member order."),
       findings: z.array(z.string().describe("One finding.")).describe("One sentence per app."),
     }),
+    localLakehouse: Check(
+      `Whether the DuckDB packages \`${commandName("dev")}\` runs a composed lakehouse on are installed, or \`null\`.`,
+      {
+        state: State("`ok`, `missing`, `not-composed`, `could-not-check`"),
+        missing: z.array(z.string().describe("A package.")).describe("The DuckDB packages not installed."),
+        command: z
+          .string()
+          .nullable()
+          .describe("The install command that adds them, run at the project root, or `null` when nothing is missing."),
+        findings: z.array(z.string().describe("One finding.")).describe("One sentence, when a package is missing."),
+      },
+    ),
     duplicateCapabilities: Check(
       "Capabilities the project root declares as a runtime dependency beside a Worker that declares them, or `null`.",
       {

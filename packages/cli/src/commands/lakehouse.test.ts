@@ -1,23 +1,29 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
 import { defineTable } from "@pithy-sh/basin/src/table/define";
+import { dailyPageRollup, manifest, pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing/exampleTables";
 import { type FakeAccount, fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
+import { type FakeFetch, fakeFetch } from "@pithy-sh/basin/src/testing/fakeFetch";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
 import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
 import { defineLakehouse } from "@pithy-sh/lakehouse/src/define/lakehouse";
+import { startLocalLakehouses } from "@pithy-sh/lakehouse/src/local/service";
+import { EMPTY_LOCKFILE, renderLockfile, withLockEntry } from "@pithy-sh/lakehouse/src/lock/lockfile";
 import type { CommandDef } from "citty";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
+import { composedLakehouses } from "../lakehouse/project";
 import type { ResolvedWorker } from "../project/workerScope";
 import { readWranglerConfig } from "../project/wrangler";
 import { expectConforms } from "../test-utils/payloadContract";
-import command, { applyStreamBindings, composedLakehouses } from "./lakehouse";
+import command, { applyStreamBindings } from "./lakehouse";
 
 const Span = z
   .object({
@@ -34,6 +40,13 @@ const state = vi.hoisted(() => ({
   buckets: new Set<string>(),
   tokens: new Map<string, string[]>(),
   calls: [] as string[],
+  sql: undefined as FakeFetch | undefined,
+}));
+
+// The local lakehouse runs on the workspace's own DuckDB; a temporary project has none installed.
+vi.mock("../lakehouse/duckdb", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lakehouse/duckdb")>()),
+  requireDuckdb: async () => {},
 }));
 
 vi.mock("../cloudflare/commandCredentials", async (importOriginal) => ({
@@ -85,6 +98,13 @@ vi.mock("../project/kitResolve", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../project/kitResolve")>()),
   kitImport: async (_dir: string, specifier: string) => {
     const module = (await import(/* @vite-ignore */ specifier)) as Record<string, unknown>;
+    if (specifier.endsWith("/ops/target")) {
+      const real = module as typeof import("@pithy-sh/lakehouse/src/ops/target");
+      return {
+        basinTarget: (options: Parameters<typeof real.basinTarget>[0]) =>
+          real.basinTarget({ ...options, fetch: state.sql?.fetch }),
+      };
+    }
     if (!specifier.endsWith("/provision/clients")) return module;
     return {
       basinClients: () => ({
@@ -114,7 +134,12 @@ async function fixture(): Promise<string> {
 }
 
 async function run(name: string, args: Record<string, unknown>, cwd: string) {
-  const entry = (command.subCommands as Record<string, CommandDef>)[name];
+  const entry = name
+    .split(" ")
+    .reduce<CommandDef | undefined>(
+      (at, part) => (at?.subCommands as Record<string, CommandDef> | undefined)?.[part],
+      command as CommandDef,
+    );
   const out: string[] = [];
   const err: string[] = [];
   let exitCode: number | undefined;
@@ -148,6 +173,7 @@ beforeEach(() => {
   state.buckets.clear();
   state.tokens.clear();
   state.calls.length = 0;
+  state.sql = undefined;
 });
 
 describe("composedLakehouses", () => {
@@ -271,5 +297,258 @@ describe("pithy lakehouse teardown", () => {
       environments: {},
       format: 1,
     });
+  });
+});
+
+const analytics = defineLakehouse({
+  name: "analytics",
+  tables: [pageViews, pageViewsDaily],
+  materializations: [{ materialization: dailyPageRollup, into: pageViewsDaily }],
+});
+
+/** Today's UTC day and the next: rows ingested now land in today's ingest day, which a window on today reads. */
+const NOV_1 = new Date(Math.floor(Date.now() / 86_400_000) * 86_400_000);
+const NOV_2 = new Date(NOV_1.getTime() + 86_400_000);
+
+const view = (tenantId: string, sessionId: string) => ({
+  tenantId,
+  sessionId,
+  page: "/",
+  pageType: "docs",
+  referrerHost: null,
+  utmSource: null,
+  occurredAt: new Date(),
+});
+
+/** A project composing `analytics`, with three page views in its local store and no `pithy dev` running. */
+async function localProject(): Promise<string> {
+  const dir = await fixture();
+  state.workers = [worker("api", dir, [lakehouse({ lakehouses: [analytics] })])];
+  const service = await startLocalLakehouses({ persistTo: join(dir, ".wrangler", "state") });
+  try {
+    await service.sync([analytics]);
+    const { localServiceClient } = await import("@pithy-sh/lakehouse/src/local/client");
+    const target = await localServiceClient({ origin: service.origin, token: service.token }).target(analytics);
+    await target.basin.insert("pageViews", [view("acme", "s1"), view("acme", "s2"), view("other", "s3")]);
+  } finally {
+    await service.close();
+  }
+  return dir;
+}
+
+describe("pithy lakehouse sync --env dev", () => {
+  test("syncs the local tables into the project's store, and writes no lockfile and no binding", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [telemetry] })])];
+    const wrangler = await readFile(join(dir, "wrangler.jsonc"), "utf8");
+
+    const first = await run("sync", { env: "dev", json: true }, dir);
+    expect(first.exitCode).toBeUndefined();
+    await expectConforms("lakehouse sync", first.stdout);
+    const payload = JSON.parse(first.stdout) as {
+      lockfile: string | null;
+      lakehouses: unknown[];
+      local: { lakehouse: string; bucket: string; tables: { table: string; minted: boolean }[] }[];
+    };
+    expect(payload.lockfile).toBeNull();
+    expect(payload.lakehouses).toEqual([]);
+    expect(payload.local).toEqual([
+      {
+        lakehouse: "telemetry",
+        bucket: "lakehouse-telemetry",
+        tables: [expect.objectContaining({ table: "spans", minted: true })],
+      },
+    ]);
+    expect(existsSync(join(dir, ".wrangler", "state", "v3", "basin", "lakehouse-telemetry.duckdb"))).toBe(true);
+    expect(existsSync(join(dir, "lakehouse.lock.json"))).toBe(false);
+    expect(await readFile(join(dir, "wrangler.jsonc"), "utf8")).toBe(wrangler);
+    expect(state.calls).toEqual([]);
+
+    const second = await run("sync", { env: "dev", json: true }, dir);
+    expect((JSON.parse(second.stdout) as typeof payload).local[0]?.tables[0]?.minted).toBe(false);
+    expect(existsSync(join(dir, "lakehouse.lock.json"))).toBe(false);
+  });
+});
+
+describe("pithy lakehouse materialize", () => {
+  test("runs a declared materialization against the local store, non-interactively with --json", async () => {
+    const dir = await localProject();
+    const params = JSON.stringify({ tenantId: "acme", from: NOV_1.toISOString(), to: NOV_2.toISOString() });
+    const ran = await run("materialize", { name: "dailyPageRollup", params, env: "dev", json: true }, dir);
+    expect(ran.exitCode).toBeUndefined();
+    await expectConforms("lakehouse materialize", ran.stdout);
+    expect(JSON.parse(ran.stdout)).toMatchObject({
+      command: "lakehouse materialize",
+      env: "dev",
+      lakehouse: "analytics",
+      materialization: "dailyPageRollup",
+      into: "pageViewsDaily",
+      rowsWritten: 1,
+      rowsReplaced: 0,
+    });
+    const again = await run("materialize", { name: "dailyPageRollup", params, env: "dev", json: true }, dir);
+    expect(JSON.parse(again.stdout)).toMatchObject({ rowsWritten: 1, rowsReplaced: 1 });
+  });
+
+  test("refuses parameters its Zod object refuses before any query, against Basin too", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [analytics] })])];
+    await writeFile(
+      join(dir, "lakehouse.lock.json"),
+      renderLockfile(
+        withLockEntry(EMPTY_LOCKFILE, "staging", "analytics", {
+          accountId: ACCOUNT,
+          bucket: BUCKET,
+          prefix: "shop_staging_analytics",
+          versions: manifest,
+        }),
+      ),
+    );
+    state.sql = fakeFetch();
+    const refused = await run(
+      "materialize",
+      { name: "dailyPageRollup", params: '{"tenantId":""}', env: "staging", json: true },
+      dir,
+    );
+    expect(refused.exitCode).toBe(2);
+    expect(refused.stderr).toContain("validation/invalid_input");
+    expect(state.sql.requests).toEqual([]);
+
+    const notJson = await run("materialize", { name: "dailyPageRollup", params: "{", env: "staging", json: true }, dir);
+    expect(notJson.exitCode).toBe(2);
+    expect(state.sql.requests).toEqual([]);
+  });
+
+  test("refuses an environment the lakehouse was never synced in, naming the sync", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [analytics] })])];
+    const refused = await run(
+      "materialize",
+      {
+        name: "dailyPageRollup",
+        params: JSON.stringify({ tenantId: "a", from: NOV_1, to: NOV_2 }),
+        env: "prod",
+        json: true,
+      },
+      dir,
+    );
+    expect(refused.exitCode).toBe(3);
+    expect(refused.stderr).toContain("lakehouse sync --env prod");
+  });
+});
+
+describe("pithy lakehouse delete", () => {
+  test("without --confirm-delete exits 5 and deletes nothing, --dry-run counts, and a confirmed run deletes", async () => {
+    const dir = await localProject();
+    const purge = { operation: "purge", table: "pageViews", tenant: "acme", env: "dev", json: true };
+
+    const refused = await run("delete", purge, dir);
+    expect(refused.exitCode).toBe(5);
+    expect(refused.stderr).toContain("--confirm-delete");
+
+    const planned = await run("delete", { ...purge, "dry-run": true }, dir);
+    expect(planned.exitCode).toBeUndefined();
+    await expectConforms("lakehouse delete", planned.stdout);
+    const plan = JSON.parse(planned.stdout) as {
+      dryRun: boolean;
+      deletedRows: number;
+      versions: { deletedRows: number }[];
+      plan: { data: unknown[]; notes: string[] };
+    };
+    expect(plan).toMatchObject({ dryRun: true, deletedRows: 2 });
+    expect(plan.versions.map((version) => version.deletedRows)).toEqual([2]);
+    expect(plan.plan.data).toEqual([]);
+    expect(plan.plan.notes).toHaveLength(1);
+
+    const replanned = await run("delete", { ...purge, "dry-run": true }, dir);
+    expect(JSON.parse(replanned.stdout)).toMatchObject({ deletedRows: 2 });
+
+    const done = await run("delete", { ...purge, "confirm-delete": true }, dir);
+    expect(done.exitCode).toBeUndefined();
+    expect(JSON.parse(done.stdout)).toMatchObject({ dryRun: false, deletedRows: 2 });
+    expect(JSON.parse(done.stdout)).not.toHaveProperty("plan");
+    const after = await run("delete", { ...purge, "dry-run": true }, dir);
+    expect(JSON.parse(after.stdout)).toMatchObject({ deletedRows: 0 });
+  });
+
+  test("expire and erase run locally and answer in the same shape", async () => {
+    const dir = await localProject();
+    const expired = await run(
+      "delete",
+      { operation: "expire", table: "pageViews", before: "2999-01-01", env: "dev", json: true, "dry-run": true },
+      dir,
+    );
+    await expectConforms("lakehouse delete", expired.stdout);
+    expect(JSON.parse(expired.stdout)).toMatchObject({ deletedRows: 3 });
+
+    const erased = await run(
+      "delete",
+      {
+        operation: "erase",
+        table: "pageViews",
+        where: '{"sessionId":"s3"}',
+        env: "dev",
+        json: true,
+        "confirm-delete": true,
+      },
+      dir,
+    );
+    await expectConforms("lakehouse delete", erased.stdout);
+    expect(JSON.parse(erased.stdout)).toMatchObject({ deletedRows: 1, dryRun: false });
+
+    const bad = await run(
+      "delete",
+      { operation: "erase", table: "pageViews", where: "[]", env: "dev", json: true, "confirm-delete": true },
+      dir,
+    );
+    expect(bad.exitCode).toBe(2);
+
+    const missing = await run("delete", { operation: "expire", table: "pageViews", env: "dev", json: true }, dir);
+    expect(missing.exitCode).toBe(2);
+    expect(missing.stderr).toContain("--before");
+    const unknown = await run("delete", { operation: "truncate", table: "pageViews", env: "dev", json: true }, dir);
+    expect(unknown.exitCode).toBe(2);
+  });
+
+  test("a dry run against Basin counts through Basin SQL with the CLI's credential, and commits nothing", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [analytics] })])];
+    await writeFile(
+      join(dir, "lakehouse.lock.json"),
+      renderLockfile(
+        withLockEntry(EMPTY_LOCKFILE, "staging", "analytics", {
+          accountId: ACCOUNT,
+          bucket: BUCKET,
+          prefix: "shop_staging_analytics",
+          versions: manifest,
+        }),
+      ),
+    );
+    state.sql = fakeFetch({
+      method: "POST",
+      url: `https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/${BUCKET}`,
+      reply: {
+        json: {
+          result: {
+            request_id: "r",
+            schema: [{ name: "matched", descriptor: { type: { name: "int64" }, nullable: false } }],
+            rows: [{ matched: 5 }],
+            metrics: { r2_requests_count: 0, files_scanned: 0, bytes_scanned: 0, cache_hits: 0 },
+          },
+          success: true,
+          errors: [],
+          messages: [],
+        },
+      },
+    });
+    const planned = await run(
+      "delete",
+      { operation: "purge", table: "pageViews", tenant: "site-1", env: "staging", json: true, "dry-run": true },
+      dir,
+    );
+    expect(planned.exitCode).toBeUndefined();
+    expect(JSON.parse(planned.stdout)).toMatchObject({ dryRun: true, deletedRows: 5 });
+    expect(state.sql.requests.every((request) => request.headers.authorization === "Bearer operator")).toBe(true);
+    expect(state.sql.requests.every((request) => request.method === "POST")).toBe(true);
   });
 });

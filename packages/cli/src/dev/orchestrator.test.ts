@@ -7,7 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { ConflictError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import { ConflictError, PreconditionFailedError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { GENERATED_MARKER, generateDevVars } from "../devSecrets/generate";
 import { buildDevConfig, type DevConfig, devConfigPath, readDevConfig, writeDevConfig } from "../feature/devConfig";
@@ -707,6 +707,52 @@ function pressable(): {
     },
   };
 }
+
+describe("startDev — the local lakehouse", () => {
+  const devVar = "http://pithy:session-token@127.0.0.1:41234";
+
+  test("hands every Worker the dev var, as a wrangler var and in a dev.command's env, and records it", async () => {
+    const closed: string[] = [];
+    const h = harness({
+      lakehouse: async () => ({
+        devVar,
+        lakehouses: ["analytics"],
+        close: async () => void closed.push("closed"),
+      }),
+    });
+    const handle = await startDev(h.options);
+    const api = h.spawned.find((s) => s.opts.cwd === "/proj/apps/api");
+    const web = h.spawned.find((s) => s.opts.cwd === "/proj/apps/web");
+    expect(api?.args).toContain(`PITHY_LAKEHOUSE_ORIGIN:${devVar}`);
+    expect(web?.opts.env.PITHY_LAKEHOUSE_ORIGIN).toBe(devVar);
+    expect(h.written[0]?.lakehouse).toBe(devVar);
+    expect(closed).toEqual([]);
+    await handle.shutdown("interrupted");
+    expect(closed).toEqual(["closed"]);
+  });
+
+  test("a project composing no lakehouse publishes no var and records none", async () => {
+    const h = harness({ lakehouse: async () => null });
+    await startDev(h.options);
+    expect(h.spawned.every((s) => !s.args.some((arg) => arg.startsWith("PITHY_LAKEHOUSE_ORIGIN")))).toBe(true);
+    expect(h.spawned.every((s) => s.opts.env.PITHY_LAKEHOUSE_ORIGIN === undefined)).toBe(true);
+    expect(h.written[0]).not.toHaveProperty("lakehouse");
+  });
+
+  test("refuses before any Worker spawns when the lakehouse cannot start, naming the install command", async () => {
+    const refusal = new PreconditionFailedError({
+      message: "The local lakehouse runs on DuckDB, and @duckdb/node-api is not installed.",
+      action: "Run `bun add --dev @duckdb/node-api@^1.5.6-r.2 kysely-duckdb@^0.4.0` at the project root.",
+    });
+    const h = harness({
+      lakehouse: async () => {
+        throw refusal;
+      },
+    });
+    await expect(startDev(h.options)).rejects.toBe(refusal);
+    expect(h.spawned).toEqual([]);
+  });
+});
 
 describe("startDev — the l keypress", () => {
   test("**with several identities, l numbers them and a digit opens the one it named**", async () => {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
-import { ENVIRONMENT_VAR, WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
+import { ENVIRONMENT_VAR, LAKEHOUSE_ORIGIN_VAR, WORKER_ORIGIN_VAR } from "@pithy-sh/core/src/worker/identity";
 import { SERVICE_ORIGINS_VAR } from "@pithy-sh/core/src/worker/serviceLoopback";
 
 /**
@@ -56,6 +56,9 @@ export type WorkerVarValue = string | number | boolean | null | WorkerVarValue[]
  * no argv. Passed on as the var of the same name, it is what core's `withLocalServices` reads to send
  * `env.<BINDING>.fetch()` to the target's pinned port. A Worker that binds nothing is handed nothing.
  *
+ * **And where the local lakehouse answers.** {@link LAKEHOUSE_ORIGIN_VAR} is passed on the same way, and
+ * `@pithy-sh/lakehouse` reads it only when `ENVIRONMENT` is `dev`.
+ *
  * **Outside `pithy dev` it does nothing at all.** A plain `vite dev`, a build, or CI has no
  * {@link WORKER_ORIGIN_VAR} in its environment, and the Worker keeps whatever `wrangler.jsonc` says —
  * which for a deployed environment is the value `applyDomains` generated from `domains`, and is
@@ -65,12 +68,14 @@ export function devWorkerConfig(env: NodeJS.ProcessEnv = process.env): (config: 
   return (config) => {
     const origin = env[WORKER_ORIGIN_VAR];
     const services = env[SERVICE_ORIGINS_VAR];
+    const lakehouse = env[LAKEHOUSE_ORIGIN_VAR];
     // Absent, blank, or whitespace is "nobody allocated one", never "use the empty string". An empty
     // `BASE_URL` is worse than a wrong one: it fails a URL parse somewhere far from here rather than
     // being denied at the seam with the origin named.
     const given = {
       ...(origin === undefined || origin.trim() === "" ? {} : { BASE_URL: origin }),
       ...(services === undefined || services.trim() === "" ? {} : { [SERVICE_ORIGINS_VAR]: services }),
+      ...(lakehouse === undefined || lakehouse.trim() === "" ? {} : { [LAKEHOUSE_ORIGIN_VAR]: lakehouse }),
     };
     if (Object.keys(given).length === 0) return {};
     // And never over a config that says, itself, that it is not dev.

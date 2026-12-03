@@ -64,7 +64,7 @@ const sessionSeed = kvSeedGroup("app", "sessions", sessionStore, [
 
 R2 objects have no schema layer — an `R2SeedItem` is just `{ binding, key, body, contentType, metadata? }`, written as-is.
 
-Lakehouse rows go in `lakehouse`, one group per table, authored with `lakehouseSeedGroup` from `@pithy-sh/lakehouse/src/seed/write`. The lakehouse's definition binds the rows to the table's Zod object at compile time, and the writer validates every row against the same object, resolved from the Worker's own `lakehouse()`, before any is sent. Rows are posted to the environment's newest table version over HTTP ingest, with your Cloudflare credential, and are queryable about two minutes later. A lakehouse table is append-only, so a re-run writes the rows again; an environment `pithy lakehouse sync` has not reached is skipped and reported `not_synced`.
+Lakehouse rows go in `lakehouse`, one group per table, authored with `lakehouseSeedGroup` from `@pithy-sh/lakehouse/src/seed/write`. The lakehouse's definition binds the rows to the table's Zod object at compile time, and the writer validates every row against the same object, resolved from the Worker's own `lakehouse()`, before any is sent. Rows are posted to the environment's newest table version over HTTP ingest, with your Cloudflare credential, and are queryable about two minutes later. A lakehouse table is append-only, so a re-run writes the rows again; an environment `pithy lakehouse sync` has not reached is skipped and reported `not_synced`. In `dev` the rows go to the local lakehouse instead, with no credential and no sync, and are queryable at once ([`commands/seed.md`](commands/seed.md)).
 
 ```ts
 import { lakehouseSeedGroup } from "@pithy-sh/lakehouse/src/seed/write";

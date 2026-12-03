@@ -24,6 +24,7 @@ import { type AddBootstrapOptions, bootstrapAdd } from "./addBootstrap";
 import { addAgain, addCallerOf, composedBy, projectAddFacts } from "./addCommand";
 import { capabilityPackageName } from "./catalog";
 import { type EjectCapabilityOptions, type EjectResult, ejectCapability } from "./eject";
+import { addLocalDevDependencies } from "./localDevDependencies";
 import { composedManifests, loadManifest } from "./manifests";
 import { MCP_CAPABILITY, mcpConfigValues, mcpNotes, mcpPromptOptions } from "./mcpAdd";
 import { optionForm } from "./optionForms";
@@ -289,6 +290,11 @@ export interface RunAddOptions {
   declare?: DeclareStep;
   /** Override the migrate step (tests inject a stub). */
   migrate?: MigrateStep;
+  /**
+   * Write the capability's local development packages as root devDependencies (default:
+   * {@link addLocalDevDependencies}). Answers the notes to print.
+   */
+  localDevDependencies?: typeof addLocalDevDependencies;
   /**
    * Bring the lockfile in step after a test binding's import was declared at the root (default:
    * `syncLockfile`, the project's `<pm> install` at the root).
@@ -687,6 +693,12 @@ export async function runAdd(options: RunAddOptions): Promise<AddResult> {
           (capability) => capability.name === manifest.name,
         ),
     });
+    // A capability's local development tools, as root devDependencies: lakehouse's DuckDB, which `pithy dev` runs.
+    const localTools = await (options.localDevDependencies ?? addLocalDevDependencies)({
+      projectDir,
+      capability: manifest.name,
+      ...(options.sync ? { sync: options.sync } : {}),
+    });
     // The routes the Worker now composes may declare rate limits, the new capability's among them.
     const limited = await addRouteRateLimits({
       projectDir,
@@ -760,6 +772,7 @@ export async function runAdd(options: RunAddOptions): Promise<AddResult> {
         ...prerequisites.notes,
         ...wired,
         ...tested,
+        ...localTools,
         ...limited,
         ...bootstrapped,
         ...(manifest.name === MCP_CAPABILITY ? mcpNotes() : []),

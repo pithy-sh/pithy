@@ -94,6 +94,8 @@ const CLI_OWNED: Record<string, string> = {
   "capabilities/secretsProvisioner.ts": "Token policy for a token the CLI mints, from the CLI's own client.",
   "capabilities/storeEntryCensus.ts":
     "Token profile policy, from the CLI's own client, and reached by import() only to keep the ~300 ms SDK off every pithy secrets command's import graph (#482).",
+  "lakehouse/feature.ts":
+    "Token profile policy, from the CLI's own client: whether the project's tokens may list R2 buckets. Reached by import() to keep the SDK off `pithy feature`'s import graph.",
 };
 
 /**

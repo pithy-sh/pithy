@@ -1,24 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import type { PermissionKey } from "@pithy-sh/cloudflare/src/tokens/permissions";
-import type { Capability } from "@pithy-sh/core/src/capability/capability";
-import { commandName } from "@pithy-sh/core/src/cli/command";
+import { pithyCommand } from "@pithy-sh/core/src/cli/command";
 import { PreconditionFailedError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { defineCommand } from "citty";
 import { z } from "zod";
-import { capabilityLoadError } from "../capabilities/loadFailure";
-import { cloudflareClients } from "../cloudflare/clients";
 import { commandCredentials } from "../cloudflare/commandCredentials";
 import { withContract } from "../contract/commandContract";
+import { assertDeleteConfirmed } from "../lakehouse/confirm";
+import { withLocalLakehouse } from "../lakehouse/local";
+import { syncLocalLakehouses } from "../lakehouse/localSync";
+import {
+  chooseLakehouse,
+  composedLakehouses,
+  type LakehouseModule,
+  loadLakehouse,
+  requireComposed,
+} from "../lakehouse/project";
+import { readLock, syncSeams, writeLock } from "../lakehouse/remote";
+import { DRY_RUN_ARG, emptyPlan, PlanKey } from "../plan/plan";
 import { resolveWorkersFor } from "../project/composeFor";
 import { loadProject, projectCloudflareAccount, requireProjectName } from "../project/config";
 import { ENV_ARG, requireEnvironment } from "../project/environment";
-import { kitImport } from "../project/kitResolve";
-import { readOptionalFile } from "../project/readOptionalFile";
-import type { ResolvedWorker } from "../project/workerScope";
 import { readWranglerConfig, writeWranglerConfig } from "../project/wrangler";
 import { stanzaFor } from "../project/wranglerInheritance";
 import { assertResetConfirmed, resetConfirmPhrase } from "../seed/safety";
@@ -26,79 +30,9 @@ import { canceled } from "../terminal/exitClass";
 import { mayPrompt } from "../terminal/inputMode";
 import { formatDone, formatJsonLine, withErrorReporting } from "../terminal/output";
 
-type LakehouseCapabilityModule = typeof import("@pithy-sh/lakehouse/src/capability");
-type LakehouseSyncModule = typeof import("@pithy-sh/lakehouse/src/provision/sync");
-type LakehouseClientsModule = typeof import("@pithy-sh/lakehouse/src/provision/clients");
-type LakehouseLockModule = typeof import("@pithy-sh/lakehouse/src/lock/lockfile");
-type LakehouseDefineModule = typeof import("@pithy-sh/lakehouse/src/define/lakehouse");
-type LakehouseDefinition = import("@pithy-sh/lakehouse/src/define/lakehouse").LakehouseDefinition;
-type LakehouseCapability = import("@pithy-sh/lakehouse/src/capability").LakehouseCapability;
 type SyncedTable = import("@pithy-sh/lakehouse/src/provision/sync").SyncedTable;
-
-/** Everything `pithy lakehouse` loads out of the optional package, in one guarded import. */
-export type LakehouseModule = LakehouseCapabilityModule &
-  LakehouseSyncModule &
-  LakehouseClientsModule &
-  LakehouseLockModule &
-  LakehouseDefineModule;
-
-/**
- * Load `@pithy-sh/lakehouse` from the project's own install. The one place the optional dependency is resolved, so a
- * project that has not added lakehouse gets one clear instruction instead of a module error.
- */
-export async function loadLakehouse(projectDir: string): Promise<LakehouseModule> {
-  try {
-    const [capability, sync, clients, lock, define] = await Promise.all([
-      kitImport<LakehouseCapabilityModule>(projectDir, "@pithy-sh/lakehouse/src/capability"),
-      kitImport<LakehouseSyncModule>(projectDir, "@pithy-sh/lakehouse/src/provision/sync"),
-      kitImport<LakehouseClientsModule>(projectDir, "@pithy-sh/lakehouse/src/provision/clients"),
-      kitImport<LakehouseLockModule>(projectDir, "@pithy-sh/lakehouse/src/lock/lockfile"),
-      kitImport<LakehouseDefineModule>(projectDir, "@pithy-sh/lakehouse/src/define/lakehouse"),
-    ]);
-    return { ...capability, ...sync, ...clients, ...lock, ...define };
-  } catch (error) {
-    throw await capabilityLoadError("lakehouse", "@pithy-sh/lakehouse", error, projectDir);
-  }
-}
-
-/** One lakehouse the project composes: its definition, and every Worker that composes it. */
-export interface ComposedLakehouse {
-  readonly definition: LakehouseDefinition;
-  readonly workers: readonly ResolvedWorker[];
-}
-
-function isLakehouse(capability: Capability): capability is LakehouseCapability {
-  return capability.name === "lakehouse" && "lakehouseConfig" in capability;
-}
-
-/**
- * Every lakehouse composed in the project, by name, with the Workers that compose it. Two Workers naming one lakehouse
- * share it, as two Workers binding one `DB` share a database, so they must declare the same tables: a lakehouse
- * declared differently by two Workers is refused rather than synced as whichever came first.
- */
-export function composedLakehouses(workers: readonly ResolvedWorker[]): Map<string, ComposedLakehouse> {
-  const found = new Map<string, ComposedLakehouse>();
-  for (const worker of workers) {
-    for (const capability of worker.capabilities.filter(isLakehouse)) {
-      for (const definition of capability.lakehouseConfig.lakehouses) {
-        const seen = found.get(definition.name);
-        if (seen === undefined) {
-          found.set(definition.name, { definition, workers: [worker] });
-          continue;
-        }
-        const tables = (one: LakehouseDefinition) => one.tables.map((table) => `${table.name}:${table.namespace}`);
-        if (JSON.stringify(tables(seen.definition)) !== JSON.stringify(tables(definition))) {
-          throw new ValidationError({
-            message: `${seen.workers[0]?.name} and ${worker.name} declare the ${definition.name} lakehouse with different tables.`,
-            action: "Declare the lakehouse once, in a module both Workers import.",
-          });
-        }
-        found.set(definition.name, { definition: seen.definition, workers: [...seen.workers, worker] });
-      }
-    }
-  }
-  return found;
-}
+type LakehouseDefinition = import("@pithy-sh/lakehouse/src/define/lakehouse").LakehouseDefinition;
+type DeleteRequest = import("@pithy-sh/lakehouse/src/ops/run").DeleteRequest;
 
 /** A wrangler `pipelines` entry: the binding, and the stream it writes. */
 interface StreamEntry {
@@ -123,61 +57,14 @@ export function applyStreamBindings(config: unknown, env: string, tables: readon
   return changed;
 }
 
-async function readLock(module: LakehouseModule, projectDir: string) {
-  const text = await readOptionalFile(join(projectDir, module.LOCKFILE_NAME));
-  if (text === null) return module.EMPTY_LOCKFILE;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    raw = undefined;
-  }
-  return module.parseLockfile(raw);
-}
-
-async function writeLock(
-  module: LakehouseModule,
-  projectDir: string,
-  lock: Parameters<LakehouseModule["renderLockfile"]>[0],
-) {
-  await writeFile(join(projectDir, module.LOCKFILE_NAME), module.renderLockfile(lock));
-}
-
 /** Everything both subcommands resolve before a Cloudflare call: the project, the credentials, the lakehouses. */
 async function preflight(projectDir: string, env: string) {
   const project = requireProjectName(await loadProject(projectDir));
   const { accountId, apiToken } = commandCredentials(await projectCloudflareAccount(projectDir));
   const module = await loadLakehouse(projectDir);
-  const lakehouses = composedLakehouses(await resolveWorkersFor(env, { projectDir }));
-  if (lakehouses.size === 0) {
-    throw new PreconditionFailedError({
-      message: "No Worker composes a lakehouse.",
-      action: `Run ${commandName("add")} lakehouse, then declare a lakehouse with defineLakehouse().`,
-    });
-  }
+  const lakehouses = requireComposed(composedLakehouses(await resolveWorkersFor(env, { projectDir })));
   const lock = await readLock(module, projectDir);
-  const clients = await cloudflareClients({ accountId, apiToken });
-  const { runtimeTokenPermissions } = await import("../capabilities/secretsProvisioner");
-  const basin = module.basinClients({ accountId, token: apiToken });
-  const seams = {
-    ensureBucket: async (name: string) => {
-      if ((await clients.r2Provisioner().findBucketByName(name)) !== null) return false;
-      await clients.r2Provisioner().createBucket(name);
-      return true;
-    },
-    catalog: basin.catalog,
-    pipelines: basin.pipelines,
-    tokenId: async (name: string) => (await clients.accountTokens().findTokenByName(name))?.id ?? null,
-    mintToken: async (name: string, permissions: readonly PermissionKey[]) => {
-      const minted = await clients
-        .accountTokens()
-        .rollToken(name, await runtimeTokenPermissions(accountId, permissions));
-      return { id: minted.id, value: minted.value };
-    },
-    deleteToken: async (name: string) => {
-      await clients.accountTokens().deleteTokensByName(name);
-    },
-  };
+  const seams = await syncSeams(module, { accountId, apiToken });
   return { project, accountId, apiToken, module, lakehouses, lock, seams, env };
 }
 
@@ -195,7 +82,10 @@ const LakehouseSyncPayload = z
   .object({
     command: z.literal("lakehouse sync").describe('`"lakehouse sync"`.'),
     env: z.string().describe("The environment synced."),
-    lockfile: z.string().describe("The lockfile written, relative to the project root."),
+    lockfile: z
+      .string()
+      .nullable()
+      .describe("The lockfile written, relative to the project root. `null` under `--env dev`, which writes none."),
     lakehouses: z
       .array(
         z
@@ -222,15 +112,61 @@ const LakehouseSyncPayload = z
           })
           .describe("One lakehouse."),
       )
-      .describe("Each lakehouse the project composes."),
+      .describe("Each lakehouse the project composes, on Basin. Empty under `--env dev`."),
+    local: z
+      .array(
+        z
+          .object({
+            lakehouse: z.string().describe("The lakehouse's name."),
+            bucket: z.string().describe("Its local bucket, and the name of its DuckDB file."),
+            tables: z
+              .array(
+                z
+                  .object({
+                    table: z.string().describe("The table, as defineTable names it."),
+                    tableName: z.string().describe("The newest version's physical table, `<table>__<hash>`."),
+                    minted: z.boolean().describe("Whether this run minted the version."),
+                  })
+                  .describe("One table."),
+              )
+              .describe("Each table after the run."),
+          })
+          .describe("One lakehouse's local tables."),
+      )
+      .optional()
+      .describe("Under `--env dev` only: each lakehouse's local tables, synced into the project's DuckDB store."),
   })
   .describe("What `pithy lakehouse sync` built.");
+
+/**
+ * `pithy lakehouse sync --env dev`: bring the local tables in line with the definitions on disk, through a running
+ * `pithy dev`'s service or in a store opened here, and write no lockfile and no binding. `pithy dev` runs this in a
+ * fresh process after a definition changes.
+ */
+async function syncLocal(projectDir: string, json: boolean): Promise<void> {
+  const local = await syncLocalLakehouses(projectDir);
+  if (json) {
+    process.stdout.write(
+      `${formatJsonLine({ command: "lakehouse sync", env: LOCAL_ENVIRONMENT, lockfile: null, lakehouses: [], local })}\n`,
+    );
+    return;
+  }
+  for (const report of local) {
+    const minted = report.tables.filter((table) => table.minted);
+    process.stdout.write(
+      `${report.lakehouse}: local, ${minted.length === 0 ? "unchanged" : `${minted.length} new version(s)`}.\n`,
+    );
+    for (const table of minted) process.stdout.write(`  ${table.table} → ${table.tableName}.\n`);
+  }
+  process.stdout.write(`${formatDone()}\n`);
+}
 
 const sync = withContract(
   defineCommand({
     meta: {
       name: "sync",
-      description: "Build each lakehouse table's stream, sink and pipeline, write the stream bindings and the lockfile",
+      description:
+        "Build each lakehouse table's stream, sink and pipeline, write the stream bindings and the lockfile. In dev, sync the local tables",
     },
     args: {
       env: ENV_ARG,
@@ -246,6 +182,10 @@ const sync = withContract(
       withErrorReporting(args.json, async () => {
         const env = requireEnvironment(args.env);
         const projectDir = process.cwd();
+        if (env === LOCAL_ENVIRONMENT) {
+          await syncLocal(projectDir, args.json);
+          return;
+        }
         const context = await preflight(projectDir, env);
         let lock = context.lock;
         const results: z.input<typeof LakehouseSyncPayload>["lakehouses"] = [];
@@ -293,7 +233,7 @@ const sync = withContract(
   }),
   {
     output: "document",
-    schemaVersion: 1,
+    schemaVersion: 2,
     payload: LakehouseSyncPayload,
     mutates: true,
     idempotent: true,
@@ -405,7 +345,342 @@ const teardown = withContract(
   },
 );
 
+/** The lakehouse a materialization or a delete runs on, in one environment: its definition and where it runs. */
+async function runOn<T>(
+  projectDir: string,
+  env: string,
+  named: string | undefined,
+  work: (
+    target: import("@pithy-sh/lakehouse/src/ops/run").LakehouseTarget,
+    definition: LakehouseDefinition,
+    module: LakehouseModule,
+  ) => Promise<T>,
+  check: (definition: LakehouseDefinition, module: LakehouseModule) => void = () => {},
+): Promise<T> {
+  const { definition } = chooseLakehouse(composedLakehouses(await resolveWorkersFor(env, { projectDir })), named);
+  const module = await loadLakehouse(projectDir);
+  check(definition, module);
+  if (env === LOCAL_ENVIRONMENT) {
+    return withLocalLakehouse(projectDir, [definition], async (client) =>
+      work(await client.target(definition), definition, module),
+    );
+  }
+  const entry = module.lockEntry(await readLock(module, projectDir), env, definition.name);
+  if (entry === undefined) {
+    throw new PreconditionFailedError({
+      message: `The ${definition.name} lakehouse is not synced in ${env}.`,
+      action: `Run ${pithyCommand("lakehouse sync", { flags: { "--env": env } })} first.`,
+    });
+  }
+  const { apiToken } = commandCredentials(await projectCloudflareAccount(projectDir));
+  return work(module.basinTarget({ definition, entry, token: apiToken }), definition, module);
+}
+
+const LAKEHOUSE_ARG = {
+  type: "string",
+  description: "The lakehouse, as defineLakehouse names it. Needed only when the project composes more than one",
+} as const;
+
+/** `pithy lakehouse materialize --json`. `docs/commands/lakehouse.md`. */
+const LakehouseMaterializePayload = z
+  .object({
+    command: z.literal("lakehouse materialize").describe('`"lakehouse materialize"`.'),
+    env: z.string().describe("The environment it ran in."),
+    lakehouse: z.string().describe("The lakehouse that declares it."),
+    materialization: z.string().describe("The materialization, by name."),
+    into: z.string().describe("The derived table its rows went into."),
+    rowsWritten: z.number().int().describe("Rows written into the target's window."),
+    rowsReplaced: z.number().int().describe("Rows the window held before, now replaced."),
+    bytesScanned: z.number().describe("Bytes the query scanned, which Basin SQL bills on. 0 locally."),
+    durationMs: z.number().describe("Wall time for the query, the write and the commit."),
+  })
+  .describe("What `pithy lakehouse materialize` wrote.");
+
+/** `--params`, read as JSON. A value that does not parse is refused before anything else is read. */
+function paramsOf(raw: string | undefined): unknown {
+  if (raw === undefined) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new ValidationError({
+      message: "--params is not JSON.",
+      action: `Pass a JSON object, such as --params '{"tenantId":"acme","from":"2026-11-01","to":"2026-11-02"}'.`,
+    });
+  }
+}
+
+const materialize = withContract(
+  defineCommand({
+    meta: {
+      name: "materialize",
+      description:
+        "Run a materialization the lakehouse declares: its query for one window, written into its derived table",
+    },
+    args: {
+      name: {
+        type: "positional",
+        required: true,
+        description: "The materialization, as defineMaterialization names it",
+      },
+      params: {
+        type: "string",
+        description: "Its parameters, as a JSON object its Zod object takes. Dates as ISO strings",
+      },
+      lakehouse: LAKEHOUSE_ARG,
+      env: ENV_ARG,
+      json: { type: "boolean", default: false, description: "Machine-readable output" },
+    },
+    run: ({ args }) =>
+      withErrorReporting(args.json, async () => {
+        const env = requireEnvironment(args.env);
+        const params = paramsOf(args.params);
+        const projectDir = process.cwd();
+        const run = await runOn(
+          projectDir,
+          env,
+          args.lakehouse,
+          (target, definition, module) => module.runMaterialize(target, definition, args.name, params),
+          (definition, module) => void module.checkMaterialize(definition, args.name, params),
+        );
+        if (args.json) {
+          process.stdout.write(`${formatJsonLine({ command: "lakehouse materialize", env, ...run })}\n`);
+          return;
+        }
+        process.stdout.write(
+          `${run.materialization}: ${run.rowsWritten} row(s) into ${run.lakehouse}.${run.into}, ${run.rowsReplaced} replaced.\n${formatDone()}\n`,
+        );
+      }),
+  }),
+  {
+    output: "document",
+    schemaVersion: 1,
+    payload: LakehouseMaterializePayload,
+    mutates: true,
+    idempotent: true,
+    needsNetwork: true,
+  },
+);
+
+const DELETE_OPERATIONS = ["purge", "expire", "erase"] as const;
+type DeleteOperation = (typeof DELETE_OPERATIONS)[number];
+
+/** `pithy lakehouse delete --json`. `docs/commands/lakehouse.md`. */
+const LakehouseDeletePayload = z
+  .object({
+    command: z.literal("lakehouse delete").describe('`"lakehouse delete"`.'),
+    operation: z.enum(DELETE_OPERATIONS).describe("The delete run: `purge`, `expire` or `erase`."),
+    env: z.string().describe("The environment it ran in."),
+    lakehouse: z.string().describe("The lakehouse."),
+    table: z.string().describe("The table, as defineTable names it."),
+    dryRun: z.boolean().describe("Whether this was `--dry-run`. Nothing was deleted when it is `true`."),
+    deletedRows: z.number().int().describe("Rows deleted, or under `--dry-run` the rows that would be."),
+    versions: z
+      .array(
+        z
+          .object({
+            tableName: z.string().describe("The version's physical table."),
+            deletedRows: z.number().int().describe("Rows deleted from it, or that would be."),
+            deletedFiles: z.number().int().describe("Data files dropped whole. 0 locally and under `--dry-run`."),
+            rewrittenFiles: z
+              .number()
+              .int()
+              .describe("Data files rewritten without their rows. 0 locally and under `--dry-run`."),
+            attempts: z
+              .number()
+              .int()
+              .describe("Commits sent until one landed. 0 when nothing matched, and under `--dry-run`."),
+            skipped: z
+              .enum(["no-table", "no-column", "column-type"])
+              .optional()
+              .describe("Why the version was passed over: it has no table yet, or none of its rows can match."),
+          })
+          .describe("One version of the table."),
+      )
+      .describe("Every version of the table, retired ones included."),
+    plan: PlanKey,
+  })
+  .describe("What `pithy lakehouse delete` removed, or under `--dry-run` would remove.");
+
+/** The interactive yes before a real delete. */
+function deletePrompt(what: string): () => Promise<boolean> {
+  return async () => {
+    const { confirm, isCancel } = await import("@clack/prompts");
+    const answer = await confirm({ message: `Delete ${what}? This cannot be undone.`, initialValue: false });
+    if (isCancel(answer)) canceled();
+    return answer === true;
+  };
+}
+
+/** `--where`, read as a JSON object of field to value. */
+function whereOf(raw: string): Record<string, string | number | boolean> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    parsed = undefined;
+  }
+  const values = z
+    .record(z.string().describe("A field, camelCase."), z.union([z.string(), z.number(), z.boolean()]))
+    .safeParse(parsed);
+  if (!values.success || Object.keys(values.data).length === 0) {
+    throw new ValidationError({
+      message: "--where is not a JSON object of fields to match.",
+      action: `Pass one, such as --where '{"userId":"u_123"}'.`,
+    });
+  }
+  return values.data;
+}
+
+/** The flag an operation cannot run without, refused by name before anything is read. */
+function required(value: string | undefined, flag: string, operation: DeleteOperation): string {
+  if (value === undefined || value === "") {
+    throw new ValidationError({
+      message: `delete ${operation} needs ${flag}.`,
+      action: `Pass ${flag}.`,
+    });
+  }
+  return value;
+}
+
+/** The arguments of one delete, as its request and the phrase a confirmation names it by. */
+interface DeleteArgs {
+  readonly operation: DeleteOperation;
+  readonly table: string;
+  readonly tenant: string | undefined;
+  readonly before: string | undefined;
+  readonly where: string | undefined;
+}
+
+function operationOf(raw: string): DeleteOperation {
+  if (!(DELETE_OPERATIONS as readonly string[]).includes(raw)) {
+    throw new ValidationError({
+      message: `"${raw}" is not a delete.`,
+      action: `Name one of ${DELETE_OPERATIONS.join(", ")}.`,
+    });
+  }
+  return raw as DeleteOperation;
+}
+
+/** What a delete would remove, as one phrase. Checks each flag its operation needs. */
+function deleteWhat(args: DeleteArgs): string {
+  const scope = args.tenant === undefined ? "" : ` for tenant ${args.tenant}`;
+  switch (args.operation) {
+    case "purge":
+      return `every row of tenant ${required(args.tenant, "--tenant", "purge")}`;
+    case "expire":
+      return `every row ingested before ${required(args.before, "--before", "expire")}${scope}`;
+    case "erase":
+      return `every row matching ${required(args.where, "--where", "erase")}${scope}`;
+  }
+}
+
+function deleteRequest(args: DeleteArgs, definition: LakehouseDefinition, module: LakehouseModule): DeleteRequest {
+  const tenant = (raw: string | undefined) =>
+    raw === undefined ? {} : { tenant: module.tenantValue(definition, args.table, raw) };
+  switch (args.operation) {
+    case "purge":
+      return {
+        operation: "purge",
+        table: args.table,
+        tenant: module.tenantValue(definition, args.table, args.tenant as string),
+      };
+    case "expire":
+      return { operation: "expire", table: args.table, before: args.before as string, ...tenant(args.tenant) };
+    case "erase":
+      return { operation: "erase", table: args.table, where: whereOf(args.where as string), ...tenant(args.tenant) };
+  }
+}
+
+const deleteCommand = withContract(
+  defineCommand({
+    meta: {
+      name: "delete",
+      description:
+        "DESTRUCTIVE: purge a tenant, expire rows ingested before a day, or erase rows by field, in every version of a table",
+    },
+    args: {
+      operation: { type: "positional", required: true, description: "The delete: purge, expire or erase" },
+      table: { type: "string", required: true, description: "The table, as defineTable names it" },
+      tenant: {
+        type: "string",
+        description: "The tenant, as the table's tenantField holds it. Required for purge; scopes expire and erase",
+      },
+      before: {
+        type: "string",
+        description: "For expire: an ISO-8601 date. Rows ingested on any UTC day before its day go",
+      },
+      where: { type: "string", description: 'For erase: a JSON object of fields to match, such as {"userId":"u_123"}' },
+      lakehouse: LAKEHOUSE_ARG,
+      env: ENV_ARG,
+      "dry-run": DRY_RUN_ARG,
+      "confirm-delete": {
+        type: "boolean",
+        default: false,
+        description: "Confirm a real delete without being asked. Required under --json",
+      },
+      json: { type: "boolean", default: false, description: "Machine-readable output" },
+    },
+    run: ({ args }) =>
+      withErrorReporting(args.json, async () => {
+        const env = requireEnvironment(args.env);
+        const parsed: DeleteArgs = {
+          operation: operationOf(args.operation),
+          table: args.table,
+          tenant: args.tenant,
+          before: args.before,
+          where: args.where,
+        };
+        const what = `${deleteWhat(parsed)} from ${parsed.table} in ${env}`;
+        const dryRun = args["dry-run"] === true;
+        if (!dryRun) {
+          const interactive = mayPrompt(args.json);
+          await assertDeleteConfirmed({
+            what,
+            confirmDelete: args["confirm-delete"] === true,
+            json: args.json,
+            ...(interactive ? { prompt: deletePrompt(what) } : {}),
+          });
+        }
+        const result = await runOn(process.cwd(), env, args.lakehouse, (target, definition, module) =>
+          module.runDelete(target, definition, deleteRequest(parsed, definition, module), { dryRun }),
+        );
+        const plan = dryRun
+          ? {
+              ...emptyPlan(),
+              notes: [
+                "The counts are read now. A row that lands before the real run and matches is deleted with the rest.",
+              ],
+            }
+          : undefined;
+        if (args.json) {
+          process.stdout.write(
+            `${formatJsonLine({ command: "lakehouse delete", env, ...result, versions: [...result.versions], ...(plan === undefined ? {} : { plan }) })}\n`,
+          );
+          return;
+        }
+        const verb = dryRun ? "would delete" : "deleted";
+        process.stdout.write(`${result.lakehouse}.${result.table}: ${result.deletedRows} row(s) ${verb}.\n`);
+        for (const version of result.versions) {
+          const note = version.skipped === undefined ? "" : `, passed over: ${version.skipped}`;
+          process.stdout.write(`  ${version.tableName}: ${version.deletedRows}${note}.\n`);
+        }
+        process.stdout.write(dryRun ? "Dry run. Nothing deleted.\n" : `${formatDone()}\n`);
+      }),
+  }),
+  {
+    output: "document",
+    schemaVersion: 1,
+    payload: LakehouseDeletePayload,
+    mutates: true,
+    idempotent: true,
+    needsNetwork: true,
+  },
+);
+
 export default defineCommand({
-  meta: { name: "lakehouse", description: "Sync and tear down the lakehouse tables on Cloudflare Basin" },
-  subCommands: { sync, teardown },
+  meta: {
+    name: "lakehouse",
+    description: "Sync and tear down the lakehouse tables on Cloudflare Basin, run materializations and deletes",
+  },
+  subCommands: { sync, teardown, materialize, delete: deleteCommand },
 });

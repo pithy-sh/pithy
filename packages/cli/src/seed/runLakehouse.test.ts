@@ -24,10 +24,10 @@ afterEach(() => {
 });
 
 const analytics = defineLakehouse({ name: "analytics", tables: [pageViews] });
-const lock = withLockEntry(EMPTY_LOCKFILE, "dev", "analytics", {
+const lock = withLockEntry(EMPTY_LOCKFILE, "staging", "analytics", {
   accountId: ACCOUNT,
   bucket: BUCKET,
-  prefix: "acme_dev_analytics",
+  prefix: "acme_staging_analytics",
   versions: manifest,
 });
 
@@ -41,7 +41,7 @@ const row = {
   occurredAt: new Date(),
 };
 
-describe("pithy seed writes lakehouse rows", () => {
+describe("pithy seed writes lakehouse rows to a real environment", () => {
   const h = seedHarness();
 
   test("through the table's Zod object, into the environment's newest version, beside every other store", async () => {
@@ -60,7 +60,7 @@ describe("pithy seed writes lakehouse rows", () => {
         defineSeed({
           name: "events",
           order: 1000,
-          environments: ["dev"],
+          environments: ["staging"],
           lakehouse: [lakehouseSeedGroup(analytics, "pageViews", [row, { ...row, sessionId: "s2" }])],
         }),
       ],
@@ -70,7 +70,8 @@ describe("pithy seed writes lakehouse rows", () => {
       project: "acme",
       workers: [h.api([lakehouse({ lakehouses: [analytics], lock }), app])],
       projectDir: h.projectDir,
-      env: "dev",
+      env: "staging",
+      yes: true,
     });
     expect(report.workers[0]?.sets).toEqual([
       {

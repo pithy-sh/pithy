@@ -20,6 +20,7 @@ import { readWranglerConfig, writeWranglerConfig } from "../project/wrangler";
 import { addCapability } from "./add";
 import {
   defaultRemoveSteps,
+  dropLocalData,
   importsPackage,
   type RemoveSteps,
   removableBindings,
@@ -596,6 +597,16 @@ describe("removeCapability", () => {
       "account unreachable",
     );
     expect(await readFile(join(worker, "pithy.config.ts"), "utf8")).toContain("turnstile()");
+  });
+
+  test("a dev --drop of lakehouse empties the local lakehouse too, and no other drop does", async () => {
+    const cleared: string[] = [];
+    const clear = async (at: string) => void cleared.push(at);
+    await dropLocalData(cap("lakehouse"), "dev", "/p", clear);
+    expect(cleared).toEqual(["/p"]);
+    await dropLocalData(cap("lakehouse"), "staging", "/p", clear);
+    await dropLocalData(cap("turnstile"), "dev", "/p", clear);
+    expect(cleared).toEqual(["/p"]);
   });
 
   test("the default host step reaches the account only for a Worker that owns what the host binds", async () => {

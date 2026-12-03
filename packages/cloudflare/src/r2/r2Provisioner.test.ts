@@ -10,15 +10,24 @@ const mockDelete = vi.fn();
 const mockList = vi.fn();
 const mockLockGet = vi.fn();
 const mockLockUpdate = vi.fn();
+const mockLifecycleGet = vi.fn();
+const mockLifecycleUpdate = vi.fn();
+const mockCatalogDisable = vi.fn();
+const mockGet = vi.fn();
+const mockRawDelete = vi.fn();
 
 vi.mock("cloudflare", () => ({
   Cloudflare: class {
+    get = mockGet;
+    delete = mockRawDelete;
+    r2DataCatalog = { disable: mockCatalogDisable };
     r2 = {
       buckets: {
         create: mockCreate,
         delete: mockDelete,
         list: mockList,
         locks: { get: mockLockGet, update: mockLockUpdate },
+        lifecycle: { get: mockLifecycleGet, update: mockLifecycleUpdate },
       },
     };
   },
@@ -141,6 +150,124 @@ describe("CloudflareR2Provisioner", () => {
   it("deleteBucket swallows a not-found error (idempotent teardown)", async () => {
     mockDelete.mockRejectedValue({ status: 404 });
     await expect(manager.deleteBucket("bucket-missing")).resolves.toBeUndefined();
+  });
+
+  it("abortIncompleteUploadsAfter adds an abort rule beside the bucket's others, and leaves one already in force", async () => {
+    // As R2 answers for a new bucket: its default rule carries no prefix at all.
+    const keep = {
+      id: "Default Multipart Abort Rule",
+      enabled: true,
+      conditions: {},
+      abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 604800 } },
+    };
+    mockLifecycleGet.mockResolvedValue({ rules: [keep] });
+    mockLifecycleUpdate.mockResolvedValue({});
+    expect(await manager.abortIncompleteUploadsAfter("lake", 86400, "pithy-abort-incomplete-uploads")).toBe("set");
+    const ours = {
+      id: "pithy-abort-incomplete-uploads",
+      enabled: true,
+      conditions: { prefix: "" },
+      abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 86400 } },
+    };
+    expect(mockLifecycleGet).toHaveBeenCalledWith("lake", { account_id: "acct-1" });
+    // Written back with the prefix R2's PUT is typed to take, which covers the same keys.
+    expect(mockLifecycleUpdate).toHaveBeenCalledWith("lake", {
+      account_id: "acct-1",
+      rules: [{ ...keep, conditions: { prefix: "" } }, ours],
+    });
+
+    mockLifecycleUpdate.mockClear();
+    mockLifecycleGet.mockResolvedValue({ rules: [keep, ours] });
+    expect(await manager.abortIncompleteUploadsAfter("lake", 86400, "pithy-abort-incomplete-uploads")).toBe("already");
+    expect(mockLifecycleUpdate).not.toHaveBeenCalled();
+  });
+
+  it("abortIncompleteUploadsAfter reads no rules, or a lifecycle R2 answers 404 for, as none", async () => {
+    mockLifecycleUpdate.mockResolvedValue({});
+    mockLifecycleGet.mockResolvedValueOnce({ rules: [] });
+    expect(await manager.abortIncompleteUploadsAfter("lake", 86400, "ours")).toBe("set");
+    mockLifecycleGet.mockRejectedValueOnce({ status: 404 });
+    expect(await manager.abortIncompleteUploadsAfter("lake", 86400, "ours")).toBe("set");
+    for (const call of mockLifecycleUpdate.mock.calls)
+      expect(call[1].rules.map((rule: { id: string }) => rule.id)).toEqual(["ours"]);
+  });
+
+  it("lifecycleRuleIds names the bucket's rules, none for a bucket with none or gone", async () => {
+    mockLifecycleGet.mockResolvedValueOnce({
+      rules: [
+        { id: "Default Multipart Abort Rule", enabled: true, conditions: {} },
+        { id: "ours", enabled: true, conditions: { prefix: "" } },
+      ],
+    });
+    expect(await manager.lifecycleRuleIds("lake")).toEqual(["Default Multipart Abort Rule", "ours"]);
+    mockLifecycleGet.mockResolvedValueOnce({ rules: [] });
+    expect(await manager.lifecycleRuleIds("lake")).toEqual([]);
+    mockLifecycleGet.mockRejectedValueOnce({ status: 404 });
+    expect(await manager.lifecycleRuleIds("lake")).toEqual([]);
+  });
+
+  it("disableDataCatalog disables the bucket's catalog, and a bucket or catalog already gone is not an error", async () => {
+    mockCatalogDisable.mockResolvedValueOnce(undefined);
+    await manager.disableDataCatalog("lake");
+    expect(mockCatalogDisable).toHaveBeenCalledWith("lake", { account_id: "acct-1" });
+    mockCatalogDisable.mockRejectedValueOnce({ status: 404 });
+    await expect(manager.disableDataCatalog("lake")).resolves.toBeUndefined();
+  });
+
+  it("abortIncompleteUploadsAfter replaces its own rule when the age differs", async () => {
+    const stale = {
+      id: "pithy-abort-incomplete-uploads",
+      enabled: true,
+      conditions: { prefix: "" },
+      abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 999 } },
+    };
+    mockLifecycleGet.mockResolvedValue({ rules: [stale] });
+    mockLifecycleUpdate.mockResolvedValue({});
+    expect(await manager.abortIncompleteUploadsAfter("lake", 86400, "pithy-abort-incomplete-uploads")).toBe("set");
+    expect(mockLifecycleUpdate.mock.calls[0]?.[1].rules).toEqual([
+      { ...stale, abortMultipartUploadsTransition: { condition: { type: "Age", maxAge: 86400 } } },
+    ]);
+  });
+
+  it("deleteBucketIfEmpty answers deleted, missing, or not_empty on R2's 409 10008", async () => {
+    mockDelete.mockResolvedValueOnce({});
+    expect(await manager.deleteBucketIfEmpty("lake")).toBe("deleted");
+    mockDelete.mockRejectedValueOnce({ status: 404 });
+    expect(await manager.deleteBucketIfEmpty("lake")).toBe("missing");
+    mockDelete.mockRejectedValueOnce({
+      status: 409,
+      errors: [{ code: 10008, message: "The bucket you tried to delete (lake) is not empty." }],
+    });
+    expect(await manager.deleteBucketIfEmpty("lake")).toBe("not_empty");
+    mockDelete.mockRejectedValueOnce({ status: 409, errors: [{ code: 10999, message: "something else" }] });
+    await expect(manager.deleteBucketIfEmpty("lake")).rejects.toBeInstanceOf(CloudflareRequestError);
+  });
+
+  it("emptyBucket deletes every object over the API, page by page, and answers how many", async () => {
+    mockGet
+      .mockResolvedValueOnce({
+        result: [{ key: "a/1" }, { key: "a b/2" }],
+        result_info: { cursor: "c1", is_truncated: true },
+      })
+      .mockResolvedValueOnce({ result: [{ key: "z" }], result_info: { is_truncated: false } });
+    mockRawDelete.mockResolvedValue({});
+    expect(await manager.emptyBucket("lake")).toBe(3);
+    expect(mockGet).toHaveBeenNthCalledWith(1, "/accounts/acct-1/r2/buckets/lake/objects", {
+      query: { per_page: 1000 },
+    });
+    expect(mockGet).toHaveBeenNthCalledWith(2, "/accounts/acct-1/r2/buckets/lake/objects", {
+      query: { per_page: 1000, cursor: "c1" },
+    });
+    expect(mockRawDelete.mock.calls.map((call) => call[0])).toEqual([
+      "/accounts/acct-1/r2/buckets/lake/objects/a%2F1",
+      "/accounts/acct-1/r2/buckets/lake/objects/a%20b%2F2",
+      "/accounts/acct-1/r2/buckets/lake/objects/z",
+    ]);
+  });
+
+  it("emptyBucket counts a bucket already gone as empty", async () => {
+    mockGet.mockRejectedValue({ status: 404 });
+    expect(await manager.emptyBucket("gone")).toBe(0);
   });
 
   it("wraps an SDK failure as CloudflareRequestError", async () => {

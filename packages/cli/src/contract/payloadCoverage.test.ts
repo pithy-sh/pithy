@@ -127,6 +127,7 @@ const OPEN_SUBTREES = [
   "doctor: $.hostBindings|0",
   "doctor: $.hostBindings|0.stale[]",
   "doctor: $.localDelivery|0",
+  "doctor: $.localLakehouse|0",
   "doctor: $.origins|0",
   "doctor: $.origins|0.drift[]",
   "doctor: $.paymentsAllowances|0",

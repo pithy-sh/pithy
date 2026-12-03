@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { defineCapability } from "@pithy-sh/core/src/capability/capability";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { Migration } from "kysely/migration";
@@ -111,6 +114,52 @@ describe("seedProject", () => {
       } finally {
         await store.dispose();
       }
+    });
+
+    test("in dev, empties the local lakehouse beside the local D1, and a plain seed leaves it", async () => {
+      await h.writeWrangler(localWrangler);
+      const capabilities = [dataCapability()];
+      await migrateProject({
+        account: null,
+        workers: [h.api(capabilities)],
+        projectDir: h.projectDir,
+        env: "dev",
+        project: "acme",
+      });
+      const basin = join(h.projectDir, ".wrangler", "state", "v3", "basin");
+      await mkdir(basin, { recursive: true });
+      await writeFile(join(basin, "lakehouse-analytics.duckdb"), "rows");
+      const base = { account: null, project: "acme", workers: [h.api(capabilities)], projectDir: h.projectDir };
+
+      await seedProject({ ...base, env: "dev" });
+      expect(existsSync(join(basin, "lakehouse-analytics.duckdb"))).toBe(true);
+
+      await seedProject({ ...base, env: "dev", redo: true });
+      expect(existsSync(basin)).toBe(false);
+      expect(existsSync(join(h.projectDir, ".wrangler", "state", "v3", "d1"))).toBe(true);
+    });
+
+    test("in dev, --redo clears the local lakehouse through one seam, which a running session answers itself", async () => {
+      await h.writeWrangler(localWrangler);
+      const capabilities = [dataCapability()];
+      await migrateProject({
+        account: null,
+        workers: [h.api(capabilities)],
+        projectDir: h.projectDir,
+        env: "dev",
+        project: "acme",
+      });
+      const cleared: string[] = [];
+      await seedProject({
+        account: null,
+        project: "acme",
+        workers: [h.api(capabilities)],
+        projectDir: h.projectDir,
+        env: "dev",
+        redo: true,
+        clearLakehouse: async (dir) => void cleared.push(dir),
+      });
+      expect(cleared).toEqual([h.projectDir]);
     });
 
     test("drops and recreates the schema — a hand-inserted row is gone afterwards", async () => {

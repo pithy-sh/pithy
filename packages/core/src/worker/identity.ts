@@ -58,6 +58,13 @@ export const BASE_URL_VAR = "BASE_URL";
 export const WORKER_ORIGIN_VAR = "PITHY_WORKER_ORIGIN";
 
 /**
+ * The var `pithy dev` publishes to every Worker it runs when the project composes a lakehouse: the local lakehouse
+ * service's loopback origin, with the session's token as its password. `@pithy-sh/lakehouse` reads it only when
+ * `ENVIRONMENT` is `dev`, and `@pithy-sh/vite`'s `devWorkerConfig()` hands it on to a Worker a dev server runs.
+ */
+export const LAKEHOUSE_ORIGIN_VAR = "PITHY_LAKEHOUSE_ORIGIN";
+
+/**
  * The var naming the Worker itself: its `apps/<name>` **directory** name, not its deploy name.
  *
  * The directory name is the identity everything else already keys on — the `apps/*` registry, the

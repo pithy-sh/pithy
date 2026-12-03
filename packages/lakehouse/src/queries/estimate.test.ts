@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { basinPlan } from "@pithy-sh/basin/src/emulator/explain";
 import { explainSuccess } from "@pithy-sh/basin/src/testing/probe";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, test } from "vitest";
@@ -42,6 +43,11 @@ describe("planEstimate", () => {
     expect(codeOf(() => planEstimate([{ plan: "not json" }]))).toBe("core/upstream_failed");
     expect(codeOf(() => planEstimate([{ plan: JSON.stringify({ name: "EmptyExec" }) }]))).toBe("core/upstream_failed");
     expect(codeOf(() => planEstimate([]))).toBe("core/upstream_failed");
+  });
+
+  test("refuses the local store's answer to a plan it could not read, rather than reading it as free", async () => {
+    const unknown = await basinPlan([{ name: "TABLE_SCAN", extra_info: { Table: "memory.a.t" } }], async () => 8);
+    expect(codeOf(() => planEstimate([{ plan: JSON.stringify(unknown) }]))).toBe("core/upstream_failed");
   });
 
   test("a node whose bytes is not a number is not a scan", () => {

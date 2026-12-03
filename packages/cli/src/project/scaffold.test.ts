@@ -1334,6 +1334,10 @@ describe("the gate on the gate", () => {
       "Discards the fork it is about to re-copy under `--force`, on the exact path `ensureScaffoldPath(projectDir, dest)` cleared on the line above and `pathExists` then confirmed with an `lstat`. The gate is there; only the `rm` is local.",
     "cli/src/migrations/localStateCopy.ts":
       "Removes the copy of the local D1 store a `pithy migrate --dry-run` read, on the path `mkdtemp` under `os.tmpdir()` handed back — never a path an adopter named and never one inside a project. The copy exists so that opening Miniflare cannot write to the project's own store, and it must leave nothing behind.",
+    "cli/src/lakehouse/local.ts":
+      "Removes the local lakehouse's own state directory, `<root>/.wrangler/state/v3/basin`, composed from `localDevStateRoot` and no name anybody gave, when `pithy seed --env dev --redo` resets the local wrangler state and no `pithy dev` is running. A running session holds the files, so it is asked to empty them itself instead, and this never runs under it.",
+    "lakehouse/src/local/service.ts":
+      "`reset()` removes the directory the local lakehouse keeps its DuckDB files in, `<persistTo>/v3/basin`, after closing every one of them: the directory the service itself composed from wrangler's `--persist-to`, and recreated by the sync on the next line.",
     "cli/src/plan/shadow.ts":
       "Removes the private copy a dry run made its writes in, on the path `mkdtemp` under `os.tmpdir()` handed back and `realpath` resolved — never a path an adopter named and never one inside a project. `removeScaffoldPath` guards a path inside a project being scaffolded, and this is the opposite: a directory this module created, owns outright, and must leave nothing of.",
   };

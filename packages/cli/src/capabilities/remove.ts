@@ -7,9 +7,11 @@ import type { BindingSpec } from "@pithy-sh/core/src/capability/bindings";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { appliedTestBindings } from "@pithy-sh/core/src/capability/testBinding";
 import { ConflictError, InternalError } from "@pithy-sh/core/src/error/pithyError";
+import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { PRESENCE_ROOM_CLASS, PRESENCE_ROOM_MODULE } from "@pithy-sh/core/src/presence/declaration";
 import type { CliAuditEmit } from "../audit/cliAudit";
 import type { CloudflareAccountSelection } from "../cloudflare/config";
+import { clearLocalLakehouse } from "../lakehouse/local";
 import { type DatabaseRun, dropCapabilityTables } from "../migrations/run";
 import { appendDeletedClassMigration, type WranglerStanza } from "../project/bindingEntries";
 import { installedPackageBase, uninstallDirFor } from "../project/installedPackage";
@@ -387,6 +389,19 @@ function tablesRemain(target: Capability | undefined, dropped: DatabaseRun[] | u
   return !dropped || dropped.every((run) => run.results.length === 0) ? declaresMigrations : false;
 }
 
+/**
+ * Empty what a capability keeps locally outside D1, after a `dev` drop of its tables. Lakehouse keeps its local
+ * tables in `v3/basin/`, beside the local D1, so its `dev` drop empties them too; no other capability keeps any.
+ */
+export async function dropLocalData(
+  capability: Capability,
+  env: string,
+  projectDir: string,
+  clear: (projectDir: string) => Promise<unknown> = clearLocalLakehouse,
+): Promise<void> {
+  if (capability.name === "lakehouse" && env === LOCAL_ENVIRONMENT) await clear(projectDir);
+}
+
 /** Injectable side effects, so the orchestration is testable without a real drop/uninstall/delete. */
 export interface RemoveSteps {
   /** Every capability wired into the target Worker (default: its loaded `pithy.config.ts`). */
@@ -458,6 +473,11 @@ export interface DefaultRemoveStepsOptions {
   /** Every capability wired into the target Worker. */
   loadCapabilities: () => Promise<Capability[]>;
   /**
+   * Empty the local lakehouse, which a `dev` `--drop` of lakehouse does with its local data (default:
+   * {@link clearLocalLakehouse}).
+   */
+  clearLakehouse?: (projectDir: string) => Promise<unknown>;
+  /**
    * The spawner the uninstall, and the root install after a root `devDependency` is taken out, run (tests inject a
    * stub); defaults to the real package manager.
    */
@@ -509,8 +529,8 @@ export function defaultRemoveSteps(options: DefaultRemoveStepsOptions): RemoveSt
     // The composition from the same loader the orchestration reads, never from the call site: the retained
     // count is taken over everything the Worker wires, and a caller handing over the capability alone would
     // count what it declares — nothing, beside a vault.
-    dropTables: async (capability, env) =>
-      dropCapabilityTables({
+    dropTables: async (capability, env) => {
+      const runs = await dropCapabilityTables({
         capability,
         composition: await options.loadCapabilities(),
         workerDir,
@@ -519,7 +539,10 @@ export function defaultRemoveSteps(options: DefaultRemoveStepsOptions): RemoveSt
         project: options.project,
         account: options.account,
         ...(options.destroyRetained !== undefined ? { destroyRetained: options.destroyRetained } : {}),
-      }),
+      });
+      await dropLocalData(capability, env, projectDir, options.clearLakehouse);
+      return runs;
+    },
     uninstall: (pkg) =>
       uninstallPackage({ projectDir, workerDir, pkg, ...(options.run !== undefined ? { run: options.run } : {}) }),
     // Gated. This is `apps/<worker>/capabilities/<cap>` — four segments Pithy composed out of
