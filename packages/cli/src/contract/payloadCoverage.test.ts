@@ -126,6 +126,7 @@ const OPEN_SUBTREES = [
   "doctor: $.featureRatelimitIds|0",
   "doctor: $.hostBindings|0",
   "doctor: $.hostBindings|0.stale[]",
+  "doctor: $.keptSnapshots|0",
   "doctor: $.localDelivery|0",
   "doctor: $.localLakehouse|0",
   "doctor: $.origins|0",

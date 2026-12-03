@@ -580,6 +580,9 @@ export const DOCTOR_GATES: { readonly [K in keyof DoctorReport]-?: DoctorGate } 
   localLakehouse: {
     reportsOnly: `The DuckDB packages are the install's state, and ${commandName("dev")} refuses on its own without them.`,
   },
+  keptSnapshots: {
+    reportsOnly: "A table that keeps every snapshot is a choice its definition states, not a fault.",
+  },
   duplicateCapabilities: {
     reportsOnly: "Both declarations install and resolve, so the drift between them has not happened yet.",
   },

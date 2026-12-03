@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import type { CatalogClient } from "@pithy-sh/basin/src/catalog/client";
+import type { Catalog, CatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import type { PipelinesClient, Sink } from "@pithy-sh/basin/src/pipelines/client";
 import type { CutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { sync as basinSync, type SyncAction, type SyncOptions, type SyncResult } from "@pithy-sh/basin/src/sync/sync";
 import { type PermissionKey, resolvePermissionKeys } from "@pithy-sh/cloudflare/src/tokens/permissions";
 import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
+import {
+  type AppliedSnapshotExpiration,
+  DEFAULT_SNAPSHOT_EXPIRATION,
+  snapshotExpirationOf,
+  withSnapshotExpiration,
+} from "../define/expiration";
 import { kebabName, type LakehouseDefinition, streamBindingName } from "../define/lakehouse";
 import { isBasinError, translated } from "../error/wrap";
 import { type LakehouseLock, type Lockfile, lockEntry, withLockEntry, withoutLockEntry } from "../lock/lockfile";
@@ -71,6 +77,11 @@ export interface LakehouseSyncReport {
   readonly bucket: string;
   readonly bucketCreated: boolean;
   readonly catalogEnabled: boolean;
+  /**
+   * Whether this run set the catalog's snapshot expiration: turned it on, or brought its age and count to seven days
+   * and one kept. False when it already was.
+   */
+  readonly snapshotExpirationEnabled: boolean;
   /** Every action `sync()` took. An unchanged run takes none. */
   readonly actions: readonly SyncAction[];
   readonly tables: readonly SyncedTable[];
@@ -148,10 +159,11 @@ export function featureLakehouseNames(
 }
 
 /**
- * How long a sink is retried while the token minted for it propagates: Basin checks a new sink's token against the
- * catalog, and for some seconds after the mint the catalog answers 403 for a token Cloudflare already verifies.
+ * How long a call carrying a freshly minted token is retried while the token propagates: for some seconds after the
+ * mint, Basin refuses a token Cloudflare already verifies. A sink's catalog check answers 403, and storing the
+ * catalog's maintenance credential answers 30004.
  */
-export const SINK_TOKEN_RETRY = { attempts: 13, intervalMs: 5_000 } as const;
+export const TOKEN_PROPAGATION_RETRY = { attempts: 13, intervalMs: 5_000 } as const;
 
 /** Basin refusing a sink because the catalog check behind it got a 403 for the sink's token. */
 function catalogRefusedSinkToken(error: unknown): boolean {
@@ -162,15 +174,36 @@ function catalogRefusedSinkToken(error: unknown): boolean {
   );
 }
 
+/** Basin refusing a maintenance credential it cannot validate yet: `400`, code `30004`. */
+function catalogRefusedCredential(error: unknown): boolean {
+  return isBasinError(error) && error.status === 400 && error.code === 30004;
+}
+
+/** Run `work`, retrying for {@link TOKEN_PROPAGATION_RETRY} while `refused` says its fresh token has not propagated. */
+async function oncePropagated<T>(
+  work: () => Promise<T>,
+  refused: (error: unknown) => boolean,
+  wait: (ms: number) => Promise<void>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (attempt >= TOKEN_PROPAGATION_RETRY.attempts || !refused(error)) throw error;
+      await wait(TOKEN_PROPAGATION_RETRY.intervalMs);
+    }
+  }
+}
+
 const timer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * Basin Pipelines with two changes: each sink is created with a token of its own, minted for it and held only by the
  * sink, and a deleted sink deletes that token. A sink Basin refuses while its fresh token propagates is retried for
- * {@link SINK_TOKEN_RETRY} with the same token. The operator's credential is never handed to a sink: a session expires,
- * and a sink keeps the token it was made with. A sink's token is named for the sink, so a sink this run has not listed
- * is looked up by id before it is deleted: a sync that only retires, as the one after `--keep-superseded` does, lists
- * nothing else.
+ * {@link TOKEN_PROPAGATION_RETRY} with the same token. The operator's credential is never handed to a sink: a session
+ * expires, and a sink keeps the token it was made with. A sink's token is named for the sink, so a sink this run has
+ * not listed is looked up by id before it is deleted: a sync that only retires, as the one after `--keep-superseded`
+ * does, lists nothing else.
  */
 function sinkTokens(
   pipelines: PipelinesClient,
@@ -188,16 +221,13 @@ function sinkTokens(
     listSinks: async () => [...remember(await pipelines.listSinks())],
     createSink: async (sink) => {
       const catalogToken = (await mint(sink.name)).value;
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          const created = await pipelines.createSink({ ...sink, catalogToken });
-          remember([created]);
-          return created;
-        } catch (error) {
-          if (attempt >= SINK_TOKEN_RETRY.attempts || !catalogRefusedSinkToken(error)) throw error;
-          await wait(SINK_TOKEN_RETRY.intervalMs);
-        }
-      }
+      const created = await oncePropagated(
+        () => pipelines.createSink({ ...sink, catalogToken }),
+        catalogRefusedSinkToken,
+        wait,
+      );
+      remember([created]);
+      return created;
     },
     deleteSink: async (id) => {
       if (!names.has(id)) remember(await pipelines.listSinks());
@@ -210,17 +240,57 @@ function sinkTokens(
 }
 
 /**
- * Make sure the bucket's Basin Catalog is on. Answers whether this call turned it on, and whether the catalog holds a
- * maintenance credential.
+ * Make sure the bucket's Basin Catalog is on. Answers whether this call turned it on, whether the catalog holds a
+ * maintenance credential, and the catalog as it was found, when it was on.
  */
-async function ensureCatalog(catalog: CatalogClient): Promise<{ enabled: boolean; credentialStored: boolean }> {
+async function ensureCatalog(
+  catalog: CatalogClient,
+): Promise<{ enabled: boolean; credentialStored: boolean; found: Catalog | undefined }> {
   const found = await catalog.get().catch((error: unknown) => {
     if (isBasinError(error) && error.kind === "not_found") return undefined;
     throw error;
   });
-  if (found?.status === "active") return { enabled: false, credentialStored: found.credential_status === "present" };
+  if (found?.status === "active") {
+    return { enabled: false, credentialStored: found.credential_status === "present", found };
+  }
   await catalog.enable();
-  return { enabled: true, credentialStored: false };
+  return { enabled: true, credentialStored: false, found: undefined };
+}
+
+/**
+ * Turn snapshot expiration on for the whole catalog, which Basin requires before any table's, at
+ * {@link DEFAULT_SNAPSHOT_EXPIRATION}, which governs a table until sync gives it its own. A catalog already on at
+ * another age or count is brought to it. Answers whether this call set it.
+ */
+async function ensureCatalogExpiration(catalog: CatalogClient, found: Catalog | undefined): Promise<boolean> {
+  const current = found?.maintenance_config?.snapshot_expiration;
+  if (
+    current?.state === "enabled" &&
+    current.max_snapshot_age === DEFAULT_SNAPSHOT_EXPIRATION.maxSnapshotAge &&
+    current.min_snapshots_to_keep === DEFAULT_SNAPSHOT_EXPIRATION.minSnapshotsToKeep
+  ) {
+    return false;
+  }
+  await catalog.setCatalogMaintenance({
+    snapshot_expiration: {
+      state: "enabled",
+      max_snapshot_age: DEFAULT_SNAPSHOT_EXPIRATION.maxSnapshotAge,
+      min_snapshots_to_keep: DEFAULT_SNAPSHOT_EXPIRATION.minSnapshotsToKeep,
+    },
+  });
+  return true;
+}
+
+/** Each table's snapshot expiration, for every table whose versions all have their table, so sync applied it to each. */
+function appliedExpiration(definition: LakehouseDefinition, actions: readonly SyncAction[]): AppliedSnapshotExpiration {
+  const waiting = new Set(
+    actions.filter((action) => action.action === "maintenance-waits-for-table").map((action) => action.table),
+  );
+  return Object.fromEntries(
+    definition.tables
+      .filter((table) => !waiting.has(table.name))
+      .map((table) => [table.name, snapshotExpirationOf(table)]),
+  );
 }
 
 function samePermissions(a: readonly string[], b: readonly string[]): boolean {
@@ -234,7 +304,8 @@ function samePermissions(a: readonly string[], b: readonly string[]): boolean {
  * credential, the account holds a token of the name, and both match the record, nothing is minted. Otherwise the token
  * is deleted and minted afresh, so a failed store leaves a token the record does not name, and the next run replaces
  * it; a writer set that resolves to other groups since the mint, whether a key or its groups changed, gets a token with
- * the new groups, since a roll keeps the old ones.
+ * the new groups, since a roll keeps the old ones. A store Basin refuses while the fresh token propagates is retried
+ * for {@link TOKEN_PROPAGATION_RETRY}.
  */
 async function ensureMaintenanceToken(
   seams: LakehouseSyncSeams,
@@ -255,20 +326,22 @@ async function ensureMaintenanceToken(
   }
   if (held !== null) await seams.deleteToken(name);
   const minted = await seams.mintToken(name, LAKEHOUSE_WRITER_PERMISSIONS);
-  await catalog.storeCredential(minted.value);
+  await oncePropagated(() => catalog.storeCredential(minted.value), catalogRefusedCredential, seams.wait ?? timer);
   return { tokenId: minted.id, permissions: groups };
 }
 
 /**
  * Bring one lakehouse in one environment in line with its tables, and return the new lockfile and what was done.
  *
- * It makes the bucket `<project>-<env>-lakehouse-<name>` and turns its Basin Catalog on when either is missing, then
- * runs `@pithy-sh/basin`'s `sync()` against the lockfile's last manifest: a table whose schema changed gets a new
- * stream, sink, pipeline and table, a superseded version's write path is retired, and an unchanged table is left as it
- * is, so a second run does nothing. Every sink writes with a token of its own; a catalog whose tables declare
- * maintenance stores one more for compaction, minted only when the catalog holds no credential or the token the
- * lockfile records is gone or carries other permission groups, so a rerun mints nothing. Every Basin failure is a
- * `PithyError`.
+ * It makes the bucket `<project>-<env>-lakehouse-<name>` and turns its Basin Catalog on when either is missing, stores
+ * the catalog's maintenance credential, and turns snapshot expiration on for the catalog. It then runs
+ * `@pithy-sh/basin`'s `sync()` against the lockfile's last manifest: a table whose schema changed gets a new stream,
+ * sink, pipeline and table, a superseded version's write path is retired, and an unchanged table is left as it is, so
+ * a second run does nothing. Every table expires snapshots at {@link DEFAULT_SNAPSHOT_EXPIRATION} unless its
+ * definition sets its own or opts out, applied once its table exists, so an erased row's bytes leave R2. Every sink
+ * writes with a token of its own; the maintenance credential is one more, minted only when the catalog holds no
+ * credential or the token the lockfile records is gone or carries other permission groups, so a rerun mints nothing.
+ * Every Basin failure is a `PithyError`.
  */
 export async function syncLakehouse(
   options: SyncLakehouseOptions,
@@ -281,10 +354,15 @@ export async function syncLakehouse(
 
     const bucketCreated = await seams.ensureBucket(bucket);
     const catalog = seams.catalog(bucket);
-    const { enabled: catalogEnabled, credentialStored } = await ensureCatalog(catalog);
-    const maintenance = definition.tables.some((table) => table.maintenance !== undefined)
-      ? await ensureMaintenanceToken(seams, catalog, names.maintenanceToken, credentialStored, previous?.maintenance)
-      : undefined;
+    const { enabled: catalogEnabled, credentialStored, found } = await ensureCatalog(catalog);
+    const maintenance = await ensureMaintenanceToken(
+      seams,
+      catalog,
+      names.maintenanceToken,
+      credentialStored,
+      previous?.maintenance,
+    );
+    const snapshotExpirationEnabled = await ensureCatalogExpiration(catalog, found);
 
     const pipelines = sinkTokens(
       seams.pipelines,
@@ -293,7 +371,7 @@ export async function syncLakehouse(
       seams.wait ?? timer,
     );
     const result = await (seams.sync ?? basinSync)({
-      tables: definition.tables,
+      tables: definition.tables.map(withSnapshotExpiration),
       ...(previous === undefined ? {} : { versions: previous.versions }),
       accountId: options.accountId,
       bucket,
@@ -310,7 +388,8 @@ export async function syncLakehouse(
       bucket,
       prefix,
       versions: result.versions,
-      ...(maintenance === undefined ? {} : { maintenance }),
+      maintenance,
+      snapshotExpiration: appliedExpiration(definition, result.actions),
     };
     const tables = definition.tables.flatMap((table): SyncedTable[] => {
       const newest = result.versions.tables[table.name]?.versions.at(-1);
@@ -326,7 +405,15 @@ export async function syncLakehouse(
     });
     return {
       lock: withLockEntry(options.lock, env, definition.name, entry),
-      report: { lakehouse: definition.name, bucket, bucketCreated, catalogEnabled, actions: result.actions, tables },
+      report: {
+        lakehouse: definition.name,
+        bucket,
+        bucketCreated,
+        catalogEnabled,
+        snapshotExpirationEnabled,
+        actions: result.actions,
+        tables,
+      },
     };
   }, "sync");
 }

@@ -24,10 +24,11 @@ export interface TableMaintenance {
   /** Compact small data files toward this size, in MB, from 64 to 512. */
   readonly compaction?: { readonly targetSizeMb: number };
   /**
-   * Expire snapshots older than `maxSnapshotAge` (such as `"7d"`), always keeping the newest
-   * `minSnapshotsToKeep`. Needs snapshot expiration on at the catalog level too.
+   * Expire snapshots older than `maxSnapshotAge`, a whole number and `d`, `h`, `m` or `s` (such as `"7d"`),
+   * always keeping the newest `minSnapshotsToKeep`. Needs snapshot expiration on at the catalog level too. `false`
+   * turns it off for the table, which then keeps every snapshot and every file they reference, deleted rows included.
    */
-  readonly snapshotExpiration?: { readonly maxSnapshotAge: string; readonly minSnapshotsToKeep: number };
+  readonly snapshotExpiration?: { readonly maxSnapshotAge: string; readonly minSnapshotsToKeep: number } | false;
 }
 
 type Discriminated = z.ZodDiscriminatedUnion<readonly z.ZodObject[], string>;
@@ -250,18 +251,23 @@ function checkMaintenance(name: string, maintenance: TableMaintenance | undefine
     throw new BasinError("invalid_table", `${name}: compaction.targetSizeMb is ${target}. Basin takes 64 to 512.`);
   }
   const expiry = maintenance?.snapshotExpiration;
-  if (
-    expiry !== undefined &&
-    (!/^\d+[mhd]$/.test(expiry.maxSnapshotAge) ||
-      !Number.isInteger(expiry.minSnapshotsToKeep) ||
-      expiry.minSnapshotsToKeep < 1)
-  ) {
+  if (expiry === undefined || expiry === false) return;
+  if (!SNAPSHOT_AGE.test(expiry.maxSnapshotAge)) {
+    throw new BasinError(
+      "invalid_table",
+      `${name}: snapshotExpiration.maxSnapshotAge is "${expiry.maxSnapshotAge}". Basin takes a whole number and d, h, m or s, such as "7d".`,
+    );
+  }
+  if (!Number.isInteger(expiry.minSnapshotsToKeep) || expiry.minSnapshotsToKeep < 1) {
     throw new BasinError(
       "invalid_table",
       `${name}: snapshotExpiration takes an age such as "7d" and at least one snapshot to keep.`,
     );
   }
 }
+
+/** A snapshot age as Basin Catalog's maintenance API takes one: days, hours, minutes or seconds. */
+const SNAPSHOT_AGE = /^\d+[dhms]$/;
 
 /**
  * The columns a window option names, each a field of every variant, non-nullable and scalar. A

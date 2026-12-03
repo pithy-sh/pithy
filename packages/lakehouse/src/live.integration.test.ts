@@ -163,7 +163,9 @@ describe.skipIf(!live)("live lakehouse", () => {
       "create-sink",
       "create-pipeline",
       "mint-version",
+      "maintenance-waits-for-table",
     ]);
+    expect(first.report.snapshotExpirationEnabled).toBe(true);
     const again = await syncLakehouse({
       project: "pithy",
       env: "prod",
@@ -173,7 +175,8 @@ describe.skipIf(!live)("live lakehouse", () => {
       lock,
       seams,
     });
-    expect(again.report.actions).toEqual([]);
+    expect(again.report.actions.map((action) => action.action)).toEqual(["maintenance-waits-for-table"]);
+    expect(again.report.snapshotExpirationEnabled).toBe(false);
 
     const entry = lockEntry(lock, "prod", "telemetry");
     if (entry === undefined) throw new Error("sync wrote no lock entry");

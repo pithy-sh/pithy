@@ -304,6 +304,59 @@ describe("sync", () => {
         "set-maintenance",
       ]);
     });
+
+    it("turns snapshot expiration off on a table that keeps its snapshots, with the catalog's on or off", async () => {
+      const account = fakeAccount();
+      const table = maintained({ snapshotExpiration: false });
+      const first = await run(account, [table]);
+      account.land();
+      const second = await run(account, [table], first.versions);
+      expect(second.actions.map((action) => action.action)).toEqual(["set-maintenance"]);
+      const [key] = [...account.maintenance.keys()];
+      expect(account.maintenance.get(key as string)).toEqual({ snapshot_expiration: { state: "disabled" } });
+      expect((await run(account, [table], second.versions)).actions).toEqual([]);
+    });
+
+    it("applies a table's maintenance to every version it holds, a superseded one included", async () => {
+      const account = fakeAccount();
+      account.catalogExpiry = true;
+      const maintenance = { snapshotExpiration: { maxSnapshotAge: "1d", minSnapshotsToKeep: 1 } };
+      const first = await run(account, [gameEventsV1]);
+      account.land();
+      const v2 = { ...gameEventsV2, maintenance };
+      const second = await run(account, [v2], first.versions);
+      account.land();
+      const third = await run(account, [v2], second.versions);
+      const names = (third.versions.tables.gameEvents?.versions ?? []).map((version) => version.tableName);
+      expect(names).toHaveLength(2);
+      expect(
+        [...second.actions, ...third.actions]
+          .filter((action) => action.action === "set-maintenance")
+          .map((action) => action.name)
+          .sort(),
+      ).toEqual([...names].sort());
+      for (const name of names) {
+        expect(account.maintenance.get(`analytics.${name}`)?.snapshot_expiration).toEqual({
+          state: "enabled",
+          max_snapshot_age: "1d",
+          min_snapshots_to_keep: 1,
+        });
+      }
+      expect((await run(account, [v2], third.versions)).actions).toEqual([]);
+    });
+
+    it("turns a table's expiration off once its definition opts out", async () => {
+      const account = fakeAccount();
+      account.catalogExpiry = true;
+      const expiring = maintained({ snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } });
+      const first = await run(account, [expiring]);
+      account.land();
+      const second = await run(account, [expiring], first.versions);
+      const third = await run(account, [maintained({ snapshotExpiration: false })], second.versions);
+      expect(third.actions.map((action) => action.action)).toEqual(["set-maintenance"]);
+      const [key] = [...account.maintenance.keys()];
+      expect(account.maintenance.get(key as string)?.snapshot_expiration).toEqual({ state: "disabled" });
+    });
   });
 
   it("refuses a table whose partition spec was changed, which Basin SQL can no longer read", async () => {
@@ -469,6 +522,24 @@ describe("maintenanceMatches", () => {
     ).toBe(true);
     expect(maintenanceMatches({ interval: "1h" }, desired)).toBe(false);
     expect(maintenanceMatches({ compaction: { state: "enabled", target_size_mb: "128" } }, desired)).toBe(false);
+  });
+
+  it("matches an opt-out on the state alone, whatever age and count the table last held", () => {
+    const desired = maintenanceConfig({ snapshotExpiration: false });
+    expect(desired).toEqual({ snapshot_expiration: { state: "disabled" } });
+    expect(
+      maintenanceMatches(
+        { snapshot_expiration: { state: "disabled", max_snapshot_age: "7d", min_snapshots_to_keep: 1 } },
+        desired,
+      ),
+    ).toBe(true);
+    expect(
+      maintenanceMatches(
+        { snapshot_expiration: { state: "enabled", max_snapshot_age: "7d", min_snapshots_to_keep: 1 } },
+        desired,
+      ),
+    ).toBe(false);
+    expect(maintenanceMatches({ interval: "1h" }, desired)).toBe(false);
   });
 });
 

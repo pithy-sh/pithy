@@ -9,6 +9,13 @@ import type { Table } from "@pithy-sh/basin/src/table/define";
 import type { VersionManifest } from "@pithy-sh/basin/src/versions/manifest";
 import { ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { z } from "zod";
+import {
+  type AppliedSnapshotExpiration,
+  appliedSnapshotExpiration,
+  deletedBytesSentence,
+  LOCAL_BYTES,
+  type SnapshotExpiration,
+} from "../define/expiration";
 import { type LakehouseDefinition, type LakehouseMaterialization, materializationOf } from "../define/lakehouse";
 import { LakehouseInvalidConfigError } from "../error/errors";
 import { translated } from "../error/wrap";
@@ -28,6 +35,10 @@ export interface LakehouseTarget {
   readonly writer: TableWriter;
   readonly deleter: RowDeleter;
   readonly sql: SqlClient;
+  /** The snapshot expiration the lockfile records sync applied to every version of each table. */
+  readonly snapshotExpiration?: AppliedSnapshotExpiration;
+  /** `true` on `pithy dev`'s local emulator, where no R2 holds the lakehouse's bytes. */
+  readonly local?: boolean;
 }
 
 const Scalar = z
@@ -75,6 +86,16 @@ export interface DeleteResult {
   readonly dryRun: boolean;
   readonly deletedRows: number;
   readonly versions: DeleteReport["versions"];
+  /**
+   * The snapshot expiration sync applied to every version of the table, `null` when it keeps every snapshot and the
+   * deleted rows' bytes stay in R2, or absent when the lockfile records none.
+   */
+  readonly snapshotExpiration?: SnapshotExpiration | null;
+  /**
+   * What happens to the deleted rows' bytes in R2, as one sentence: under a dry run, what a real delete would do, and
+   * on the local emulator, that no R2 holds them.
+   */
+  readonly bytes: string;
 }
 
 /** What one materialization run did. */
@@ -186,7 +207,10 @@ function validDate(value: string): Date {
 
 /**
  * Run one of `@pithy-sh/basin`'s deletes on a lakehouse table, across every version it has. A dry run counts the rows
- * each version would lose with one query apiece and changes nothing.
+ * each version would lose with one query apiece and changes nothing. The result says when the deleted rows' bytes leave
+ * R2, by the expiration the target records sync applied to every version, that they stay when the table keeps every
+ * snapshot, which never stops the delete, or that they may stay when nothing is recorded. On the local emulator it
+ * says no R2 holds them. A dry run's sentence says what a real delete would do.
  */
 export async function runDelete(
   target: LakehouseTarget,
@@ -194,13 +218,15 @@ export async function runDelete(
   request: DeleteRequest,
   options: { readonly dryRun: boolean },
 ): Promise<DeleteResult> {
-  if (!definition.tables.some((table) => table.name === request.table)) {
+  const declared = definition.tables.find((table) => table.name === request.table);
+  if (declared === undefined) {
     throw new LakehouseInvalidConfigError({
       message: `Lakehouse ${definition.name} has no table named ${request.table}.`,
       action: `Name one of its tables: ${definition.tables.map((table) => table.name).join(", ")}.`,
     });
   }
   const before = request.operation === "expire" ? validDate(request.before) : undefined;
+  const applied = appliedSnapshotExpiration(target.snapshotExpiration, declared.name);
   const deletes = createDeletes({
     tables: definition.tables,
     versions: target.versions,
@@ -225,6 +251,8 @@ export async function runDelete(
     dryRun: options.dryRun,
     deletedRows: report.deletedRows,
     versions: report.versions,
+    ...(applied === undefined ? {} : { snapshotExpiration: applied }),
+    bytes: target.local === true ? LOCAL_BYTES : deletedBytesSentence(applied),
   };
 }
 
