@@ -36,10 +36,10 @@ One road through the API is labeled anyway. The `pithy` Claude Code plugin's `/r
 
 ## Pull requests from outside the team
 
-Welcome. A pull request merges into `main` when three things hold, and GitHub enforces all of them:
+Welcome. A pull request merges into `main` when three things hold. GitHub enforces the first and the last; the second is ours:
 
 - **The `CI` check is green**, on a branch that is up to date with `main`. You don't need to keep it up to date. When we merge, we bring your branch up to date with `main` ourselves, and CI runs again. That needs **Allow edits by maintainers** left on, which GitHub sets by default. A fork owned by an organization can't allow it, so there we ask you to merge `main` yourself. Otherwise we ask you to act only when `main` conflicts with your change, and we name the files.
-- **One maintainer has approved the change.** A push that changes it dismisses an earlier approval, so the approval is of the diff that merges.
+- **A maintainer has read the change.** We read every pull request from outside the team before it runs or merges, and review the diff that merges.
 - **Every review conversation is resolved.**
 
 **Your first pull request's CI run waits for a maintainer to approve it.** That is this repository's Actions setting for first-time contributors, not a judgment on the change: the run executes your code, so a maintainer reads the diff first. After that it runs on every push.
@@ -52,7 +52,7 @@ The pull request template asks for each of these. Link the issue your change clo
 
 The rule is a repository ruleset, committed at `.github/rulesets/main.json` and applied from it. `packages/cli/src/ci/mainRuleset.test.ts` holds that file, and the `CI` job it requires, to the rule. It does not read GitHub, so the live ruleset can drift from the file; `/vet` compares the two before every merge it performs.
 
-Repository admins bypass it — all of it, force push and deletion included. That is how `/ship` commits to `main`, and merges its own pull requests with `--admin`, while the team is solo. The release workflow's deploy key bypasses it too, which is how a release pushes its version commit; `docs/RELEASING.md` §6 has the key, and why it must stay the only write-enabled one.
+Repository admins bypass it — all of it, force push and deletion included. While the team is one maintainer the rule asks for no approval, so a pull request merges on a green `CI` check without the bypass. The release workflow's deploy key bypasses it too, which is how a release pushes its version commit; `docs/RELEASING.md` §6 has the key, and why it must stay the only write-enabled one.
 
 To change the rule, edit the file, then apply it. `gh api repos/pithy-sh/pithy/rulesets` lists the id; with no `main` ruleset listed, create it instead:
 

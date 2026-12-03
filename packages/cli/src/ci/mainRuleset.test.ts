@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, test } from "vitest";
 
 /**
- * **`main` merges a pull request only on a green `CI` check and one approving review** (#700).
+ * **`main` merges a pull request only on a green `CI` check, with every review conversation resolved** (#700).
  *
  * The rule lives in GitHub, as a repository ruleset, and a setting nobody can read in a diff is a setting
  * nobody reviews. So its definition is committed at `.github/rulesets/main.json` and applied from there,
@@ -274,9 +274,9 @@ describe("the main ruleset", () => {
     expect(checks?.strict_required_status_checks_policy).toBe(true);
   });
 
-  test("requires one approval, dismissed by a new push, and every conversation resolved", () => {
+  test("requires a pull request and every conversation resolved, and no approval while the team is one maintainer", () => {
     const review = rule("pull_request").parameters;
-    expect(review?.required_approving_review_count).toBe(1);
+    expect(review?.required_approving_review_count).toBe(0);
     expect(review?.dismiss_stale_reviews_on_push).toBe(true);
     expect(review?.require_last_push_approval).toBe(false);
     expect(review?.required_review_thread_resolution).toBe(true);
