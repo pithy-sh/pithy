@@ -35,6 +35,11 @@ export interface QueryEvent {
   readonly cached: boolean;
   /** The system job the query ran under, when it named one. */
   readonly systemJob?: string;
+  /**
+   * `true` when every table the query reads has no rows, so it was answered here with no request: its
+   * `requestId` is empty and nothing was scanned. Absent on a query Basin ran.
+   */
+  readonly answeredLocally?: true;
 }
 
 /** How a {@link BasinRuntimeDialect} is configured. */
@@ -129,20 +134,25 @@ class RuntimeConnection implements DatabaseConnection {
           durationMs: 0,
           cached: false,
         });
+        this.#report(
+          { sql, requestId: "", bytesScanned: 0, durationMs: 0, cached: false, answeredLocally: true },
+          compiled,
+        );
         return { rows: rows as R[] };
       }
       try {
         const result = await client.query(sql, options?.signal === undefined ? {} : { signal: options.signal });
         this.#options.results.set(compiled.queryId, result);
-        const systemJob = this.#options.systemJobOf?.(compiled.query);
-        this.#options.onQuery?.({
-          sql,
-          requestId: result.requestId,
-          bytesScanned: result.bytesScanned,
-          durationMs: result.durationMs,
-          cached: result.cached,
-          ...(systemJob === undefined ? {} : { systemJob }),
-        });
+        this.#report(
+          {
+            sql,
+            requestId: result.requestId,
+            bytesScanned: result.bytesScanned,
+            durationMs: result.durationMs,
+            cached: result.cached,
+          },
+          compiled,
+        );
         const columns = decoders(
           result.columns,
           this.#options.resultTypes?.get(compiled.queryId),
@@ -161,6 +171,12 @@ class RuntimeConnection implements DatabaseConnection {
         sql = next;
       }
     }
+  }
+
+  #report(event: QueryEvent, compiled: CompiledQuery): void {
+    if (this.#options.onQuery === undefined) return;
+    const systemJob = this.#options.systemJobOf?.(compiled.query);
+    this.#options.onQuery({ ...event, ...(systemJob === undefined ? {} : { systemJob }) });
   }
 
   // biome-ignore lint/correctness/useYield: a stream is refused before it starts.

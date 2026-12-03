@@ -276,6 +276,146 @@ describe("startBasinEmulator", () => {
     expect(() => emulator.stream("nothing")).toThrow(BasinError);
   });
 
+  describe("a binding made before a schema-change sync", () => {
+    const Event = z
+      .object({
+        tenantId: z.string().describe("The tenant."),
+        eventId: z.string().describe("The event."),
+        value: z.number().describe("The value."),
+        occurredAt: z.date().describe("When it happened."),
+      })
+      .describe("One event.");
+    const Noted = Event.extend({ note: z.string().nullable().describe("A note.") }).describe("One event.");
+    const events = (schema: typeof Event | typeof Noted, stream?: "fixed") =>
+      defineTable({
+        name: "events",
+        namespace: "analytics",
+        schema,
+        timeField: "occurredAt",
+        tenantField: "tenantId",
+        dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+        ...(stream === undefined ? {} : { stream }),
+      });
+    const event = (eventId: string, value: number) => ({
+      tenantId: "t1",
+      eventId,
+      value,
+      occurredAt: new Date("2026-12-01T10:00:00.000Z"),
+    });
+    const physical = (emulator: BasinEmulator, table: string) =>
+      emulator
+        .kysely<Record<string, { event_id: string | null }>>()
+        .selectFrom(`analytics.${table}`)
+        .select("event_id")
+        .where("event_id", "is not", null)
+        .orderBy("event_id")
+        .execute();
+
+    it("writes the newest version on a stable stream, the new field stored", async () => {
+      const emulator = await start({ path: root, now: clock });
+      const v1 = events(Event);
+      const v2 = events(Noted);
+      await emulator.sync([v1]);
+      const binding = emulator.stream("events");
+      const before = createBasin({
+        tables: [v1],
+        versions: emulator.versions,
+        sql: emulator.sql,
+        ingest: { bindings: { events: binding } },
+        now: clock,
+      });
+      await before.insert("events", [event("old", 1)]);
+      const m2 = await emulator.sync([v2]);
+      const b = createBasin({
+        tables: [v2],
+        versions: m2,
+        sql: emulator.sql,
+        ingest: { bindings: { events: binding } },
+        now: clock,
+      });
+      await b.insert("events", [{ ...event("new", 2), note: "hello" }]);
+
+      const rows = await b.db
+        .selectFrom("eventsDeduped")
+        .select(["eventId", "note"])
+        .where("tenantId", "=", "t1")
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .orderBy("eventId")
+        .execute();
+      expect(rows).toEqual([
+        { eventId: "new", note: "hello" },
+        { eventId: "old", note: null },
+      ]);
+      const [older, newer] = m2.tables.events?.versions ?? [];
+      expect(await physical(emulator, older?.tableName as string)).toEqual([{ event_id: "old" }]);
+      expect(await physical(emulator, newer?.tableName as string)).toEqual([{ event_id: "new" }]);
+    });
+
+    it("stays on the version it was made for on a fixed stream, as a Worker's binding to that stream does", async () => {
+      const emulator = await start({ path: root, now: clock });
+      const v1 = events(Event, "fixed");
+      const v2 = events(Noted, "fixed");
+      const first = await emulator.sync([v1]);
+      const binding = emulator.stream("events");
+      await binding.send([{ tenant_id: "t1", event_id: "old", value: 1, occurred_at: "2026-12-01T10:00:00.000Z" }]);
+      const second = await emulator.sync([v2]);
+      const [older, newer] = second.tables.events?.versions ?? [];
+      expect(newer?.streamId).not.toBe(first.tables.events?.versions[0]?.streamId);
+      await binding.send([{ tenant_id: "t1", event_id: "pinned", value: 2, occurred_at: "2026-12-01T10:00:00.000Z" }]);
+      const b = createBasin({
+        tables: [v2],
+        versions: second,
+        sql: emulator.sql,
+        ingest: { bindings: { events: emulator.stream("events") } },
+        now: clock,
+      });
+      await b.insert("events", [{ ...event("moved", 3), note: "hello" }]);
+
+      expect(await physical(emulator, older?.tableName as string)).toEqual([
+        { event_id: "old" },
+        { event_id: "pinned" },
+      ]);
+      expect(await physical(emulator, newer?.tableName as string)).toEqual([{ event_id: "moved" }]);
+    });
+
+    it("stays on the last version it followed once a sync to a fixed stream retires the stable stream", async () => {
+      const emulator = await start({ path: root, now: clock });
+      const Tagged = Noted.extend({ tag: z.string().nullable().describe("A tag.") }).describe("One event.");
+      const wire = (eventId: string) => ({
+        value: { tenant_id: "t1", event_id: eventId, value: 1, occurred_at: "2026-12-01T10:00:00.000Z" },
+      });
+      await emulator.sync([events(Event)]);
+      const binding = emulator.stream("events");
+      const silent = emulator.stream("events");
+      await binding.send([wire("one")]);
+      await emulator.sync([events(Noted)]);
+      await binding.send([wire("two")]);
+      const third = await emulator.sync([
+        defineTable({
+          name: "events",
+          namespace: "analytics",
+          schema: Tagged,
+          timeField: "occurredAt",
+          tenantField: "tenantId",
+          dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+          stream: "fixed",
+        }),
+      ]);
+      const [first, second] = third.tables.events?.versions ?? [];
+      expect(second?.streamId).toBeNull();
+      await binding.send([wire("three")]);
+      await silent.send([wire("four")]);
+
+      expect(await physical(emulator, first?.tableName as string)).toEqual([{ event_id: "one" }]);
+      expect(await physical(emulator, second?.tableName as string)).toEqual([
+        { event_id: "four" },
+        { event_id: "three" },
+        { event_id: "two" },
+      ]);
+    });
+  });
+
   it("follows the stable-stream model: one stream for life, { value } on the wire, a bare row dropped, marker rows never read", async () => {
     const emulator = await start({ path: root, now: clock });
     const first = await emulator.sync([pageViews]);

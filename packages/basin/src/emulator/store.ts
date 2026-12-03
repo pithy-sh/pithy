@@ -22,6 +22,86 @@ import { explainedQuery, explainJson } from "./explain";
 import { engineFailure, QueryRefused } from "./failure";
 import { stableLiterals } from "./stable";
 
+/** How many records one statement of a backfill names. */
+const CHUNK = 500;
+
+/** `column = value` for one key column of a version, or `undefined` when it lacks the column or the value cannot fit. */
+function keyCondition(target: StoredTable, column: string, value: unknown): string | undefined {
+  const field = target.fields.find((candidate) => candidate.name === column);
+  const literal = field === undefined ? undefined : sqlLiteral(field, value);
+  return literal === undefined ? undefined : `${quoteIdentifier(column)} = ${literal}`;
+}
+
+/** The condition that holds a row to the scope's ingest day. */
+function ingestDay(scope: BackfillScope): string {
+  const ingest = quoteIdentifier(INGEST_COLUMN);
+  return `${ingest} >= ${timestampLiteral(scope.from.getTime())} AND ${ingest} < ${timestampLiteral(scope.to.getTime())}`;
+}
+
+/**
+ * A query answering `index` when the day holds a copy of the record's key that a read keeps over it: a higher order,
+ * or an equal one ingested after `ingestAt`.
+ */
+function outrankingCopy(
+  into: string,
+  inDay: string,
+  index: number,
+  match: string,
+  order: StreamField,
+  record: Readonly<Record<string, unknown>> | undefined,
+  ingestAt: number,
+): string {
+  const column = quoteIdentifier(order.name);
+  const literal = sqlLiteral(order, record?.[order.name]) ?? "NULL";
+  const sameOrder = literal === "NULL" ? `${column} IS NULL` : `${column} = ${literal}`;
+  const higher = literal === "NULL" ? `${column} IS NOT NULL` : `${column} > ${literal}`;
+  const later = `${quoteIdentifier(INGEST_COLUMN)} > ${timestampLiteral(ingestAt)}`;
+  return `SELECT ${index} AS i WHERE EXISTS (SELECT 1 FROM ${into} WHERE ${inDay} AND ${match} AND (${higher} OR (${sameOrder} AND ${later})))`;
+}
+
+/** The indexes the {@link outrankingCopy} queries answer. */
+async function outranked(connection: DuckDBConnection, queries: readonly string[]): Promise<Set<number>> {
+  const found = new Set<number>();
+  for (let start = 0; start < queries.length; start += CHUNK) {
+    const reader = await connection.runAndReadAll(queries.slice(start, start + CHUNK).join(" UNION ALL "));
+    for (const row of reader.getRowObjects()) found.add(Number(row.i));
+  }
+  return found;
+}
+
+/** Delete the day's rows any of the key conditions names, and return how many went. */
+async function deleteMatching(
+  connection: DuckDBConnection,
+  into: string,
+  inDay: string,
+  matches: readonly string[],
+): Promise<number> {
+  let deleted = 0;
+  for (let start = 0; start < matches.length; start += CHUNK) {
+    const some = matches.slice(start, start + CHUNK).map((match) => `(${match})`);
+    deleted += (await connection.run(`DELETE FROM ${into} WHERE ${inDay} AND (${some.join(" OR ")})`)).rowsChanged;
+  }
+  return deleted;
+}
+
+/** Count the day's rows any of the key conditions names. */
+async function countMatching(
+  connection: DuckDBConnection,
+  into: string,
+  inDay: string,
+  matches: readonly string[],
+): Promise<number> {
+  let counted = 0;
+  for (let start = 0; start < matches.length; start += CHUNK) {
+    const some = matches.slice(start, start + CHUNK).map((match) => `(${match})`);
+    const reader = await connection.runAndReadAll(
+      `SELECT count(*) AS n FROM ${into} WHERE ${inDay} AND (${some.join(" OR ")})`,
+    );
+    counted += Number(reader.getRowObjects()[0]?.n ?? 0);
+  }
+  return counted;
+}
+
 /** A version's table: where its rows go, and the stream schema they are held to. */
 export interface StoredTable {
   readonly namespace: string;
@@ -327,15 +407,14 @@ export class BasinStore {
         : records.map((record) =>
             key
               .map((column) => {
-                const field = target.fields.find((candidate) => candidate.name === column);
-                const literal = field === undefined ? undefined : sqlLiteral(field, record[column]);
-                if (literal === undefined) {
+                const condition = keyCondition(target, column, record[column]);
+                if (condition === undefined) {
                   throw new BasinError(
                     "invalid_row",
                     `A row has no ${column} for ${target.namespace}.${target.table}.`,
                   );
                 }
-                return `${quoteIdentifier(column)} = ${literal}`;
+                return condition;
               })
               .join(" AND "),
           );
@@ -343,38 +422,91 @@ export class BasinStore {
     const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name), ...(stable ? [BACKFILL_COLUMN] : [])]
       .map(quoteIdentifier)
       .join(", ");
-    const ingest = quoteIdentifier(INGEST_COLUMN);
-    const inDay = `${ingest} >= ${timestampLiteral(scope.from.getTime())} AND ${ingest} < ${timestampLiteral(scope.to.getTime())}`;
-    const order = orderField === undefined ? undefined : quoteIdentifier(orderField.name);
-    const newerHeld = (index: number): string => {
-      const literal = orderField === undefined ? "NULL" : sqlLiteral(orderField, records[index]?.[orderField.name]);
-      const sameOrder = literal === "NULL" ? `${order} IS NULL` : `${order} = ${literal}`;
-      const higher = literal === "NULL" ? `${order} IS NOT NULL` : `${order} > ${literal}`;
-      const later = `${ingest} > ${timestampLiteral(ingestAt[index] as number)}`;
-      return `SELECT ${index} AS i WHERE EXISTS (SELECT 1 FROM ${into} WHERE ${inDay} AND ${matches[index]} AND (${higher} OR (${sameOrder} AND ${later})))`;
-    };
+    const inDay = ingestDay(scope);
     return this.#write(async (connection) => {
       await connection.run("BEGIN TRANSACTION");
       try {
-        const superseded = new Set<number>();
-        if (order !== undefined) {
-          for (let start = 0; start < matches.length; start += 500) {
-            const indices = matches.slice(start, start + 500).map((_, offset) => newerHeld(start + offset));
-            const reader = await connection.runAndReadAll(indices.join(" UNION ALL "));
-            for (const row of reader.getRowObjects()) superseded.add(Number(row.i));
-          }
-        }
+        const superseded =
+          orderField === undefined
+            ? new Set<number>()
+            : await outranked(
+                connection,
+                matches.map((match, index) =>
+                  outrankingCopy(into, inDay, index, match, orderField, records[index], ingestAt[index] as number),
+                ),
+              );
         const written = rows.filter((_, index) => !superseded.has(index));
-        const replacing = matches.filter((_, index) => !superseded.has(index));
-        let replaced = 0;
-        for (let start = 0; start < replacing.length; start += 500) {
-          const some = replacing.slice(start, start + 500).map((match) => `(${match})`);
-          const deleted = await connection.run(`DELETE FROM ${into} WHERE ${inDay} AND (${some.join(" OR ")})`);
-          replaced += deleted.rowsChanged;
-        }
+        const replaced = await deleteMatching(
+          connection,
+          into,
+          inDay,
+          matches.filter((_, index) => !superseded.has(index)),
+        );
         if (written.length > 0) await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${written.join(", ")}`);
         await connection.run("COMMIT");
         return { replaced, written: written.length };
+      } catch (error) {
+        await connection.run("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Clear one UTC day of an older version in one transaction, as a backfill's clear commit does on Basin: the rows of
+   * that day carrying a record's key go, and no record is written. With an order, a key whose copy a read keeps over
+   * the record stays, and the record's index is returned in `outranked`. A version lacking a key column, or a record
+   * whose key value its column cannot hold, matches no row. With `dryRun` the rows are counted and none goes. A table
+   * its sink has not made yet is Basin's 404.
+   */
+  async clearDay(
+    target: StoredTable,
+    scope: BackfillScope,
+    records: readonly Readonly<Record<string, unknown>>[],
+    options: { readonly dryRun?: boolean } = {},
+  ): Promise<{ cleared: number; outranked: number[] }> {
+    const key = scope.key;
+    if (key === undefined)
+      throw new BasinError("refused", "An older version's day is cleared by key, and none was given.");
+    if (!(await this.hasTable(target.namespace, target.table))) {
+      throw new BasinError("not_found", `iceberg table not found "${target.namespace}.${target.table}"`, {
+        status: 404,
+      });
+    }
+    const matches = records.map((record) => {
+      const conditions = key.map((column) => keyCondition(target, column, record[column]));
+      return conditions.some((condition) => condition === undefined) ? undefined : conditions.join(" AND ");
+    });
+    const orderField =
+      scope.order === undefined ? undefined : target.fields.find((field) => field.name === scope.order);
+    const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
+    const inDay = ingestDay(scope);
+    const run = async (connection: DuckDBConnection) => {
+      const beaten =
+        orderField === undefined
+          ? new Set<number>()
+          : await outranked(
+              connection,
+              matches.flatMap((match, index) => {
+                const at = Date.parse(String(records[index]?.[scope.timeColumn]));
+                return match === undefined || Number.isNaN(at)
+                  ? []
+                  : [outrankingCopy(into, inDay, index, match, orderField, records[index], at)];
+              }),
+            );
+      const clearing = matches.filter((match, index): match is string => match !== undefined && !beaten.has(index));
+      const cleared = await (options.dryRun === true
+        ? countMatching(connection, into, inDay, clearing)
+        : deleteMatching(connection, into, inDay, clearing));
+      return { cleared, outranked: [...beaten].sort((a, b) => a - b) };
+    };
+    if (options.dryRun === true) return this.#with(run);
+    return this.#write(async (connection) => {
+      await connection.run("BEGIN TRANSACTION");
+      try {
+        const result = await run(connection);
+        await connection.run("COMMIT");
+        return result;
       } catch (error) {
         await connection.run("ROLLBACK");
         throw error;

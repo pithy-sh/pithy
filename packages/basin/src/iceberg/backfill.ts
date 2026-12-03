@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { currentSnapshot } from "icebird/src/write/snapshot.js";
 import { BasinError } from "../error";
 import { BACKFILL_COLUMN, INGEST_COLUMN, MARKER_COLUMN } from "../table/naming";
 import { type BackfillScope, epochDay, partitionDay } from "./filter";
@@ -14,6 +15,7 @@ import {
   liveEntries,
   type ManifestEntry,
   readRows,
+  type ScannedTable,
   type StagedSnapshot,
   scanTable,
   specOf,
@@ -89,6 +91,39 @@ function isMarker(row: Readonly<Record<string, unknown>>): boolean {
   return row[MARKER_COLUMN] !== null && row[MARKER_COLUMN] !== undefined;
 }
 
+/** Refuses a scope that is not exactly one UTC day. */
+function checkOneDay(scope: BackfillScope): void {
+  if (
+    !(scope.from.getTime() < scope.to.getTime()) ||
+    epochDay(scope.from) !== epochDay(new Date(scope.to.getTime() - 1))
+  ) {
+    throw new BasinError("refused", "A backfill commits one UTC day at a time.");
+  }
+}
+
+/** One live data file of the scope's day, and its rows. */
+interface DayFile {
+  readonly entry: ManifestEntry;
+  readonly specId: number;
+  readonly rows: readonly Record<string, unknown>[];
+}
+
+/** Every live data file in the scope's ingest day, with its rows. Files of other days are never read. */
+async function dayFiles(metadata: IcebergTableMetadata, scan: ScannedTable, scope: BackfillScope): Promise<DayFile[]> {
+  const day = epochDay(scope.from);
+  const files: DayFile[] = [];
+  for (const { entry, specId } of liveEntries(scan)) {
+    const field = ingestDayField(metadata, specId);
+    if (field === undefined) {
+      throw new BasinError("refused", `Partition spec ${specId} is not day(${INGEST_COLUMN}).`);
+    }
+    const partition = partitionDay(entry.data_file.partition[field]);
+    if (partition !== undefined && partition !== day) continue;
+    files.push({ entry, specId, rows: await readRows(scan, entry) });
+  }
+  return files;
+}
+
 /**
  * Stage one day of a backfill into a table a sink writes, partitioned `day(__ingest_ts)`: one snapshot that
  * adds the given rows with each one's `__ingest_ts` set to its own time, so it lands in that day's
@@ -97,9 +132,9 @@ function isMarker(row: Readonly<Record<string, unknown>>): boolean {
  * With a key, every row already in that day's data files whose key a given row carries is replaced, copy-on-write:
  * a file whose every row goes is dropped whole, and one holding some is written again without them. With an order, a
  * latest-wins table's, a given row is written only when a read would keep it over every copy of its key already in
- * the day; otherwise those copies stay and it is not written. Files of other days, the live sink's among them, are
- * never read. Without a key the rows are appended and nothing is read. Returns `undefined` when there is nothing to
- * write.
+ * the day; otherwise those copies stay and it is not written. Files of other days are never read. The day's own files
+ * are read whatever wrote them, so on today's ingest day a copy the live sink landed is replaced like any other.
+ * Without a key the rows are appended and nothing is read. Returns `undefined` when there is nothing to write.
  *
  * On a stable-stream version, one carrying {@link MARKER_COLUMN}, every written row carries {@link BACKFILL_COLUMN}
  * `true`, so a read takes it whatever its ingest time, and the cutover's marker row is never replaced.
@@ -107,12 +142,7 @@ function isMarker(row: Readonly<Record<string, unknown>>): boolean {
 export async function stageBackfill(options: BackfillStageOptions): Promise<StagedBackfill | undefined> {
   const { metadata, storage, scope } = options;
   checkFormat(metadata, "Backfills");
-  if (
-    !(scope.from.getTime() < scope.to.getTime()) ||
-    epochDay(scope.from) !== epochDay(new Date(scope.to.getTime() - 1))
-  ) {
-    throw new BasinError("refused", "A backfill commits one UTC day at a time.");
-  }
+  checkOneDay(scope);
   const schema = currentSchema(metadata);
   const spec = specOf(metadata, metadata["default-spec-id"]);
   if (spec.fields.length !== 1 || ingestDayField(metadata, spec["spec-id"]) === undefined) {
@@ -155,17 +185,7 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
   let records = given;
   const key = scope.key;
   if (key !== undefined) {
-    const day = epochDay(scope.from);
-    const files: { entry: ManifestEntry; specId: number; rows: Record<string, unknown>[] }[] = [];
-    for (const { entry, specId } of liveEntries(scan)) {
-      const field = ingestDayField(metadata, specId);
-      if (field === undefined) {
-        throw new BasinError("refused", `Partition spec ${specId} is not day(${INGEST_COLUMN}).`);
-      }
-      const partition = partitionDay(entry.data_file.partition[field]);
-      if (partition !== undefined && partition !== day) continue;
-      files.push({ entry, specId, rows: await readRows(scan, entry) });
-    }
+    const files = await dayFiles(metadata, scan, scope);
     const order = scope.order;
     if (order !== undefined) {
       const held = new Map<string, Record<string, unknown>[]>();
@@ -206,4 +226,125 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
       rewrittenFiles: rewrites.length,
     },
   };
+}
+
+/** What clearing one day of an older version removed, or would remove on a dry run. */
+export interface DayClearCounts {
+  /** Rows of that day carrying a given row's key, now gone. */
+  readonly clearedRows: number;
+  /** The given rows, by index, whose key the day holds a copy of that a read keeps over them. That key's rows stay. */
+  readonly outranked: readonly number[];
+  /** Data files dropped whole: every row in them carried a given key. */
+  readonly deletedFiles: number;
+  /** Data files written again without the rows a given key named. */
+  readonly rewrittenFiles: number;
+}
+
+/** A staged clear of one day, `undefined` on a dry run or when nothing goes, and what it removes. */
+export interface StagedDayClear {
+  readonly staged: StagedSnapshot | undefined;
+  readonly counts: DayClearCounts;
+}
+
+/** How {@link stageDayClear} is called. */
+export interface DayClearOptions {
+  readonly metadata: IcebergTableMetadata;
+  readonly storage: IcebergStorage;
+  /** The day and its key. A day is cleared by key, so a scope with none is refused. */
+  readonly scope: BackfillScope;
+  /** The rows a backfill wrote into a newer version, keyed by column, as a stream takes them. */
+  readonly records: readonly Readonly<Record<string, unknown>>[];
+  /** Count what would go, and stage nothing. */
+  readonly dryRun?: boolean;
+  /** The clock the snapshot's timestamp is read from. */
+  readonly now?: () => Date;
+}
+
+/**
+ * Stage the clear of one day of an older version, after a backfill wrote that day into a newer one: every row of the
+ * day carrying a given row's key goes, copy-on-write, and nothing is written, so a read across versions holds one
+ * copy. A file whose every row goes is dropped whole, and one holding some is written again without them.
+ *
+ * Keys compare in this version's own column types. A version lacking a key column holds no copy of any key, since a
+ * read gives that column `NULL` there, and a given value its column cannot hold matches no row. With an order, a
+ * latest-wins table's, a key the day holds a copy of that a read keeps over the given row stays whole, and the given
+ * row is named in `outranked`; a version lacking the order column ranks every copy lowest. Files of other days are
+ * never read, and the cutover's marker row is never removed. The day's own files are read whatever wrote them, so on
+ * today's ingest day a copy this version's sink landed before the cutover goes like any other.
+ */
+export async function stageDayClear(options: DayClearOptions): Promise<StagedDayClear> {
+  const { metadata, storage, scope } = options;
+  checkFormat(metadata, "Backfills");
+  checkOneDay(scope);
+  const key = scope.key;
+  if (key === undefined)
+    throw new BasinError("refused", "An older version's day is cleared by key, and none was given.");
+  const none: StagedDayClear = {
+    staged: undefined,
+    counts: { clearedRows: 0, outranked: [], deletedFiles: 0, rewrittenFiles: 0 },
+  };
+  if (currentSnapshot(metadata) === undefined) return none;
+  const schema = currentSchema(metadata);
+  const fieldOf = (column: string) => schema.fields.find((field) => field.name === column);
+  if (key.some((column) => fieldOf(column) === undefined)) return none;
+  const order = scope.order === undefined ? undefined : fieldOf(scope.order);
+
+  const given = options.records.map((record) => {
+    try {
+      const row: Record<string, unknown> = {
+        [INGEST_COLUMN]: icebergValue("timestamp", record[scope.timeColumn], scope.timeColumn),
+      };
+      for (const column of key) row[column] = icebergValue(fieldOf(column)?.type, record[column], column);
+      if (order !== undefined) row[order.name] = icebergValue(order.type, record[order.name], order.name);
+      return row;
+    } catch (error) {
+      if (error instanceof BasinError && error.kind === "invalid_row") return undefined;
+      throw error;
+    }
+  });
+
+  const scan = await scanTable(metadata, storage);
+  const files = await dayFiles(metadata, scan, scope);
+  const held = new Map<string, Record<string, unknown>[]>();
+  for (const { rows } of files) {
+    for (const row of rows) {
+      if (isMarker(row)) continue;
+      const id = keyOf(row, key);
+      held.set(id, [...(held.get(id) ?? []), row]);
+    }
+  }
+  const outranked: number[] = [];
+  const keys = new Set<string>();
+  given.forEach((row, index) => {
+    if (row === undefined) return;
+    const id = keyOf(row, key);
+    if (order !== undefined && (held.get(id) ?? []).some((copy) => readKeeps(copy, row, order.name))) {
+      outranked.push(index);
+    } else keys.add(id);
+  });
+
+  const victims = new Set<ManifestEntry>();
+  const rewrites: FileWrite[] = [];
+  let clearedRows = 0;
+  for (const { entry, specId, rows } of files) {
+    const survivors = rows.filter((row) => isMarker(row) || !keys.has(keyOf(row, key)));
+    if (survivors.length === rows.length) continue;
+    clearedRows += rows.length - survivors.length;
+    victims.add(entry);
+    if (survivors.length > 0) rewrites.push(rewriteOf(metadata, entry, specId, survivors));
+  }
+  const counts = {
+    clearedRows,
+    outranked,
+    deletedFiles: victims.size - rewrites.length,
+    rewrittenFiles: rewrites.length,
+  };
+  if (options.dryRun === true || victims.size === 0) return { staged: undefined, counts };
+  const staged = await stageSnapshot(scan, {
+    removed: victims,
+    writes: rewrites,
+    operation: rewrites.length > 0 ? "overwrite" : "delete",
+    timestampMs: (options.now?.() ?? new Date()).getTime(),
+  });
+  return { staged, counts };
 }

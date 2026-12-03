@@ -93,6 +93,16 @@ export interface WindowWrite {
   readonly attempts: number;
 }
 
+/** What clearing one day of an older version did, or would do on a dry run. */
+export interface DayClear {
+  /** Rows of that day carrying a given row's key, now gone, or that would go on a dry run. */
+  readonly clearedRows: number;
+  /** The given rows, by index, whose key the day holds a copy of that a read keeps over them. That key's rows stay. */
+  readonly outranked: readonly number[];
+  /** Commits sent until one landed. 0 on a dry run and when nothing matched. */
+  readonly attempts: number;
+}
+
 /**
  * Writes one table version in one commit. Basin's goes through Basin Catalog (`createCatalogWriter` in
  * `src/materialize/catalog`); the local Basin's runs on DuckDB (`emulator.writer`).
@@ -117,6 +127,19 @@ export interface TableWriter {
     scope: BackfillScope,
     records: readonly Readonly<Record<string, unknown>>[],
   ): Promise<WindowWrite>;
+  /**
+   * Clear one UTC day of an older version of a table a sink writes, after a backfill wrote that day into a newer one:
+   * the rows of that day carrying a given row's key go, and nothing is written. With an order, a key whose copy there
+   * a read keeps over the given row stays, and the row is named in `outranked`. With `dryRun`, the rows are counted
+   * and nothing is committed. A version whose table the sink has not made yet is a `not_found`.
+   */
+  clearDay(
+    namespace: string,
+    table: string,
+    scope: BackfillScope,
+    records: readonly Readonly<Record<string, unknown>>[],
+    options?: { readonly dryRun?: boolean },
+  ): Promise<DayClear>;
 }
 
 /** What a run needs from the Basin it runs in. */

@@ -68,7 +68,7 @@ describe("localTarget", () => {
     expect(bucketPath("lakehouse-analytics", "replace-window")).toBe("/buckets/lakehouse-analytics/replace-window");
   });
 
-  test("writes windows and backfilled days through the bucket's routes, and names its bucket", async () => {
+  test("writes windows, backfilled days and cleared older days through the bucket's routes, and names its bucket", async () => {
     const { calls, fetch } = recorder((url) =>
       url.includes("/versions/")
         ? Response.json(manifest)
@@ -80,6 +80,9 @@ describe("localTarget", () => {
     expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "replace-window")}`);
     await target.writer.backfillDay("analytics", "page_views__1", {} as never, []);
     expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "backfill-day")}`);
+    await target.writer.clearDay("analytics", "page_views__0", {} as never, [], { dryRun: true });
+    expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "clear-day")}`);
+    expect(calls.at(-1)?.init?.body).toContain('"dryRun":true');
   });
 });
 

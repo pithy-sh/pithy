@@ -235,4 +235,75 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
       kind: "not_found",
     });
   });
+
+  describe("clearDay", () => {
+    const OLDER = "conversions__c0de0001";
+    const olderRow = (eventId: string, occurredAt: string) => ({
+      __ingest_ts: new Date(occurredAt),
+      event_id: eventId,
+      tenant_id: "acme",
+      session_id: "s1",
+      goal: "signup",
+      occurred_at: new Date(occurredAt),
+    });
+    const olderIds = async () =>
+      (await basin.rows(NS, OLDER)).map((row) => `${row.event_id}@${(row.__ingest_ts as Date).toISOString()}`).sort();
+
+    beforeEach(() => {
+      basin.createTable(NS, OLDER, [
+        { name: "event_id", type: "string", required: true },
+        { name: "goal", type: "string", required: true },
+        { name: "occurred_at", type: "timestamp", required: true },
+        { name: "session_id", type: "string", required: true },
+        { name: "tenant_id", type: "string", required: true },
+      ]);
+    });
+
+    it("on a dry run counts that day's rows carrying a given key and commits nothing", async () => {
+      await basin.append(NS, OLDER, [
+        olderRow("e1", "2026-11-01T09:00:00.000Z"),
+        olderRow("e2", "2026-11-01T10:00:00.000Z"),
+      ]);
+      const posts = basin.requests.filter((request) => request.method === "POST").length;
+      const counted = await writer().clearDay(NS, OLDER, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")], {
+        dryRun: true,
+      });
+      expect(counted).toEqual({ clearedRows: 1, outranked: [], attempts: 0 });
+      expect(basin.requests.filter((request) => request.method === "POST")).toHaveLength(posts);
+      expect(await olderIds()).toEqual(["e1@2026-11-01T09:00:00.000Z", "e2@2026-11-01T10:00:00.000Z"]);
+    });
+
+    it("removes them in one commit through the Iceberg REST catalog, writing no row", async () => {
+      await basin.append(NS, OLDER, [
+        olderRow("e1", "2026-11-01T09:00:00.000Z"),
+        olderRow("e2", "2026-11-01T10:00:00.000Z"),
+      ]);
+      const cleared = await writer().clearDay(NS, OLDER, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")]);
+      expect(cleared).toEqual({ clearedRows: 1, outranked: [], attempts: 1 });
+      expect(await olderIds()).toEqual(["e2@2026-11-01T10:00:00.000Z"]);
+      const again = await writer().clearDay(NS, OLDER, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")]);
+      expect(again).toEqual({ clearedRows: 0, outranked: [], attempts: 0 });
+    });
+
+    it("stages again on the fresh snapshot when a commit lands between attempts, and a missing table is a not_found", async () => {
+      await basin.append(NS, OLDER, [olderRow("e1", "2026-11-01T09:00:00.000Z")]);
+      let raced = false;
+      basin.beforeCommit = async () => {
+        if (raced) return;
+        raced = true;
+        await basin.append(NS, OLDER, [olderRow("e2", "2026-11-01T11:00:00.000Z")]);
+      };
+      const cleared = await writer().clearDay(NS, OLDER, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")]);
+      basin.beforeCommit = undefined;
+      expect(basin.commits.refused).toBe(1);
+      expect(cleared).toEqual({ clearedRows: 1, outranked: [], attempts: 2 });
+      expect(await olderIds()).toEqual(["e2@2026-11-01T11:00:00.000Z"]);
+      await expect(writer().clearDay(NS, "missing__00000000", day(NOV_1), [])).rejects.toMatchObject({
+        kind: "not_found",
+      });
+      await expect(writer().clearDay(NS, "missing__00000000", day(NOV_1), [], { dryRun: true })).rejects.toMatchObject({
+        kind: "not_found",
+      });
+    });
+  });
 });

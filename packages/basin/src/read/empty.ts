@@ -18,6 +18,7 @@ import {
   SelectionNode,
   SelectQueryNode,
   TableNode,
+  UnaryOperationNode,
   ValueNode,
   WhereNode,
 } from "kysely";
@@ -294,6 +295,51 @@ const COMPARE: Record<string, (left: number | string, right: number | string) =>
   "<=": (left, right) => left <= right,
 };
 
+/** The rows an `EXISTS` operand returns: a subquery, in parentheses or not. */
+function existsRows(node: OperationNode, ctes: ReadonlyMap<string, OperationNode>): Row[] {
+  const inner = ParensNode.is(node) ? node.node : node;
+  return SelectQueryNode.is(inner) ? rowsOf(inner, ctes) : unanswered(`an exists of a ${inner.kind}`);
+}
+
+/** The operators that compare two booleans: equality and inequality, not ordering. */
+const EQUALITY = new Set(["=", "==", "<>", "!="]);
+
+/**
+ * `IN` and `NOT IN` over a subquery, whose answer over no rows is fixed whatever value stands on the left, `NULL`
+ * included: `IN` is false and `NOT IN` true. The left is still evaluated, so it refuses what it refuses elsewhere.
+ */
+function membership(node: BinaryOperationNode, operator: string, ctes: ReadonlyMap<string, OperationNode>): boolean {
+  evaluate(node.leftOperand, ctes);
+  const inner = ParensNode.is(node.rightOperand) ? node.rightOperand.node : node.rightOperand;
+  if (!SelectQueryNode.is(inner)) return unanswered(`an ${operator} of a ${inner.kind}`);
+  if (rowsOf(inner, ctes).length > 0) return unanswered(`an ${operator} over a subquery with rows`);
+  return operator === "not in";
+}
+
+/** `NOT`, a negation, `EXISTS` and `NOT EXISTS`, with `NULL` propagating through the first two. */
+function unary(node: UnaryOperationNode, ctes: ReadonlyMap<string, OperationNode>): unknown {
+  const operator = OperatorNode.is(node.operator) ? node.operator.operator.toLowerCase() : undefined;
+  if (operator === "exists") return existsRows(node.operand, ctes).length > 0;
+  if (operator === "not exists") return existsRows(node.operand, ctes).length === 0;
+  const value = evaluate(node.operand, ctes);
+  if (operator === "not") {
+    if (value === null || typeof value === "boolean") return value === null ? null : !value;
+    return unanswered(`a not of ${typeof value}`);
+  }
+  if (operator === "-") {
+    if (value === null || typeof value === "number") return value === null ? null : 0 - value;
+    return unanswered(`a negation of ${typeof value}`);
+  }
+  return unanswered(`the operator ${operator ?? node.operator.kind}`);
+}
+
+/** `IS` and `IS NOT` against `NULL`, `TRUE` or `FALSE`, which never answer `NULL`. */
+function is(operator: string, left: unknown, right: unknown): boolean {
+  if (right !== null && typeof right !== "boolean") return unanswered(`an is of ${typeof right}`);
+  if (left !== null && typeof left !== "boolean" && right !== null) return unanswered(`an is of ${typeof left}`);
+  return (left === right) === (operator === "is");
+}
+
 /** An expression's value on the one row an aggregate makes of no rows. */
 function evaluate(node: OperationNode, ctes: ReadonlyMap<string, OperationNode>): unknown {
   if (AliasNode.is(node)) return evaluate(node.node, ctes);
@@ -321,14 +367,17 @@ function evaluate(node: OperationNode, ctes: ReadonlyMap<string, OperationNode>)
     const values = Object.values(rows[0] as Row);
     return rows.length === 1 && values.length === 1 ? values[0] : unanswered("a subquery of more than one value");
   }
+  if (UnaryOperationNode.is(node)) return unary(node, ctes);
   if (BinaryOperationNode.is(node) && OperatorNode.is(node.operator)) {
     const operator = node.operator.operator.toLowerCase();
+    if (operator === "in" || operator === "not in") return membership(node, operator, ctes);
     const left = evaluate(node.leftOperand, ctes);
     const right = evaluate(node.rightOperand, ctes);
     if (operator === "and")
       return left === false || right === false ? false : left === null || right === null ? null : true;
     if (operator === "or")
       return left === true || right === true ? true : left === null || right === null ? null : false;
+    if (operator === "is" || operator === "is not") return is(operator, left, right);
     if (operator in ARITHMETIC) {
       if (left === null || right === null) return null;
       if (typeof left === "number" && typeof right === "number") return arithmetic(operator, left, right);
@@ -339,6 +388,8 @@ function evaluate(node: OperationNode, ctes: ReadonlyMap<string, OperationNode>)
     if (left === null || right === null) return null;
     if ((typeof left === "number" || typeof left === "string") && typeof right === typeof left)
       return compare(left, right as number | string);
+    if (typeof left === "boolean" && typeof right === "boolean" && EQUALITY.has(operator))
+      return (left === right) === (operator === "=" || operator === "==");
     return unanswered(`a comparison of ${typeof left} and ${typeof right}`);
   }
   return unanswered(`a ${node.kind}`);

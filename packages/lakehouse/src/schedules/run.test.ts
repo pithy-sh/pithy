@@ -434,6 +434,7 @@ describe("a run of a schedule declared in code", () => {
       async backfillDay() {
         return { replacedRows: 0, writtenRows: 0, attempts: 1 };
       },
+      clearDay: async () => Promise.reject(new Error("a scheduled run clears no backfilled day")),
     };
     const basin = createBasin({
       tables: definition.tables,
