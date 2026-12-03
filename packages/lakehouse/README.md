@@ -93,12 +93,14 @@ app.get("/top", async (c) => {
 
 `query()` is Kysely's `selectFrom` on that table, typed from its Zod object. `c.var.lakehouse.analytics.db` is the whole Kysely instance, for a join or a funnel across tables, `c.var.lakehouse.analytics.execute(query)` returns the rows with the bytes the query scanned, and `compile(query)` returns the statement `execute` would send after every guard. Every query runs through Basin SQL with the application's one runtime token, read through `@pithy-sh/secrets` on the first query of a request and never before.
 
+A synced table that has not received a row yet reads as empty: a read returns no rows, a count returns 0, and a join or an `EXISTS` behaves as against a table with no rows. Basin creates a table's storage with its first rows, so a fresh environment's dashboards load before anything is written, and no sentinel row is needed. A query that reads only such tables is answered without Basin, which refuses a query that names no table, and that answer refuses a shape it cannot evaluate rather than guess, with `lakehouse/query_refused`. A filter or a selected column over no rows is never evaluated, so a plain read is always answered; the refusals fall on a join that keeps a row of its other side, and on the one row an aggregate with no `GROUP BY` returns, where raw SQL other than one aggregate call such as `count(*)`, most scalar functions, and a window function are refused. `@pithy-sh/basin`'s README lists them. A query that also reads a table with rows goes to Basin as usual.
+
 A query Basin would refuse is refused before it is sent, and a table with a `tenantField` refuses any query that does not filter it with `=` and bound its time field on both sides. Every failure is a `PithyError`, and no `BasinError` or `BasinSqlError` leaves the capability:
 
 | Code | Status | When |
 |---|---|---|
 | `lakehouse/invalid_row` | 400 | A row its Zod object refuses. Nothing was sent |
-| `lakehouse/query_refused` | 500 | A query the guard or Basin refuses, or one whose result passed the byte guard |
+| `lakehouse/query_refused` | 500 | A query the guard or Basin refuses, one whose result passed the byte guard, or one that reads only tables with no rows yet in a shape answered without Basin cannot evaluate |
 | `lakehouse/not_synced` | 503 | An environment or table `pithy lakehouse sync` has not reached, or a write to a table whose Zod object changed after the last sync. Nothing was sent |
 | `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, or two tables whose stream bindings share one name. With saved queries on: `queries` names a lakehouse the Worker does not declare or one without `queryRuns`, `organization` is not composed, or its role catalog does not declare `authorPower` |
 | `core/upstream_failed` | 502 | Basin failed, or refused the token: rotate `runtime` once lakehouse is composed |

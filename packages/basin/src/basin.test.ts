@@ -837,3 +837,166 @@ describe("system jobs", () => {
     ).toThrow(/systemJobs is refused/);
   });
 });
+
+describe("a table with no rows yet", () => {
+  const when = new Date("2026-11-01T10:00:00.000Z");
+  /** Both tables synced, and only page views' table created, as a sink creates one with its first rows. */
+  function fresh() {
+    const engine = sqliteBasin(
+      { format: 1, tables: { pageViews: manifest.tables.pageViews } as typeof manifest.tables },
+      () => new DatabaseSync(":memory:"),
+    );
+    engine.land("page_views__11111111", [
+      {
+        tenant_id: "acme",
+        session_id: "s1",
+        page: "/pricing",
+        page_type: "pricing",
+        referrer_host: null,
+        utm_source: null,
+        occurred_at: when,
+        __ingest_ts: when,
+      },
+    ]);
+    const b = createBasin({
+      tables: [pageViews, gameEvents, sessions, conversions],
+      versions: manifest,
+      sql: engine.client,
+      systemJobs: { "site-export": { tenants: "all" } },
+    });
+    return { engine, b };
+  }
+  const views = (b: ReturnType<typeof fresh>["b"]) =>
+    b.db
+      .selectFrom("pageViews")
+      .where("pageViews.tenantId", "=", "acme")
+      .where("pageViews.occurredAt", ">=", from)
+      .where("pageViews.occurredAt", "<", to);
+  const countGames = (b: ReturnType<typeof fresh>["b"]) =>
+    b.db.selectFrom("gameEvents").select((eb) => eb.fn.countAll<number>().as("n"));
+
+  it("joins as an empty table, and counts 0, with no error", async () => {
+    const { b } = fresh();
+    const joined = await views(b)
+      .innerJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+      .select(["pageViews.page", "gameEvents.score"])
+      .execute();
+    expect(joined).toEqual([]);
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const kept = await views(b)
+      .leftJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+      .select(["pageViews.page", "gameEvents.score"])
+      .execute();
+    expect(kept).toEqual([{ page: "/pricing", score: null }]);
+  });
+
+  it("reads EXISTS on it as false", async () => {
+    const { b } = fresh();
+    const found = await views(b)
+      .select("page")
+      .where((eb) =>
+        eb.exists(
+          eb.selectFrom("gameEvents").select("playerId").whereRef("gameEvents.playerId", "=", "pageViews.sessionId"),
+        ),
+      )
+      .execute();
+    expect(found).toEqual([]);
+    const notFound = await views(b)
+      .select("page")
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb.selectFrom("gameEvents").select("playerId").whereRef("gameEvents.playerId", "=", "pageViews.sessionId"),
+          ),
+        ),
+      )
+      .execute();
+    expect(notFound).toEqual([{ page: "/pricing" }]);
+  });
+
+  it("asks Basin once per version, then sends nothing for it, answering a query that reads only it with no request", async () => {
+    const { engine, b } = fresh();
+    expect(await countGames(b).execute()).toEqual([{ n: 0 }]);
+    const learned = engine.queries.length;
+    expect(learned).toBe(2);
+
+    const result = await b.execute(countGames(b));
+    expect(result).toEqual({ rows: [{ n: 0 }], bytesScanned: 0, durationMs: 0, requestId: "", cached: false });
+    expect(await b.db.selectFrom("gameEvents").selectAll().execute()).toEqual([]);
+    expect(engine.queries).toHaveLength(learned);
+
+    await views(b).innerJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId").select("page").execute();
+    expect(engine.queries).toHaveLength(learned + 1);
+    expect(engine.queries.at(-1)).toContain("page_views__11111111");
+    expect(engine.queries.at(-1)).not.toContain("game_events__");
+  });
+
+  it("answers parallel reads of it, each with no error, while Basin is still saying it is missing", async () => {
+    const { engine } = fresh();
+    const delayed = {
+      query: async (...args: Parameters<typeof engine.client.query>) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return engine.client.query(...args);
+      },
+    };
+    const b = createBasin({ tables: [pageViews, gameEvents], versions: manifest, sql: delayed });
+    const count = () =>
+      b.db
+        .selectFrom("gameEvents")
+        .select((eb) => eb.fn.countAll<number>().as("n"))
+        .execute();
+    const results = await Promise.all([count(), count(), b.db.selectFrom("gameEvents").selectAll().execute()]);
+    expect(results).toEqual([[{ n: 0 }], [{ n: 0 }], []]);
+  });
+
+  it("refuses a query its guard refuses on a table with rows, before anything is sent", async () => {
+    const { engine, b } = fresh();
+    await b.db
+      .selectFrom("sessions")
+      .select("sessionId")
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", from)
+      .where("startedAt", "<", to)
+      .execute();
+    const sent = engine.queries.length;
+    await expect(b.db.selectFrom("sessions").select("sessionId").execute()).rejects.toBeInstanceOf(BasinSqlError);
+    await expect(
+      b.db.selectFrom("sessions").select("sessionId").where("tenantId", "=", "acme").execute(),
+    ).rejects.toMatchObject({ missing: ["lower time bound", "upper time bound"] });
+    await expect(b.db.selectFrom("gameEvents").select("playerId").fetch(5).execute()).rejects.toBeInstanceOf(
+      BasinSqlError,
+    );
+    expect(engine.queries).toHaveLength(sent);
+  });
+
+  it("reads a latest-wins table, a deduped twin and a system job's read as empty", async () => {
+    const { b } = fresh();
+    expect(
+      await b.db
+        .selectFrom("sessions")
+        .select(["sessionId", "pageViews"])
+        .where("tenantId", "=", "acme")
+        .where("startedAt", ">=", from)
+        .where("startedAt", "<", to)
+        .execute(),
+    ).toEqual([]);
+    expect(
+      await b.db
+        .selectFrom("conversionsDeduped")
+        .select((eb) => eb.fn.countAll<number>().as("n"))
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .execute(),
+    ).toEqual([{ n: 0 }]);
+    expect(
+      await b.db
+        .selectFrom("conversions")
+        .select(["tenantId", "goal"])
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .$systemJob("site-export")
+        .execute(),
+    ).toEqual([]);
+  });
+});

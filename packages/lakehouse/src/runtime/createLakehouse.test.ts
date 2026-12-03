@@ -143,6 +143,35 @@ describe("createLakehouse", () => {
     });
   });
 
+  test("a synced table with no rows yet reads as empty, not lakehouse/not_synced, and is not asked for again", async () => {
+    const message = 'iceberg table not found "analytics.page_views__11111111"';
+    const fake = fakeFetch({
+      method: "POST",
+      url: SQL_URL,
+      reply: {
+        status: 404,
+        json: {
+          ...sqlFailures.tableMissing.body,
+          errors: [{ code: 40010, message }],
+          messages: [`[40010] ${message}`],
+        },
+      },
+    });
+    const surface = createLakehouse({ ENVIRONMENT: "prod" }, analytics, {
+      lock,
+      fetch: fake.fetch,
+      token: async () => "t",
+    });
+    const bounded = surface.pageViews
+      .query()
+      .where("tenantId", "=", "site-1")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to);
+    expect(await bounded.select("page").execute()).toEqual([]);
+    expect(await bounded.select((eb) => eb.fn.countAll<number>().as("views")).execute()).toEqual([{ views: 0 }]);
+    expect(fake.requests).toHaveLength(1);
+  });
+
   test("a table sync has not reached is lakehouse/not_synced, naming it", async () => {
     const partial = withLockEntry(EMPTY_LOCKFILE, "prod", "analytics", {
       accountId: ACCOUNT,

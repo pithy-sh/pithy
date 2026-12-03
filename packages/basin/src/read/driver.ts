@@ -21,9 +21,9 @@ import type { SqlClient, SqlResult } from "../sql/client";
 import type { QueryColumn } from "../sql/result";
 import { decodeValue } from "../table/fields";
 import { toCamelCase } from "../table/naming";
+import { emptyAnswer, readsOnlyEmptyTables } from "./empty";
 import type { MissingTables } from "./missing";
 import { missingTableOf } from "./missing";
-import { pruneMissing } from "./prune";
 import type { ResultTypes } from "./resultTypes";
 
 /** What one execute cost, recorded for every query. */
@@ -43,6 +43,8 @@ export interface RuntimeDialectOptions {
   readonly missing: MissingTables;
   /** Every version table a read can name. */
   readonly versionTables: ReadonlySet<string>;
+  /** The query compiled under a query id, rewritten again once a version is known to be missing. */
+  readonly rewriteAgain: (queryId: QueryId) => OperationNode | undefined;
   /** The stream type of each column name the tables hold, for the names that mean one type in every table. */
   readonly columnTypes?: ReadonlyMap<string, StreamType>;
   /** The stream type of each result column of a query, by the column it was selected from, by its query id. */
@@ -113,9 +115,22 @@ class RuntimeConnection implements DatabaseConnection {
 
   async executeQuery<R>(compiled: CompiledQuery, options?: { readonly signal?: AbortSignal }): Promise<QueryResult<R>> {
     const { client, missing, versionTables } = this.#options;
-    let node = compiled.query;
+    let node: OperationNode = compiled.query;
     let sql = compiled.sql;
     for (;;) {
+      if (readsOnlyEmptyTables(node)) {
+        const rows = emptyAnswer(node, sql);
+        this.#options.results.set(compiled.queryId, {
+          requestId: "",
+          columns: [],
+          rows,
+          metrics: { bytes_scanned: 0 },
+          bytesScanned: 0,
+          durationMs: 0,
+          cached: false,
+        });
+        return { rows: rows as R[] };
+      }
       try {
         const result = await client.query(sql, options?.signal === undefined ? {} : { signal: options.signal });
         this.#options.results.set(compiled.queryId, result);
@@ -136,12 +151,14 @@ class RuntimeConnection implements DatabaseConnection {
         return { rows: result.rows.map((row) => decodeRow(row, columns)) as R[] };
       } catch (error) {
         const table = missingTableOf(error);
-        if (table === undefined || !versionTables.has(table) || missing.has(table)) throw error;
+        if (table === undefined || !versionTables.has(table)) throw error;
         missing.add(table);
-        const pruned = pruneMissing(node, versionTables, (name) => missing.has(name));
-        if (pruned === node) throw error;
-        node = pruned as typeof node;
-        sql = this.#compiler.compileQuery(node, compiled.queryId).sql;
+        const rewritten = this.#options.rewriteAgain(compiled.queryId);
+        if (rewritten === undefined) throw error;
+        const next = this.#compiler.compileQuery(rewritten as typeof compiled.query, compiled.queryId).sql;
+        if (next === sql) throw error;
+        node = rewritten;
+        sql = next;
       }
     }
   }
@@ -184,7 +201,9 @@ class RuntimeDriver implements Driver {
  * `kysely-basin`'s compiler and adapter over this package's SQL client.
  *
  * Failures stay {@link BasinError}s. When Basin reports a version table missing, which a version
- * `sync()` just minted is until its first rows land, the query is run again without that branch.
+ * `sync()` just minted is until its first rows land, the query is rewritten without that version and run
+ * again. A table with no version left reads as an empty table, and a query that reads nothing else is
+ * answered here, with no request, since Basin refuses a query that names no table.
  */
 export class BasinRuntimeDialect implements Dialect {
   readonly #options: RuntimeDialectOptions;

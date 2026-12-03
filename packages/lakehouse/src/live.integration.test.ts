@@ -207,7 +207,7 @@ describe.skipIf(!live)("live lakehouse", () => {
     let rows: { service: string; calls: number }[] = [];
     while (rows.length < 2 && Date.now() < deadline) {
       await sleep(15_000);
-      // A sink creates its table with the first rows, so until they land the read is lakehouse/not_synced.
+      // A sink creates its table with the first rows, so until they land the read is empty.
       rows = (await surface.pithyGlobalBasinProbeSpans
         .query()
         .select(["service", (eb) => eb.fn.countAll<number>().as("calls")])
@@ -215,11 +215,7 @@ describe.skipIf(!live)("live lakehouse", () => {
         .where("occurredAt", "<", to)
         .groupBy("service")
         .orderBy("service")
-        .execute()
-        .catch((error: unknown) => {
-          if (error instanceof PithyError && error.payload.code === "lakehouse/not_synced") return [];
-          throw error;
-        })) as { service: string; calls: number }[];
+        .execute()) as { service: string; calls: number }[];
     }
     expect(rows).toEqual([
       { service: "api", calls: 2 },

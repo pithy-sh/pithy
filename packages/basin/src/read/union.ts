@@ -16,6 +16,7 @@ import {
   ParensNode,
   type PluginTransformQueryArgs,
   type PluginTransformResultArgs,
+  type QueryId,
   type QueryResult,
   RawNode,
   ReferenceNode,
@@ -33,6 +34,7 @@ import type { StreamField } from "../pipelines/client";
 import type { Column, Table, Variant } from "../table/define";
 import { sameType, sqlTypeOf } from "../table/fields";
 import { INGEST_COLUMN, toSnakeCase } from "../table/naming";
+import { emptyTable } from "./empty";
 
 /** One physical version a read can reach. */
 export interface ReadVersion {
@@ -416,16 +418,29 @@ function hasCurrentShape(reference: Reference, version: ReadVersion): boolean {
 
 /**
  * The versions a read unions, oldest first: each table once, at its newest place in the manifest, and
- * none whose table is known to be missing unless that leaves nothing, when the newest is read alone.
+ * none whose table is known to be missing. Empty when every version's table is.
  */
 function readable(target: ReadTarget, isMissing: ((tableName: string) => boolean) | undefined): ReadVersion[] {
   const unique = target.versions.filter(
     (version, index) => !target.versions.slice(index + 1).some((later) => later.tableName === version.tableName),
   );
-  const present = unique.filter((version) => isMissing?.(version.tableName) !== true);
-  if (present.length > 0) return present;
-  const newest = target.versions.at(-1);
-  return newest === undefined ? [] : [newest];
+  return unique.filter((version) => isMissing?.(version.tableName) !== true);
+}
+
+/**
+ * The FROM item a reference with no version present becomes: an empty table projecting every current
+ * column at its type, and `__ingest_ts`. Every term moved into it is dropped, since it has no rows to drop.
+ */
+function emptyReplacement(reference: Reference): { item: Node; added: Node[]; unioned: boolean } {
+  const columns = [
+    ...reference.target.columns.map((column) => ({ name: column.column, type: column.stream })),
+    { name: INGEST_COLUMN, type: { type: "timestamp" } as const },
+  ];
+  return {
+    item: AliasNode.create(emptyTable(columns), IdentifierNode.create(reference.alias)),
+    added: [],
+    unioned: true,
+  };
 }
 
 /** Where a reference sits in its query's joins, which decides which terms it may take. */
@@ -450,8 +465,9 @@ function replacement(
   options: VersionUnionOptions,
 ): { item: Node; added: Node[]; unioned: boolean } {
   const { target } = reference;
-  if (target.window !== undefined) return windowed(reference, target.window, placement, options);
   const versions = readable(target, options.isMissing);
+  if (versions.length === 0) return emptyReplacement(reference);
+  if (target.window !== undefined) return windowed(reference, target.window, versions, placement);
   const added = [
     ...discriminatorTerm(reference),
     ...ingestBounds([...placement.moved, ...placement.bounding], reference),
@@ -525,13 +541,13 @@ function passThrough(reference: Reference): SelectionNode[] {
 function windowed(
   reference: Reference,
   window: ReadWindow,
+  versions: readonly ReadVersion[],
   placement: Placement,
-  options: VersionUnionOptions,
 ): { item: Node; added: Node[]; unioned: boolean } {
   const { target, alias } = reference;
   const candidates = [...placement.moved, ...placement.bounding];
   const inside = window.fixedColumn === undefined ? [] : windowBounds(candidates, reference, window.fixedColumn);
-  const branches = readable(target, options.isMissing).map((version) => {
+  const branches = versions.map((version) => {
     const branch = SelectQueryNode.cloneWithSelections(
       SelectQueryNode.createFrom([
         AliasNode.create(TableNode.createWithSchema(target.namespace, version.tableName), IdentifierNode.create(alias)),
@@ -688,17 +704,28 @@ function rewrite(node: Node, options: VersionUnionOptions): Node {
  * A latest-wins or deduped name is read through one `QUALIFY` over the union of every version, and its
  * branches take only the bound on its fixed-per-key column, widened, with the ingest bound it implies.
  *
+ * A name every version of which is known to be missing reads as an empty table with the same columns,
+ * so a read, a join or an `EXISTS` behaves as against a table with no rows, and Basin is never asked for it.
+ *
  * Install it after `CamelCasePlugin`: it matches the snake_case names that plugin writes.
  */
 export class VersionUnionPlugin implements KyselyPlugin {
   readonly #options: VersionUnionOptions;
+  readonly #inputs = new WeakMap<QueryId, RootOperationNode>();
 
   constructor(options: VersionUnionOptions) {
     this.#options = options;
   }
 
   transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
+    this.#inputs.set(args.queryId, args.node);
     return rewrite(args.node, this.#options) as RootOperationNode;
+  }
+
+  /** The query this plugin was handed under `queryId`, rewritten again against the versions missing now. */
+  rewriteAgain(queryId: QueryId): RootOperationNode | undefined {
+    const input = this.#inputs.get(queryId);
+    return input === undefined ? undefined : (rewrite(input, this.#options) as RootOperationNode);
   }
 
   async transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {

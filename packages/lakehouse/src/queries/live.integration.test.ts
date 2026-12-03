@@ -75,19 +75,13 @@ const views = defineTable({
 const tables = [views, queryRuns] as const;
 const analytics = defineLakehouse({ name: "analytics", tables });
 
-/** Run `work` until it answers without `lakehouse/not_synced`, which is what a table whose first rows have not landed reads as. */
+/** Run `work` until `done` holds of its answer: a table whose first rows have not landed reads as empty. */
 async function untilLanded<T>(work: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
   const deadline = Date.now() + 8 * MINUTE;
   for (;;) {
     await sleep(15_000);
-    try {
-      const value = await work();
-      if (done(value) || Date.now() > deadline) return value;
-    } catch (error) {
-      if (!(error instanceof PithyError && error.payload.code === "lakehouse/not_synced") || Date.now() > deadline) {
-        throw error;
-      }
-    }
+    const value = await work();
+    if (done(value) || Date.now() > deadline) return value;
   }
 }
 
