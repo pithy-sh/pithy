@@ -6,6 +6,8 @@ import { manifest, pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, test } from "vitest";
 import { defineLakehouse } from "../define/lakehouse";
+import { runMaterialize } from "../ops/run";
+import { rollupAnswer, rollupLakehouse, rollupManifest, servedRollupLakehouse } from "../testing/systemJobs";
 import { localTarget } from "./localTarget";
 import { bucketPath, callLocal } from "./localWriter";
 
@@ -78,5 +80,51 @@ describe("localTarget", () => {
     expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "replace-window")}`);
     await target.writer.backfillDay("analytics", "page_views__1", {} as never, []);
     expect(calls.at(-1)?.url).toBe(`http://127.0.0.1:9999${bucketPath("lakehouse-analytics", "backfill-day")}`);
+  });
+});
+
+describe("localTarget under pithy dev, with a system job", () => {
+  const window = { from: "2026-11-01T00:00:00.000Z", to: "2026-11-02T00:00:00.000Z" };
+  const local = (sent: string[]) =>
+    recorder((url, init) => {
+      if (url.includes("/versions/")) return Response.json(rollupManifest);
+      if (url.includes("/basin-sql/")) {
+        sent.push(String(JSON.parse(String(init?.body)).query));
+        return Response.json(rollupAnswer);
+      }
+      return Response.json({ success: true, result: { replacedRows: 0, writtenRows: 2, attempts: 1 } });
+    });
+
+  test("materializes every tenant's window in one query, with no tenant filter and every time bound", async () => {
+    const sent: string[] = [];
+    const { calls, fetch } = local(sent);
+    const run = await runMaterialize(
+      await localTarget(dev, servedRollupLakehouse, fetch),
+      servedRollupLakehouse,
+      "allTenantsPages",
+      window,
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toContain('"tenant_id" =');
+    expect(sent[0]).toContain(`"occurred_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z'`);
+    const written = JSON.parse(String(calls.at(-1)?.init?.body)) as { scope: { equals: object }; records: unknown[] };
+    expect(calls.at(-1)?.url).toContain("replace-window");
+    expect(written.scope.equals).toEqual({});
+    expect(written.records).toHaveLength(2);
+    expect(run).toMatchObject({ materialization: "allTenantsPages", into: "pageViewsDaily", rowsWritten: 2 });
+  });
+
+  test("refuses the same run on a lakehouse that declares no job, before any query is sent", async () => {
+    const sent: string[] = [];
+    const { fetch } = local(sent);
+    const refused = await runMaterialize(
+      await localTarget(dev, rollupLakehouse, fetch),
+      rollupLakehouse,
+      "allTenantsPages",
+      window,
+    ).catch((error: unknown) => error);
+    expect(refused instanceof PithyError && refused.payload.code).toBe("lakehouse/invalid_config");
+    expect(String((refused as PithyError).payload.detail)).toContain("is not a system job this Basin declares");
+    expect(sent).toEqual([]);
   });
 });

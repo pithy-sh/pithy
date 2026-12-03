@@ -44,12 +44,22 @@ export const DEFAULT_MAX_TENANTS = 1000;
 
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
-/** One system job's declaration: how many tenants a query run under it may read. */
+/** The tables a job covers, by the name each was defined with. A job that names none covers every guarded table. */
+const JobTables = z
+  .array(z.string().min(1).describe("A table's name, as defineTable({ name }) gives it."))
+  .min(1)
+  .optional()
+  .describe(
+    "The tables a query under the job may read across tenants. Every other guarded table still takes tenantField = ?. Omitted, the job covers every guarded table.",
+  );
+
+/** One system job's declaration: how many tenants a query run under it may read, and in which tables. */
 export const SystemJob = z
   .discriminatedUnion("tenants", [
     z
       .strictObject({
         tenants: z.literal("all").describe("Every tenant: a query under the job takes no tenant filter."),
+        tables: JobTables,
       })
       .describe("A job that reads every tenant."),
     z
@@ -63,6 +73,7 @@ export const SystemJob = z
           .positive()
           .default(DEFAULT_MAX_TENANTS)
           .describe("The longest IN (…) list a query under the job may name."),
+        tables: JobTables,
       })
       .describe("A job that reads a list of tenants, capped."),
   ])
@@ -86,7 +97,7 @@ export function parseSystemJobs(declared: SystemJobsOptions | undefined): Readon
   const path = issue?.path.join(".") ?? "";
   throw new BasinError(
     "refused",
-    `systemJobs is refused${path === "" ? "" : ` at ${path}`}: ${issue?.message ?? "invalid"}. Declare each job as { tenants: "all" } or { tenants: "listed", maxTenants? }.`,
+    `systemJobs is refused${path === "" ? "" : ` at ${path}`}: ${issue?.message ?? "invalid"}. Declare each job as { tenants: "all", tables? } or { tenants: "listed", maxTenants?, tables? }.`,
   );
 }
 
@@ -199,22 +210,35 @@ export class SystemJobs {
     return this.#byNode.get(node);
   }
 
-  /** The tenant guard over `tables`, relaxed for a query that names a declared job. */
-  guard(tables: Readonly<Record<string, GuardedTable>>): RequiredPredicatePlugin {
+  /**
+   * The tenant guard over `tables`, relaxed for a query that names a declared job, in the guarded tables that job
+   * covers. `owners` maps a guarded name to the table it reads, as a job names it; a name it leaves out is its own.
+   */
+  guard(
+    tables: Readonly<Record<string, GuardedTable>>,
+    owners: Readonly<Record<string, string>> = {},
+  ): RequiredPredicatePlugin {
+    const keys = Object.keys(tables);
     return new RequiredPredicatePlugin({
       tables,
-      relaxation: (queryId) => this.#relaxation(queryId),
+      relaxation: (queryId) => this.#relaxation(queryId, keys, owners),
       tenantHint: SYSTEM_JOB_HINT,
     });
   }
 
-  #relaxation(queryId: QueryId): TenantRelaxation | undefined {
+  #relaxation(
+    queryId: QueryId,
+    keys: readonly string[],
+    owners: Readonly<Record<string, string>>,
+  ): TenantRelaxation | undefined {
     const name = this.#byQuery.get(queryId);
     const job = name === undefined ? undefined : this.#declared[name];
     if (name === undefined || job === undefined) return undefined;
+    const covered = job.tables;
+    const scope = covered === undefined ? {} : { tables: keys.filter((key) => covered.includes(owners[key] ?? key)) };
     return job.tenants === "all"
-      ? { tenants: "any", name: `system job ${name}` }
-      : { tenants: "list", maxValues: job.maxTenants, name: `system job ${name}` };
+      ? { tenants: "any", name: `system job ${name}`, ...scope }
+      : { tenants: "list", maxValues: job.maxTenants, name: `system job ${name}`, ...scope };
   }
 
   #read({ node, queryId }: PluginTransformQueryArgs): RootOperationNode {

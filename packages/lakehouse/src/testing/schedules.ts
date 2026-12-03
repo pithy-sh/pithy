@@ -8,6 +8,7 @@ import { type SavedQueryStore, savedQueryStore } from "../data/store";
 import { type D1Binding, type LakehouseDatabase, lakehouseDatabase } from "../data/tables";
 import { type WindowLedger, windowLedger } from "../data/windowLedger";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { ParameterDeclarations } from "../queries/declarations";
 import type { QueryCaller } from "../queries/registry";
 import { QuerySpec } from "../queries/spec";
@@ -74,6 +75,7 @@ export async function scheduleDatabase(connection: SqliteConnection): Promise<Sc
   const d1 = sqliteD1(connection);
   const db = lakehouseDatabase(d1);
   await lakehouse_0001_init.up(db as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(db as unknown as Kysely<unknown>);
   const queries = savedQueryStore(db);
   await queries.insert(dailyPagesRecord);
   return { d1, db, queries, schedules: scheduleStore(db), windows: windowLedger(d1) };

@@ -118,7 +118,7 @@ A query Basin would refuse is refused before it is sent, and a table with a `ten
 | `lakehouse/invalid_row` | 400 | A row its Zod object refuses. Nothing was sent |
 | `lakehouse/query_refused` | 500 | A query the guard or Basin refuses, one whose result passed the byte guard, or one that reads only tables with no rows yet in a shape answered without Basin cannot evaluate |
 | `lakehouse/not_synced` | 503 | An environment or table `pithy lakehouse sync` has not reached, or a write to a table whose Zod object changed after the last sync. Nothing was sent, unless `partialInsertOf(error)` names rows committed by an insert split over several HTTP requests |
-| `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, or two tables whose stream bindings share one name. With saved queries on: `queries` names a lakehouse the Worker does not declare or one without `queryRuns`, `organization` is not composed, or its role catalog does not declare `authorPower` |
+| `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, two tables whose stream bindings share one name, a system job naming a table its lakehouse does not declare, or a materialization naming a job the Worker does not declare or reading a table its job does not name. With saved queries on: `queries` names a lakehouse the Worker does not declare or one without `queryRuns`, `organization` is not composed, or its role catalog does not declare `authorPower` |
 | `core/upstream_failed` | 502 | Basin failed, or refused the token: rotate `runtime` once lakehouse is composed. On an insert split over several HTTP requests, `partialInsertOf(error)` names the rows committed, unknown and not sent |
 
 ## The versioning model
@@ -179,6 +179,32 @@ export const analytics = defineLakehouse({
 ```
 
 Sync creates the derived table, since it is one of the lakehouse's tables. `pithy lakehouse materialize dailyPages --params '{"tenantId":"acme","from":"2026-11-01","to":"2026-11-02"}' --env staging` validates the parameters against the Zod object and runs the window: on the local store in `dev`, on Basin elsewhere. Refused parameters run no query. A rerun of a window leaves one result.
+
+### Across tenants
+
+A rollup of every tenant reads a tenant-guarded source with no tenant filter, which the guard refuses. A system job lets it: declared in code, on the capability, and named by the materialization.
+
+```ts
+export const allPages = defineMaterialization({
+  name: "allPages",
+  tables: [pageViews],
+  params: z.object({ from: z.date().describe("The first day."), to: z.date().describe("The day after the last.") }).describe("A window."),
+  window: ({ from, to }) => ({ from, to, allTenants: true }),
+  query: (db, { from, to }) => db.selectFrom("pageViews") /* every tenant, grouped by tenantId */,
+  systemJob: "daily-rollup",
+});
+```
+
+```ts
+// apps/api/pithy.config.ts
+// capabilities: [secrets(...), lakehouse({ lakehouses: [analytics], lock, systemJobs: { "daily-rollup": { tables: ["pageViews"], tenants: "all" } } }), …]
+```
+
+- **A job names what it reads.** `tables` are table names in the job's lakehouse, `lakehouse` names it when the Worker composes more than one, and `tenants` is `"all"`, or `"listed"` with a `maxTenants` cap on the `IN (…)` list a query names, 1000 by default. A job naming a table its lakehouse does not declare is `lakehouse/invalid_config` when the config loads.
+- **A materialization reads only its job's tables.** One naming a job the Worker does not declare, or reading a table its job does not name, is refused when the config loads. Two Workers composing one lakehouse declare the same jobs, or the CLI refuses them.
+- **Every Basin the capability builds declares them**: `c.var.lakehouse`, `pithy dev`'s local store, and the target `pithy lakehouse materialize` and a scheduled run write through. So `pithy lakehouse materialize allPages --params '{"from":"2026-11-01","to":"2026-11-02"}' --env staging` runs the window across tenants from CI, and code in the Worker may name a job with `.$systemJob(name)`.
+- **The guard still holds.** A job relaxes the tenant filter in its own tables and nothing else: every time bound is required, and a query under it that reads another tenant-guarded table filters that table with `tenantId = ?` as any query does. A cross-tenant read with no job, or naming one the lakehouse does not declare, is refused before anything is sent, in `dev`, in CI and in a scheduled run alike. A window for one tenant runs without the job.
+- **Only code names one.** No route, saved query, ad-hoc query or agent tool takes a system job: a body naming one is refused, and a request can never widen a query beyond its tenant.
 
 ## Deletes
 
@@ -254,7 +280,7 @@ curl -X POST https://api.example.com/lakehouse/queries/top-pages/run -H 'content
 | `lakehouse/query_not_found` | 404 | No saved query has the name, or the caller may neither run nor author it |
 | `lakehouse/query_name_taken` | 409 | A saved query already has the name |
 | `lakehouse/undeclared_power` | 400 | A record names a power the role catalog does not declare |
-| `lakehouse/invalid_query` | 400 | A query names a table, column or parameter the lakehouse does not have, or the guard refuses it |
+| `lakehouse/invalid_query` | 400 | A query names a table, column or parameter the lakehouse does not have, the guard refuses it, or input from code in the Worker names a system job (a route refuses the body first, as `validation/invalid_input`) |
 | `lakehouse/invalid_arguments` | 400 | Arguments the parameters refuse, or a value for a caller-bound one |
 | `lakehouse/over_cap` | 400 | The estimate is above the ad-hoc cap or the record's ceiling. Nothing ran |
 
@@ -345,6 +371,7 @@ curl -X POST https://api.example.com/lakehouse/schedules -H 'content-type: appli
 - **Retries follow the error.** The Workflow retries what `materialize()` marks retryable, with backoff. A final failure is recorded and not retried, and so is a check, of the owner or the estimate, that fails until the Workflow gives up on it.
 - **Each run is one row in the run log**: its `runId`, the saved query, the schedule, the owner, the window, bytes scanned, rows written, duration and outcome. `GET /lakehouse/schedules/:id/stats` reads a schedule's runs, bytes and rows written from it, and a saved query's stats count its scheduled runs too. The run log gained these columns, so `pithy lakehouse sync` mints a new version of it; reads span both. A row from before `runId` reads it as `NULL`, so stats count two such runs once only when one caller started both in the same millisecond.
 - **Every act is audited.** `lakehouse/schedule_created`, `schedule_paused`, `schedule_resumed` and `schedule_deleted` record who managed it. `lakehouse/schedule_run` records each run as the schedule, `schedule:<id>`, on its owner's behalf.
+- **No request names a system job.** A schedule created over a route always runs for its organization. A body naming a system job is refused.
 
 | Method | Path | Who |
 |---|---|---|
@@ -356,10 +383,34 @@ curl -X POST https://api.example.com/lakehouse/schedules -H 'content-type: appli
 | DELETE | `/lakehouse/schedules/:id` | The power, or the owner |
 | GET | `/lakehouse/schedules/:id/stats` | The power, or the owner |
 
+### Declared in code
+
+A rollup of every tenant runs on a schedule declared in code, never over a route. It runs a materialization of the lakehouse saved queries read, which declares `schedules: true`, and only such a schedule runs under a system job.
+
+```ts
+// apps/api/pithy.config.ts
+// lakehouse({
+//   lakehouses: [analytics],
+//   lock,
+//   queries: { lakehouse: "analytics", authorPower: "analytics:author" },
+//   systemJobs: { "daily-rollup": { tables: ["pageViews"], tenants: "all" } },
+//   schedules: { "all-pages-daily": { materialization: "allPages", cadence: { every: "daily", at: "02:15" } } },
+// })
+```
+
+- **Each tick writes it.** The tick writes every declared schedule as a row owned by the system before it reads which are due, and rewrites one whose declaration changed. A new one runs the latest complete period on that tick. Windows, catch-up and the ledger work as for any schedule.
+- **A tick runs only what its Worker declares.** Workers composing saved queries on one lakehouse share its rows, so a tick never deletes a system schedule its Worker does not declare, and never runs one. A schedule removed from every Worker stays as a row nothing runs; declaring it again resumes it from its next window, within the catch-up limit. Every `pithy lakehouse` command, and `pithy deploy`, refuses two such Workers that declare different `schedules`. A system schedule is its lakehouse and its name, so Workers sharing one database that tick different lakehouses keep a row each, even under one schedule name.
+- **The window binds two date parameters**, `from` and `to` by default; `window: { from, to }` names others. `arguments` give every other parameter a fixed value, a date as its ISO string. A schedule whose materialization the lakehouse does not declare, whose parameters refuse its arguments, or whose window is not the period a run binds, is refused when the config loads, and so is one without saved queries on a scheduling lakehouse.
+- **It runs as the system.** No owner check and no ceiling: the code declared both the query and the job. A run reads every tenant its job covers and replaces every tenant's rows in its window.
+- **The system is the actor.** Its run-log row has `callerKind: "system"`, the system job as `callerId` (`system` when its materialization names none), and no saved query or organization. `lakehouse/schedule_run` records it with `actorType: "system"`, no actor id, and the job in `metadata.systemJob`.
+- **No request reaches it.** It is never listed, and reading, pausing, resuming, deleting or counting it over a route is the 404 a missing schedule gets. Change it in code.
+
+Run `pithy migrate` after upgrading: `pithy_lakehouse_schedules` gains the `materialization`, `system_job` and `lakehouse` columns a declared schedule fills.
+
 | Code | Status | When |
 |---|---|---|
 | `lakehouse/schedule_not_found` | 404 | No schedule has the id in the acting organization, or the caller neither owns it nor holds its saved query's power |
-| `lakehouse/invalid_schedule` | 400 | A target that is not a declared derived table with a `tenantField`, window parameters the query does not declare as timestamps, no organization-bound parameter, arguments for the window, or a ceiling above the saved query's |
+| `lakehouse/invalid_schedule` | 400 | Input naming a system job from code in the Worker (a route refuses the body first, as `validation/invalid_input`), a target that is not a declared derived table with a `tenantField`, window parameters the query does not declare as timestamps, no organization-bound parameter, arguments for the window, or a ceiling above the saved query's |
 
 ## The account purge
 

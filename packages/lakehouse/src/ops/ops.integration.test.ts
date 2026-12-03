@@ -13,7 +13,9 @@ import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { dateTrunc } from "kysely-basin/src/portability";
 import { afterAll, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { defineLakehouse } from "../define/lakehouse";
+import { SystemJobsConfig } from "../config/config";
+import { defineLakehouse, type LakehouseDefinition } from "../define/lakehouse";
+import { withSystemJobs } from "../define/systemJobs";
 import { runDelete, runMaterialize } from "./run";
 import { basinTarget } from "./target";
 
@@ -96,11 +98,41 @@ const rollup = defineMaterialization({
       .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
 });
 
-const probe = defineLakehouse({
-  name: "probe",
-  tables: [views, daily],
-  materializations: [{ materialization: rollup, into: daily }],
+/** Every tenant's rollup, run under the probe's system job. */
+const everyTenant = defineMaterialization({
+  name: "probeEveryTenant",
+  tables: [views],
+  params: z.object({ from: z.date().describe("From."), to: z.date().describe("To.") }).describe("A window."),
+  window: ({ from, to }) => ({ from, to, allTenants: true }),
+  query: (db, { from, to }) =>
+    db
+      .selectFrom("probeViews")
+      .select((eb) => [
+        "tenantId",
+        "page",
+        dateTrunc("day", eb.ref("occurredAt")).as("day"),
+        eb.fn.countAll<number>().as("views"),
+      ])
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .groupBy((eb) => ["tenantId", "page", dateTrunc("day", eb.ref("occurredAt"))]),
+  systemJob: "probe-rollup",
 });
+
+/** The probe as `lakehouse({ systemJobs })` serves it, the job declared over its views. */
+const probe = withSystemJobs(
+  [
+    defineLakehouse({
+      name: "probe",
+      tables: [views, daily],
+      materializations: [
+        { materialization: rollup, into: daily },
+        { materialization: everyTenant, into: daily },
+      ],
+    }),
+  ],
+  SystemJobsConfig.parse({ "probe-rollup": { tables: ["probeViews"], tenants: "all" } }),
+)[0] as LakehouseDefinition;
 
 async function cloudflare(method: string, path: string, body?: unknown): Promise<{ status: number }> {
   const response = await fetch(`${API}${path}`, {
@@ -184,6 +216,33 @@ describe.skipIf(!live)("live Basin, the lakehouse's materialize and delete", () 
     const refused = await runMaterialize(target(), probe, "probeRollup", { tenantId: "" }).catch((error) => error);
     expect(refused).toBeInstanceOf(PithyError);
     expect((refused as PithyError).payload.code).toBe("validation/invalid_input");
+  });
+
+  it("materializes every tenant's window under the system job in one query, replacing what the window held", async () => {
+    const params = { from: NOV_1.toISOString(), to: NOV_2.toISOString() };
+    const run = await runMaterialize(target(), probe, "probeEveryTenant", params);
+    expect(run).toMatchObject({
+      materialization: "probeEveryTenant",
+      into: "probeDaily",
+      rowsWritten: 4,
+      rowsReplaced: 2,
+    });
+    expect(run.bytesScanned).toBeGreaterThan(0);
+  });
+
+  it("refuses the same run on a Basin that declares no job, before any query", async () => {
+    const bare = { ...probe, systemJobs: {} };
+    const refused = await runMaterialize(
+      basinTarget({
+        definition: bare,
+        entry: { accountId: ACCOUNT as string, bucket: BUCKET, prefix: NAMESPACE, versions },
+        token: TOKEN as string,
+      }),
+      bare,
+      "probeEveryTenant",
+      { from: NOV_1.toISOString(), to: NOV_2.toISOString() },
+    ).catch((error: unknown) => error);
+    expect(refused instanceof PithyError && refused.payload.code).toBe("lakehouse/invalid_config");
   });
 
   it("counts a dry-run erase and purge through Basin SQL, then erases, and the count follows", async () => {

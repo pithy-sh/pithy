@@ -23,6 +23,7 @@ import { readRuntimeToken } from "../secret/registry";
 import { ownerCheck } from "./owner";
 import { runSchedule, type ScheduleRunOutcome, type ScheduleStep } from "./run";
 import { LAKEHOUSE_SCHEDULE_RUN_BINDING, ScheduleRunParams } from "./specs";
+import { declaredFor } from "./system";
 import { startRun, type TickOutcome, tickSchedules } from "./tick";
 import type { ScheduleWiring } from "./wiring";
 import type { ScheduleEvent } from "./workflow";
@@ -82,7 +83,7 @@ export async function tickFromComposition(
   event: ScheduleEvent,
   step: ScheduleStep,
 ): Promise<TickOutcome> {
-  wiringOf();
+  const wiring = wiringOf();
   const log = runLog(env, event, "lakehouse:schedule-tick");
   const binding = workflowBindingFor(env, LAKEHOUSE_SCHEDULE_RUN_BINDING);
   if (binding === undefined) {
@@ -99,6 +100,7 @@ export async function tickFromComposition(
       schedules: scheduleStore(db),
       windows: windowLedger(d1),
       start: (id, params) => startRun(binding, id, params),
+      system: wiring.systemSchedules,
     },
     step,
   );
@@ -128,10 +130,15 @@ export async function runFromComposition(
         ...(wiring.agentPowers === undefined ? {} : { agentPowers: wiring.agentPowers }),
       }),
       lakehouse: () => wiring.surface(env) as unknown as QueryLakehouse,
-      materialize: async (materialization: Materialization, into: Table): Promise<MaterializeResult> => {
+      materialize: async (
+        materialization: Materialization,
+        into: Table,
+        params?: Record<string, unknown>,
+      ): Promise<MaterializeResult> => {
         target ??= targetOf(env, wiring);
-        return (await target).basin.materialize(materialization as never, { into, params: {} as never });
+        return (await target).basin.materialize(materialization as never, { into, params: (params ?? {}) as never });
       },
+      system: (row) => declaredFor(wiring.systemSchedules, row),
       emit: wiring.auditFor(env),
     },
     step,

@@ -8,8 +8,12 @@ import { type LakehouseDatabase, SCHEDULES_TABLE } from "./tables";
 /** The schedule table's reads and writes. Every row is decoded through its Zod object on the way out. */
 export interface ScheduleStore {
   get(id: string): Promise<ScheduleRecord | undefined>;
-  /** Every schedule of one organization, oldest first. */
+  /** Every schedule of one organization a person or an agent created, oldest first. Never a system schedule. */
   list(organizationId: string): Promise<ScheduleRecord[]>;
+  /** Every schedule declared in code for one lakehouse, owned by the system, oldest first. */
+  system(lakehouse: string): Promise<ScheduleRecord[]>;
+  /** Write a schedule declared in code: insert it, or replace the row with its id. */
+  putSystem(record: ScheduleRecord): Promise<void>;
   /** Every schedule that runs, oldest first: what a tick reads. */
   active(): Promise<ScheduleRecord[]>;
   insert(record: ScheduleRecord): Promise<void>;
@@ -42,10 +46,36 @@ export function scheduleStore(db: LakehouseDatabase): ScheduleStore {
           .selectFrom(SCHEDULES_TABLE)
           .selectAll()
           .where("organizationId", "=", organizationId)
+          .where("ownerKind", "!=", "system")
           .orderBy("createdAt")
           .orderBy("id")
           .execute(),
       );
+    },
+
+    async system(lakehouse) {
+      return decode(
+        await db
+          .selectFrom(SCHEDULES_TABLE)
+          .selectAll()
+          .where("ownerKind", "=", "system")
+          .where("lakehouse", "=", lakehouse)
+          .orderBy("createdAt")
+          .orderBy("id")
+          .execute(),
+      );
+    },
+
+    async putSystem(record) {
+      const row = ScheduleRecord.encode(record);
+      const { id: _id, createdAt: _createdAt, ...replaced } = row;
+      await db
+        .insertInto(SCHEDULES_TABLE)
+        .values(row)
+        .onConflict((conflict) =>
+          conflict.column("id").doUpdateSet(replaced).where(`${SCHEDULES_TABLE}.ownerKind`, "=", "system"),
+        )
+        .execute();
     },
 
     async active() {

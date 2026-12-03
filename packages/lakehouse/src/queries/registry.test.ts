@@ -9,11 +9,14 @@ import type { AuditEventInput } from "@pithy-sh/core/src/audit/auditEvent";
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { Kysely } from "kysely";
 import { beforeEach, describe, expect, test } from "vitest";
+import { SystemJobsConfig } from "../config/config";
 import { savedQueryStore } from "../data/store";
 import { lakehouseDatabase } from "../data/tables";
-import { defineLakehouse } from "../define/lakehouse";
+import { defineLakehouse, type LakehouseDefinition } from "../define/lakehouse";
+import { withSystemJobs } from "../define/systemJobs";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { createLakehouse } from "../runtime/createLakehouse";
 import { sqliteD1 } from "../testing/d1";
 import { ParameterDeclarations } from "./declarations";
@@ -23,7 +26,11 @@ import { QuerySpec } from "./spec";
 
 const SQL_URL = `https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/${BUCKET}`;
 const tables = [pageViews, gameEvents, queryRuns] as const;
-const analytics = defineLakehouse({ name: "analytics", tables });
+/** Served with a system job over page views, so every refusal below holds while the Basin declares one. */
+const analytics = withSystemJobs(
+  [defineLakehouse({ name: "analytics", tables })],
+  SystemJobsConfig.parse({ "daily-rollup": { tables: ["pageViews"], tenants: "all" } }),
+)[0] as LakehouseDefinition;
 const lock = withLockEntry(EMPTY_LOCKFILE, "prod", "analytics", {
   accountId: ACCOUNT,
   bucket: BUCKET,
@@ -94,6 +101,7 @@ beforeEach(async () => {
   const connection = new DatabaseSync(":memory:");
   const d1 = lakehouseDatabase(sqliteD1(connection));
   await lakehouse_0001_init.up(d1 as unknown as Kysely<unknown>);
+  await lakehouse_0002_system_schedules.up(d1 as unknown as Kysely<unknown>);
   const runs: unknown[] = [];
   const events: AuditEventInput[] = [];
   const explainBytes = { value: 5422 };
@@ -201,6 +209,29 @@ describe("saving", () => {
       "lakehouse/invalid_query",
     );
     expect(world.sql).toEqual([]);
+  });
+
+  test("a lakehouse that declares a system job still refuses a saved query that does not filter its tenant", async () => {
+    expect(analytics.systemJobs).toHaveProperty("daily-rollup");
+    const unguarded = { ...topPages, where: topPages.where.filter((each) => each.column !== "tenantId") };
+    expect(await codeOf(() => world.registry.save({ ...input, query: unguarded }, author))).toBe(
+      "lakehouse/invalid_query",
+    );
+    expect(world.sql).toEqual([]);
+  });
+
+  test("a saved query cannot name a system job: saving, changing and both ad-hoc paths refuse one", async () => {
+    const naming = { ...input, systemJob: "daily-rollup" } as SaveQueryInput;
+    const inQuery = { ...input, query: { ...topPages, systemJob: "daily-rollup" } } as SaveQueryInput;
+    expect(await codeOf(() => world.registry.save(naming, author))).toBe("lakehouse/invalid_query");
+    expect(await codeOf(() => world.registry.save(inQuery, author))).toBe("lakehouse/invalid_query");
+    await world.registry.save(input, author);
+    expect(await codeOf(() => world.registry.update(naming, author))).toBe("lakehouse/invalid_query");
+    const adHoc = { query: topPages, parameters, systemJob: "daily-rollup" } as never;
+    expect(await codeOf(() => world.registry.runAdHoc(adHoc, args, author))).toBe("lakehouse/invalid_query");
+    expect(await codeOf(() => world.registry.estimate(adHoc, args, author))).toBe("lakehouse/invalid_query");
+    expect(world.sql).toEqual([]);
+    expect((await world.registry.get("top-pages", author)).query).toEqual(topPages);
   });
 
   test("saving takes the author power", async () => {

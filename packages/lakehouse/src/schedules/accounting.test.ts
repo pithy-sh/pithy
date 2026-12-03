@@ -38,6 +38,9 @@ const schedule: ScheduleRecord = {
   pausedReason: null,
   pausedAt: null,
   nextWindowStart: new Date(day("2026-12-02")),
+  materialization: null,
+  systemJob: null,
+  lakehouse: null,
   createdAt: NOW,
   updatedAt: NOW,
 };

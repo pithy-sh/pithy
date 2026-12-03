@@ -10,6 +10,7 @@ import { type LakehouseAuditAction, LakehouseAuditActions, recordLakehouseAction
 import type { QueryPrincipal } from "../data/identity";
 import type { SavedQueryRecord } from "../data/records";
 import type { SavedQueryStore } from "../data/store";
+import { namedSystemJob, SYSTEM_JOB_REFUSAL } from "../define/systemJobs";
 import {
   LakehouseInvalidQueryError,
   LakehouseOverCapError,
@@ -130,6 +131,13 @@ function notFound(name: string, detail: string): never {
  * power, arguments are validated and inlined through the literal encoder, every run appends one row to the Basin run
  * log and writes nothing to D1, and every act is audited, authoring and running as distinct actions.
  */
+/** Refuse input that names a system job: a saved or ad-hoc query is held to its tenant, always. */
+function refuseSystemJob(input: unknown, what: string): void {
+  const key = namedSystemJob(input);
+  if (key === undefined) return;
+  throw new LakehouseInvalidQueryError({ message: SYSTEM_JOB_REFUSAL, detail: `asked to ${what} naming ${key}` });
+}
+
 export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
   const now = options.now ?? (() => new Date());
   const db = () => options.lakehouse().db as Kysely<AnyTables>;
@@ -274,6 +282,7 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
   return {
     async save(input, caller) {
       requireAuthor(caller, options.authorPower, `save ${input.name}`);
+      refuseSystemJob(input, `save ${input.name}`);
       checkPower(input.power);
       await checkQuery(input.query, input.parameters);
       const saved = written(input, caller, now());
@@ -287,6 +296,7 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
 
     async update(input, caller) {
       requireAuthor(caller, options.authorPower, `change ${input.name}`);
+      refuseSystemJob(input, `change ${input.name}`);
       const existing = await options.store.get(input.name);
       if (existing === undefined) notFound(input.name, "no such record");
       checkPower(input.power);
@@ -376,11 +386,13 @@ export function createSavedQueries(options: SavedQueriesOptions): SavedQueries {
 
     async estimate(adHoc, args, caller) {
       requireAuthor(caller, options.authorPower, "estimate an ad-hoc query");
+      refuseSystemJob(adHoc, "estimate an ad-hoc query");
       return estimateOf(await build(adHoc, args, caller));
     },
 
     async runAdHoc(adHoc, args, caller) {
       requireAuthor(caller, options.authorPower, "run an ad-hoc query");
+      refuseSystemJob(adHoc, "run an ad-hoc query");
       const query = await build(adHoc, args, caller);
       const statement = (await options.lakehouse().compile(query)).sql;
       const estimate = await estimateOf(query);

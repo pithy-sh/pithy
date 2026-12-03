@@ -954,4 +954,65 @@ describe("RequiredPredicatePlugin under a tenant relaxation", () => {
       expect(caught(() => bounded(relaxed(undefined)).compile()).message).toMatch(/below and above\.$/);
     });
   });
+
+  describe("tables", () => {
+    const clicks = (on: Kysely<Database>) =>
+      on
+        .selectFrom("analytics.clicks")
+        .select("session_id")
+        .where("occurred_at", ">=", from)
+        .where("occurred_at", "<", to);
+
+    it("relaxes only the guarded tables it names, and holds every other one to tenant = ?", () => {
+      const on = relaxed({ ...any, tables: ["clicks"] }, "Name a system job.");
+      expect(() => clicks(on).compile()).not.toThrow();
+      const error = caught(() => bounded(on).compile());
+      expect(error.table).toBe("analytics.page_views");
+      expect(error.missing).toEqual(["tenant"]);
+      expect(error.message).toContain("tenant_id = ? filter");
+      expect(error.message).toContain("session-closure does not cover analytics.page_views");
+      expect(error.message).not.toContain("Name a system job.");
+      expect(() => bounded(on).where("tenant_id", "=", "a").compile()).not.toThrow();
+    });
+
+    it("blames a missing bound, not coverage, when an uncovered table already filters tenant = ?", () => {
+      const on = relaxed({ ...any, tables: ["clicks"] }, "Name a system job.");
+      const error = caught(() =>
+        on
+          .selectFrom("analytics.page_views")
+          .select("session_id")
+          .where("tenant_id", "=", "a")
+          .where("occurred_at", ">=", from)
+          .compile(),
+      );
+      expect(error.missing).toEqual(["upper time bound"]);
+      expect(error.message).not.toContain("does not cover");
+      expect(error.message).toMatch(/below and above\.$/);
+    });
+
+    it("holds an uncovered table to tenant = ? inside a query that reads a covered one", () => {
+      const on = relaxed({ ...list, tables: ["clicks"] });
+      expect(() =>
+        clicks(on)
+          .where("tenant_id", "in", ["a", "b"])
+          .where((eb) =>
+            eb.exists(
+              eb
+                .selectFrom("analytics.page_views as p")
+                .select("p.session_id")
+                .where("p.occurred_at", ">=", from)
+                .where("p.occurred_at", "<", to)
+                .where("p.tenant_id", "in", ["a", "b"]),
+            ),
+          )
+          .compile(),
+      ).toThrow(/per-site-export does not cover analytics\.page_views/);
+    });
+
+    it("relaxes nothing when it names no table", () => {
+      const on = relaxed({ ...any, tables: [] });
+      expect(() => clicks(on).compile()).toThrow(BasinSqlError);
+      expect(() => bounded(on).compile()).toThrow(BasinSqlError);
+    });
+  });
 });

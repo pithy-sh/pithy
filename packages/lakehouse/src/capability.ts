@@ -7,18 +7,27 @@ import type { BindingSpecInput } from "@pithy-sh/core/src/capability/bindings";
 import { type Capability, defineCapability } from "@pithy-sh/core/src/capability/capability";
 import type { LakehouseFactory } from "@pithy-sh/core/src/capability/lakehouse";
 import { runtimeTokenRegistry } from "@pithy-sh/secrets/src/tokens/runtimeTokenRegistry";
-import { LakehouseConfig, type SavedQueriesConfig } from "./config/config";
+import type { z } from "zod";
+import {
+  LakehouseConfig,
+  type SavedQueriesConfig,
+  type SystemJobsConfig,
+  type SystemSchedulesConfig,
+} from "./config/config";
 import { lakehouseTables } from "./data/tables";
 import { type LakehouseDefinition, streamBindingName } from "./define/lakehouse";
+import { withSystemJobs } from "./define/systemJobs";
 import { LAKEHOUSE_SYNC, LakehouseInvalidConfigError } from "./error/errors";
 import { savedQueryRouteTable } from "./http/routeTable";
 import { EMPTY_LOCKFILE, type Lockfile, parseLockfile } from "./lock/lockfile";
 import { lakehouse_0001_init } from "./migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "./migrations/0002_system_schedules";
 import { lakehousePurge } from "./purge/contribution";
 import { QUERY_RUNS_NAMESPACE, QUERY_RUNS_TABLE } from "./queries/names";
 import { createLakehouse, type Lakehouse } from "./runtime/createLakehouse";
 import type { AgentPowers } from "./schedules/owner";
 import { lakehouseScheduleWorkflows } from "./schedules/specs";
+import { resolveSystemSchedules } from "./schedules/system";
 import type { ScheduleWiring } from "./schedules/wiring";
 import { LAKEHOUSE_CI_PERMISSIONS, lakehouseRuntimePermissions, readRuntimeToken } from "./secret/registry";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./version.generated";
@@ -69,6 +78,19 @@ export interface LakehouseOptions<L extends readonly LakehouseDefinition[]> {
      */
     readonly agentPowers?: AgentPowers;
   };
+  /**
+   * The system jobs a materialization or a config-declared schedule may run under, to read a tenant-guarded table
+   * across tenants in one query, every time bound still held. Each names the tables it reads and the tenants it
+   * covers: `{ tables: ["pageViews"], tenants: "all" }`, or `{ tables, tenants: "listed", maxTenants }`. Every Basin
+   * the capability builds over a lakehouse declares that lakehouse's jobs. None by default.
+   */
+  readonly systemJobs?: z.input<typeof SystemJobsConfig>;
+  /**
+   * Schedules declared in code: each runs a materialization of the lakehouse `queries` names, on a cadence, as the
+   * system. Only these may run under a system job; no route, saved query or agent tool can create, change or name one.
+   * Needs `queries`, on a lakehouse that declares `schedules: true`.
+   */
+  readonly schedules?: z.input<typeof SystemSchedulesConfig>;
 }
 
 /** A composed capability's declared powers, read by shape: the organization capability's catalog. */
@@ -114,7 +136,7 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
   options: LakehouseOptions<L> = {},
 ): LakehouseCapability<L> {
   const config = LakehouseConfig.parse(options);
-  const definitions = config.lakehouses as unknown as L;
+  const definitions = withSystemJobs(config.lakehouses, config.systemJobs) as unknown as L;
   const lock = config.lock === undefined ? EMPTY_LOCKFILE : parseLockfile(config.lock);
 
   const factories: Record<string, LakehouseFactory> = {};
@@ -142,6 +164,7 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
   const queries = config.queries;
   const queried = queries === undefined ? undefined : queriesLakehouse(definitions, queries);
   const scheduling = queried?.schedules === true;
+  const systemSchedules = resolveSystemSchedules(config.schedules, queried);
   const runtimePermissions = lakehouseRuntimePermissions(definitions);
   /** Filled by `compose`, which runs before any route mounts. */
   const wiring: {
@@ -202,7 +225,10 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
               binding: "DB",
               tables: lakehouseTables(),
               migrationOrder: LAKEHOUSE_MIGRATION_ORDER,
-              migrations: { "0001_init": lakehouse_0001_init },
+              migrations: {
+                "0001_init": lakehouse_0001_init,
+                "0002_system_schedules": lakehouse_0002_system_schedules,
+              },
             },
           },
           routes: {
@@ -227,6 +253,7 @@ export function lakehouse<const L extends readonly LakehouseDefinition[] = reado
           surface: (env) => (factories[queried.name] as LakehouseFactory)(env),
           standing: () => wiring.standing,
           ...(options.queries?.agentPowers === undefined ? {} : { agentPowers: options.queries.agentPowers }),
+          systemSchedules,
           auditFor: (env) => composedAuditEmit(wiring.composition, env),
         }
       : undefined;

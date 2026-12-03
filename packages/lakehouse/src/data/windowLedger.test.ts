@@ -35,6 +35,9 @@ const schedule: ScheduleRecord = {
   pausedReason: null,
   pausedAt: null,
   nextWindowStart: D1,
+  materialization: null,
+  systemJob: null,
+  lakehouse: null,
   createdAt: D1,
   updatedAt: D1,
 };

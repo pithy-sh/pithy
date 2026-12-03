@@ -4,21 +4,26 @@
 import { DatabaseSync } from "node:sqlite";
 import { createBasin } from "@pithy-sh/basin/src/basin";
 import { BasinError } from "@pithy-sh/basin/src/error";
-import type { Materialization } from "@pithy-sh/basin/src/materialize/materialize";
+import type { ReplaceScope } from "@pithy-sh/basin/src/iceberg/filter";
+import type { Materialization, TableWriter } from "@pithy-sh/basin/src/materialize/materialize";
 import type { SqlClient } from "@pithy-sh/basin/src/sql/client";
 import type { Table } from "@pithy-sh/basin/src/table/define";
 import { manifest, pageViews, pageViewsDaily, version } from "@pithy-sh/basin/src/testing/exampleTables";
 import type { AuditEventInput } from "@pithy-sh/core/src/audit/auditEvent";
 import { beforeEach, describe, expect, test } from "vitest";
+import { SystemSchedulesConfig } from "../config/config";
 import type { ScheduleRecord } from "../data/schedule";
 import type { ScheduleStore } from "../data/scheduleStore";
 import type { SavedQueryStore } from "../data/store";
 import type { WindowLedger } from "../data/windowLedger";
+import { basinSystemJobs } from "../define/systemJobs";
 import type { QueryLakehouse } from "../queries/registry";
 import { type QueryRun, queryRuns } from "../queries/runLog";
 import { claimWindow, dailyPagesRecord, scheduleDatabase } from "../testing/schedules";
+import { ROLLUP_JOB, rollupLakehouse, rollupManifest, servedRollupLakehouse } from "../testing/systemJobs";
 import type { OwnerStanding } from "./owner";
 import { runSchedule, type ScheduleStep, type StepRetries } from "./run";
+import { declaredFor, reconcileSystemSchedules, resolveSystemSchedules, systemScheduleId } from "./system";
 
 const ID = "0b6f7c1e-5f0e-4c8e-9a51-1c2f3a4b5c6d";
 const params = {
@@ -55,6 +60,9 @@ const schedule: ScheduleRecord = {
   pausedReason: null,
   pausedAt: null,
   nextWindowStart: new Date("2026-12-02T00:00:00.000Z"),
+  materialization: null,
+  systemJob: null,
+  lakehouse: null,
   createdAt: NOW,
   updatedAt: NOW,
 };
@@ -388,5 +396,127 @@ describe("a scheduled run", () => {
     await expect(runSchedule(deps(), retryingStep().step, Terminal, params)).rejects.toBeInstanceOf(Terminal);
     expect(world.materialized).toEqual([]);
     expect(world.runs[0]?.detail).toMatch(/tenantId is bound from the caller/);
+  });
+});
+
+describe("a run of a schedule declared in code", () => {
+  const declared = resolveSystemSchedules(
+    SystemSchedulesConfig.parse({
+      "daily-pages-all": { materialization: "allTenantsPages", cadence: { every: "daily", at: "02:15" } },
+    }),
+    servedRollupLakehouse,
+  );
+  let systemParams: typeof params;
+
+  /** A Basin over the rollup lakehouse, with the jobs `definition` declares, that records what it sends and writes. */
+  function basinFor(definition: typeof servedRollupLakehouse) {
+    const sent: string[] = [];
+    const written: ReplaceScope[] = [];
+    const sql: SqlClient = {
+      async query(statement) {
+        sent.push(statement);
+        return {
+          requestId: "r",
+          columns: [],
+          rows: [],
+          metrics: { bytes_scanned: 64 },
+          bytesScanned: 64,
+          durationMs: 1,
+          cached: false,
+        };
+      },
+    };
+    const writer: TableWriter = {
+      async replaceWindow(_namespace, _table, scope) {
+        written.push(scope);
+        return { replacedRows: 0, writtenRows: 0, attempts: 1 };
+      },
+      async backfillDay() {
+        return { replacedRows: 0, writtenRows: 0, attempts: 1 };
+      },
+    };
+    const basin = createBasin({
+      tables: definition.tables,
+      versions: rollupManifest,
+      sql,
+      writer,
+      systemJobs: basinSystemJobs(definition),
+    });
+    return { sent, written, basin };
+  }
+
+  function systemDeps(basin: ReturnType<typeof basinFor>["basin"]) {
+    return {
+      ...deps(),
+      materialize: async (materialization: Materialization, into: Table, values?: Record<string, unknown>) =>
+        basin.materialize(materialization as never, { into, params: (values ?? {}) as never }),
+      system: (row: ScheduleRecord) => declaredFor(declared, row),
+    };
+  }
+
+  beforeEach(async () => {
+    await reconcileSystemSchedules(world.schedules, declared, new Date("2026-12-01T03:00:00.000Z"));
+    const id = await systemScheduleId("analytics", "daily-pages-all");
+    await claimWindow(world, id, new Date(params.windowStart), new Date(params.windowEnd));
+    systemParams = { ...params, scheduleId: id };
+  });
+
+  test("reads every tenant under its job, writes every tenant's window, and records the system as its actor", async () => {
+    const { sent, written, basin } = basinFor(servedRollupLakehouse);
+    const { step } = retryingStep();
+    expect(await runSchedule(systemDeps(basin), step, Terminal, systemParams)).toMatchObject({ outcome: "success" });
+    expect(world.owners).toEqual([]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).not.toContain('"tenant_id" =');
+    expect(sent[0]).toContain(`"occurred_at" >= TIMESTAMP '2026-12-01T00:00:00.000Z'`);
+    expect(written).toEqual([expect.objectContaining({ equals: {} })]);
+    expect(world.runs).toEqual([
+      expect.objectContaining({
+        queryName: null,
+        kind: "scheduled",
+        callerKind: "system",
+        callerId: ROLLUP_JOB,
+        organizationId: null,
+        outcome: "success",
+        scheduleId: systemParams.scheduleId,
+      }),
+    ]);
+    expect(queryRuns.schema.safeParse(world.runs[0]).success).toBe(true);
+    expect(world.events).toEqual([
+      expect.objectContaining({
+        action: "lakehouse/schedule_run",
+        outcome: "success",
+        actorType: "system",
+        actorId: null,
+        tenant: null,
+        metadata: expect.objectContaining({ systemJob: ROLLUP_JOB, materialization: "allTenantsPages" }),
+      }),
+    ]);
+  });
+
+  test("an undeclared job refuses the read before anything is sent, and the run is recorded as failed", async () => {
+    const { sent, written, basin } = basinFor(rollupLakehouse);
+    const { step } = retryingStep();
+    await expect(runSchedule(systemDeps(basin), step, Terminal, systemParams)).rejects.toBeInstanceOf(Terminal);
+    expect(sent).toEqual([]);
+    expect(written).toEqual([]);
+    expect(world.runs).toEqual([
+      expect.objectContaining({
+        callerKind: "system",
+        outcome: "failure",
+        detail: expect.stringContaining("daily-rollup"),
+      }),
+    ]);
+  });
+
+  test("a schedule no longer declared fails its run without reading anything", async () => {
+    const { sent, basin } = basinFor(servedRollupLakehouse);
+    const { step } = retryingStep();
+    const gone = { ...systemDeps(basin), system: () => undefined };
+    await expect(runSchedule(gone, step, Terminal, systemParams)).rejects.toBeInstanceOf(Terminal);
+    expect(sent).toEqual([]);
+    expect(world.runs).toEqual([
+      expect.objectContaining({ outcome: "failure", detail: expect.stringContaining("no longer declared") }),
+    ]);
   });
 });

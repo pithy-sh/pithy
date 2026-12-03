@@ -21,6 +21,7 @@ import { windowLedger } from "../data/windowLedger";
 import { defineLakehouse } from "../define/lakehouse";
 import { EMPTY_LOCKFILE, withLockEntry } from "../lock/lockfile";
 import { lakehouse_0001_init } from "../migrations/0001_init";
+import { lakehouse_0002_system_schedules } from "../migrations/0002_system_schedules";
 import { basinTarget } from "../ops/target";
 import { lakehousePurge } from "../purge/contribution";
 import type { AnyTables } from "../queries/compile";
@@ -206,6 +207,7 @@ describe.skipIf(!live)("live scheduled rollup", () => {
     const d1 = sqliteD1(connection);
     const db = lakehouseDatabase(d1);
     await lakehouse_0001_init.up(db as unknown as Kysely<unknown>);
+    await lakehouse_0002_system_schedules.up(db as unknown as Kysely<unknown>);
     const events: AuditEventInput[] = [];
     const emit = async (event: AuditEventInput) => void events.push(event);
     const owner: QueryCaller = {

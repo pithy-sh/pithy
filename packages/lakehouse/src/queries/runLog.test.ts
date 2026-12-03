@@ -8,6 +8,7 @@ import { defineTable } from "@pithy-sh/basin/src/table/define";
 import { fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
 import { sqliteBasin } from "@pithy-sh/basin/src/testing/sqlite";
+import { versionHash } from "@pithy-sh/basin/src/versions/manifest";
 import type { Kysely } from "kysely";
 import { describe, expect, test } from "vitest";
 import type { AnyTables } from "./compile";
@@ -61,6 +62,19 @@ const row = (outcome: string, ranAt: string, runId?: string) => ({
 });
 
 describe("queryRuns", () => {
+  test("records the system as a caller, and that takes no new version: its stream field stays a string", async () => {
+    expect(QueryRun.shape.callerKind.parse("system")).toBe("system");
+    const without = defineTable({
+      name: QUERY_RUNS_TABLE,
+      namespace: QUERY_RUNS_NAMESPACE,
+      schema: QueryRun.extend({ callerKind: QueryRun.shape.callerKind.exclude(["system"]) }),
+      timeField: "ranAt",
+      stream: "fixed",
+      dedupe: { key: ["runId", "ranAt", "callerId"], fixedPerKey: "ranAt" },
+    });
+    expect(await versionHash(queryRuns)).toBe(await versionHash(without));
+  });
+
   test("keeps a typed stream per version, so a version that adds the run id syncs with no shape refusal", async () => {
     expect(queryRuns.stream).toBe("fixed");
     const account = fakeAccount();

@@ -14,13 +14,15 @@ import { type FakeAccount, fakeAccount } from "@pithy-sh/basin/src/testing/fakeA
 import { type FakeFetch, fakeFetch } from "@pithy-sh/basin/src/testing/fakeFetch";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
 import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
-import { defineLakehouse } from "@pithy-sh/lakehouse/src/define/lakehouse";
+import { defineLakehouse, type LakehouseDefinition } from "@pithy-sh/lakehouse/src/define/lakehouse";
 import { startLocalLakehouses } from "@pithy-sh/lakehouse/src/local/service";
 import { EMPTY_LOCKFILE, renderLockfile, withLockEntry } from "@pithy-sh/lakehouse/src/lock/lockfile";
+import { systemScheduleId } from "@pithy-sh/lakehouse/src/schedules/system";
+import { ROLLUP_JOB, rollupLakehouse } from "@pithy-sh/lakehouse/src/testing/systemJobs";
 import type { CommandDef } from "citty";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
-import { composedLakehouses } from "../lakehouse/project";
+import { assertLakehousesDeployable, composedLakehouses } from "../lakehouse/project";
 import type { ResolvedWorker } from "../project/workerScope";
 import { readWranglerConfig } from "../project/wrangler";
 import { expectConforms } from "../test-utils/payloadContract";
@@ -201,6 +203,118 @@ describe("composedLakehouses", () => {
         worker("jobs", "/b", [lakehouse({ lakehouses: [other] })]),
       ]),
     ).toThrow(/different tables/);
+  });
+
+  test("carries the jobs a lakehouse() declared, and refuses two Workers declaring different jobs", () => {
+    const jobs = { "close-spans": { tables: ["spans"], tenants: "all" as const } };
+    const found = composedLakehouses([
+      worker("api", "/a", [lakehouse({ lakehouses: [telemetry], systemJobs: jobs })]),
+      worker("jobs", "/b", [lakehouse({ lakehouses: [telemetry], systemJobs: jobs })]),
+    ]);
+    expect(found.get("telemetry")?.definition.systemJobs).toEqual({
+      "close-spans": { tables: ["spans"], tenants: "all" },
+    });
+    expect(() =>
+      composedLakehouses([
+        worker("api", "/a", [lakehouse({ lakehouses: [telemetry], systemJobs: jobs })]),
+        worker("jobs", "/b", [lakehouse({ lakehouses: [telemetry] })]),
+      ]),
+    ).toThrow(/different system jobs/);
+  });
+
+  test("refuses two Workers that tick one lakehouse with different schedules declared in code, and joins ones that agree", () => {
+    const systemJobs = { [ROLLUP_JOB]: { tables: ["pageViews"], tenants: "all" as const } };
+    const queries = { lakehouse: "analytics", authorPower: "analytics:author" };
+    const daily = {
+      "daily-pages-all": { materialization: "allTenantsPages", cadence: { every: "daily" as const, at: "02:15" } },
+    };
+    const ticking = (schedules?: typeof daily) =>
+      lakehouse({
+        lakehouses: [rollupLakehouse],
+        queries,
+        systemJobs,
+        ...(schedules === undefined ? {} : { schedules }),
+      });
+    expect(
+      composedLakehouses([worker("api", "/a", [ticking(daily)]), worker("jobs", "/b", [ticking(daily)])])
+        .get("analytics")
+        ?.workers.map((one) => one.name),
+    ).toEqual(["api", "jobs"]);
+    expect(() =>
+      composedLakehouses([worker("api", "/a", [ticking(daily)]), worker("jobs", "/b", [ticking()])]),
+    ).toThrow(/api and jobs run the analytics lakehouse's schedules with different lakehouse\(\{ schedules \}\)/);
+    const later = {
+      "daily-pages-all": { materialization: "allTenantsPages", cadence: { every: "daily" as const, at: "03:00" } },
+    };
+    expect(() =>
+      composedLakehouses([worker("api", "/a", [ticking(daily)]), worker("jobs", "/b", [ticking(later)])]),
+    ).toThrow(/different lakehouse\(\{ schedules \}\)/);
+    expect(() =>
+      composedLakehouses([
+        worker("api", "/a", [ticking(daily)]),
+        worker("web", "/b", [lakehouse({ lakehouses: [rollupLakehouse], systemJobs })]),
+      ]),
+    ).not.toThrow();
+  });
+
+  test("deploy refuses two Workers that tick one lakehouse with different schedules declared in code", async () => {
+    const systemJobs = { [ROLLUP_JOB]: { tables: ["pageViews"], tenants: "all" as const } };
+    const queries = { lakehouse: "analytics", authorPower: "analytics:author" };
+    const ticking = (at?: string) =>
+      lakehouse({
+        lakehouses: [rollupLakehouse],
+        queries,
+        systemJobs,
+        schedules: {
+          "daily-pages": {
+            materialization: "allTenantsPages",
+            cadence: at === undefined ? { every: "daily" as const } : { every: "daily" as const, at },
+          },
+        },
+      });
+    await expect(
+      assertLakehousesDeployable("/project", "staging", async () => [
+        worker("api", "/a", [ticking()]),
+        worker("jobs", "/b", [ticking("06:00")]),
+      ]),
+    ).rejects.toThrow(
+      /api and jobs run the analytics lakehouse's schedules with different lakehouse\(\{ schedules \}\)/,
+    );
+    await expect(
+      assertLakehousesDeployable("/project", "staging", async () => [
+        worker("api", "/a", [ticking("06:00")]),
+        worker("jobs", "/b", [ticking("06:00")]),
+      ]),
+    ).resolves.toBeUndefined();
+  });
+
+  test("deploys two Workers on one database that tick different lakehouses under one schedule name, since each lakehouse's schedule is its own row", async () => {
+    const systemJobs = { [ROLLUP_JOB]: { tables: ["pageViews"], tenants: "all" as const } };
+    const other = { ...rollupLakehouse, name: "other" };
+    const ticking = (definition: LakehouseDefinition, at: string) =>
+      lakehouse({
+        lakehouses: [definition],
+        queries: { lakehouse: definition.name, authorPower: `${definition.name}:author` },
+        systemJobs,
+        schedules: { "daily-pages": { materialization: "allTenantsPages", cadence: { every: "daily" as const, at } } },
+      });
+    const api = ticking(rollupLakehouse, "02:15");
+    const jobs = ticking(other, "06:00");
+    await expect(
+      assertLakehousesDeployable("/project", "staging", async () => [
+        worker("api", "/a", [api]),
+        worker("jobs", "/b", [jobs]),
+      ]),
+    ).resolves.toBeUndefined();
+    const ids = await Promise.all(
+      [api, jobs].flatMap((capability) =>
+        (capability.lakehouseSchedules?.systemSchedules ?? []).map((schedule) =>
+          systemScheduleId(schedule.lakehouse, schedule.name),
+        ),
+      ),
+    );
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
   });
 });
 

@@ -9,6 +9,7 @@ import type { VersionManifest } from "@pithy-sh/basin/src/versions/manifest";
 import { commandName } from "@pithy-sh/core/src/cli/command";
 import { type Compilable, Kysely } from "kysely";
 import type { LakehouseDefinition } from "../define/lakehouse";
+import { basinSystemJobs } from "../define/systemJobs";
 import { LakehouseNotSyncedError } from "../error/errors";
 import { shielded, translated } from "../error/wrap";
 import { streamTakes } from "../lock/lockfile";
@@ -48,6 +49,7 @@ export function createLocalLakehouse<const T extends readonly Table[]>(
         versions,
         sql: { accountId: LOCAL_ACCOUNT_ID, bucket, token: dev.token, endpoint: dev.origin, ...fetch },
         ingest: { token: dev.token, ...fetch },
+        systemJobs: basinSystemJobs(definition),
         ...(options.onQuery === undefined ? {} : { onQuery: options.onQuery }),
         ...(options.now === undefined ? {} : { now: options.now }),
       }),

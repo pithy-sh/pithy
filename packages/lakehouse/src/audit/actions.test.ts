@@ -105,6 +105,36 @@ describe("recordScheduleAction", () => {
     ]);
   });
 
+  test("records a run of a schedule declared in code as the system, naming the job it ran under", async () => {
+    const events: AuditEventInput[] = [];
+    await recordScheduleAction(async (event) => void events.push(event), {
+      action: LakehouseAuditActions.scheduleRun,
+      actor: { kind: "system", job: "daily-rollup" },
+      schedule: "sch-2",
+      query: "daily-pages-all",
+      tenant: null,
+      facts: { materialization: "allTenantsPages", rowsWritten: 40 },
+    });
+    expect(events).toEqual([
+      {
+        action: "lakehouse/schedule_run",
+        outcome: "success",
+        severity: "info",
+        actorType: "system",
+        actorId: null,
+        resourceType: "lakehouse_schedule",
+        resourceId: "sch-2",
+        tenant: null,
+        metadata: {
+          materialization: "allTenantsPages",
+          rowsWritten: 40,
+          query: "daily-pages-all",
+          systemJob: "daily-rollup",
+        },
+      },
+    ]);
+  });
+
   test("records a person managing a schedule as that person, a refusal at warning", async () => {
     const events: AuditEventInput[] = [];
     await recordScheduleAction(async (event) => void events.push(event), {
