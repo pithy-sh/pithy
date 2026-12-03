@@ -838,6 +838,54 @@ describe("system jobs", () => {
   });
 });
 
+describe("createBasin backfill", () => {
+  const now = new Date("2026-12-02T12:00:00.000Z");
+  const row = {
+    eventId: "e1",
+    tenantId: "acme",
+    sessionId: "s1",
+    goal: "signup",
+    revenue: null,
+    occurredAt: new Date("2026-11-01T09:00:00.000Z"),
+  };
+
+  it("types its rows by the table, and runs through the writer with the Basin's clock", async () => {
+    const days: string[] = [];
+    const basin = createBasin({
+      tables: [conversions],
+      versions: manifest,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "t" },
+      now: () => now,
+      writer: {
+        async replaceWindow() {
+          throw new Error("not a window.");
+        },
+        async backfillDay(_namespace, table, scope, records) {
+          days.push(`${table}:${scope.from.toISOString().slice(0, 10)}`);
+          return { replacedRows: 0, writtenRows: records.length, attempts: 1 };
+        },
+      },
+    });
+    expectTypeOf(basin.backfill<"conversions">)
+      .parameter(1)
+      .toEqualTypeOf<readonly z.input<typeof conversions.schema>[]>();
+    const result = await basin.backfill("conversions", [row]);
+    expect(days).toEqual(["conversions__c0de0002:2026-11-01"]);
+    expect(result).toMatchObject({ rowsWritten: 1, version: "conversions__c0de0002" });
+    await expect(basin.backfill("conversions", [{ ...row, occurredAt: now }])).rejects.toThrow(/live path/);
+  });
+
+  it("refuses a table it was not given, and a run with no writer", async () => {
+    const basin = createBasin({
+      tables: [conversions],
+      versions: manifest,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "t" },
+    });
+    await expect(basin.backfill("nope" as "conversions", [])).rejects.toThrow(/not a table this Basin was given/);
+    await expect(basin.backfill("conversions", [row])).rejects.toThrow(/no writer was given/);
+  });
+});
+
 describe("a table with no rows yet", () => {
   const when = new Date("2026-11-01T10:00:00.000Z");
   /** Both tables synced, and only page views' table created, as a sink creates one with its first rows. */

@@ -572,6 +572,21 @@
       "flags": []
     },
     {
+      "path": "lakehouse backfill",
+      "flags": [
+        "--file",
+        "--env",
+        "--lakehouse",
+        "--append",
+        "--no-append",
+        "--dry-run",
+        "--dryRun",
+        "--no-dry-run",
+        "--json",
+        "--no-json"
+      ]
+    },
+    {
       "path": "lakehouse delete",
       "flags": [
         "--table",

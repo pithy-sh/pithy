@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2026 Pithy
+// SPDX-License-Identifier: MIT
+
+import { randomBytes } from "node:crypto";
+import { afterAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+import { createBasin } from "../basin";
+import { type CatalogClient, createCatalogClient } from "../catalog/client";
+import { BasinError } from "../error";
+import { createCatalogWriter } from "../materialize/catalog";
+import { createPipelinesClient, type PipelinesClient } from "../pipelines/client";
+import { createSqlClient, type SqlClient } from "../sql/client";
+import { sync } from "../sync/sync";
+import { DAY, defineTable, HOUR, MINUTE } from "../table/define";
+import { EMPTY_MANIFEST, type VersionManifest } from "../versions/manifest";
+
+/**
+ * Backfill against a real Basin account, into a table its sink is writing. It runs only when
+ * `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the token needs R2 Storage Edit, Basin Catalog Edit,
+ * Basin SQL Read and Basin Pipelines Edit and Send. Every resource it makes is named
+ * `pithy-global-basin-probe-*` (the bucket) or `pithy_global_basin_probe_*`, and every one is deleted at the
+ * end, the bucket last.
+ */
+
+const ACCOUNT = process.env.BASIN_LIVE_ACCOUNT_ID;
+const TOKEN = process.env.BASIN_LIVE_TOKEN;
+const live = ACCOUNT !== undefined && TOKEN !== undefined;
+
+const run = randomBytes(3).toString("hex");
+const BUCKET = `pithy-global-basin-probe-${run}`;
+const NAMESPACE = `pithy_global_basin_probe_${run}`;
+const PREFIX = `pithy_global_basin_probe_${run}`;
+const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}`;
+
+async function cloudflare(method: string, path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
+  const response = await fetch(`${API}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const text = await response.text();
+  return { status: response.status, json: text === "" ? null : (JSON.parse(text) as unknown) };
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function until<T>(what: string, attempt: () => Promise<T | undefined>, timeoutMs = 6 * MINUTE): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await attempt();
+    if (value !== undefined) return value;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
+    await sleep(10_000);
+  }
+}
+
+const History = z
+  .object({
+    tenantId: z.string().describe("The site."),
+    eventId: z.string().describe("The client's id for the event."),
+    page: z.string().describe("The path."),
+    occurredAt: z.date().describe("When it happened."),
+  })
+  .describe("One event.");
+
+const history = defineTable({
+  name: "pithyGlobalBasinProbeHistory",
+  namespace: NAMESPACE,
+  schema: History,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+  dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+});
+
+describe.skipIf(!live)("live backfill", () => {
+  let pipelines: PipelinesClient;
+  let catalog: CatalogClient;
+  let sqlClient: SqlClient;
+  let versions: VersionManifest = EMPTY_MANIFEST;
+
+  const basin = () =>
+    createBasin({
+      tables: [history],
+      versions,
+      sql: sqlClient,
+      ingest: { token: TOKEN as string },
+      writer: createCatalogWriter({ accountId: ACCOUNT as string, bucket: BUCKET, token: TOKEN as string }),
+    });
+  const ids = async (from: Date, to: Date) =>
+    (
+      await basin()
+        .db.selectFrom("pithyGlobalBasinProbeHistory")
+        .select("eventId")
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .orderBy("eventId")
+        .execute()
+    ).map((row) => row.eventId);
+
+  afterAll(async () => {
+    if (!live) return;
+    const owned = (name: string) => name.startsWith(PREFIX);
+    for (const pipeline of (await pipelines.listPipelines()).filter((item) => owned(item.name)))
+      await pipelines.deletePipeline(pipeline.id);
+    for (const sink of (await pipelines.listSinks()).filter((item) => owned(item.name)))
+      await pipelines.deleteSink(sink.id);
+    for (const stream of (await pipelines.listStreams()).filter((item) => owned(item.name)))
+      await pipelines.deleteStream(stream.id);
+    const tables = await catalog.listTables(NAMESPACE).catch(() => [] as string[]);
+    for (const table of tables) await catalog.dropTable(NAMESPACE, table);
+    await catalog.dropNamespace(NAMESPACE).catch(() => undefined);
+    await cloudflare("POST", `/r2-catalog/${BUCKET}/disable`);
+    for (let round = 0; round < 20; round += 1) {
+      const listed = (await cloudflare("GET", `/r2/buckets/${BUCKET}/objects?per_page=1000`)).json as {
+        result?: { key: string }[];
+      } | null;
+      const objects = listed?.result ?? [];
+      if (objects.length === 0) break;
+      for (const object of objects)
+        await cloudflare("DELETE", `/r2/buckets/${BUCKET}/objects/${encodeURIComponent(object.key)}`);
+    }
+    await cloudflare("DELETE", `/r2/buckets/${BUCKET}`);
+    expect((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status).toBe(404);
+    const left = [
+      ...(await pipelines.listStreams()),
+      ...(await pipelines.listSinks()),
+      ...(await pipelines.listPipelines()),
+    ].filter((item) => owned(item.name));
+    expect(left).toEqual([]);
+  });
+
+  it("makes a bucket with Basin Catalog, syncs a table, and lets its sink make the table", async () => {
+    expect((await cloudflare("POST", "/r2/buckets", { name: BUCKET })).status).toBe(200);
+    pipelines = createPipelinesClient({ accountId: ACCOUNT as string, token: TOKEN as string });
+    catalog = createCatalogClient({ accountId: ACCOUNT as string, bucket: BUCKET, token: TOKEN as string });
+    sqlClient = createSqlClient({ accountId: ACCOUNT as string, bucket: BUCKET, token: TOKEN as string });
+    await catalog.enable();
+    await catalog.storeCredential(TOKEN as string);
+    const synced = await sync({
+      tables: [history],
+      accountId: ACCOUNT as string,
+      bucket: BUCKET,
+      token: TOKEN as string,
+      prefix: PREFIX,
+    });
+    versions = synced.versions;
+    const now = new Date();
+    await basin().insert("pithyGlobalBasinProbeHistory", [
+      { tenantId: "acme", eventId: "live-0", page: "/", occurredAt: now },
+    ]);
+    await until("the sink to make the table", async () => {
+      try {
+        const found = await ids(new Date(now.getTime() - HOUR), new Date(now.getTime() + MINUTE));
+        return found.includes("live-0") ? found : undefined;
+      } catch (error) {
+        if (error instanceof BasinError && error.kind === "not_found") return undefined;
+        throw error;
+      }
+    });
+  });
+
+  it("backfills three past days while the sink writes, reads one past day exactly, and a rerun leaves one copy", async () => {
+    const today = Math.floor(Date.now() / DAY) * DAY;
+    const day = (back: number, hour: number) => new Date(today - back * DAY + hour * HOUR);
+    const rows = [
+      { tenantId: "acme", eventId: "h1", page: "/a", occurredAt: day(10, 9) },
+      { tenantId: "acme", eventId: "h2", page: "/b", occurredAt: day(9, 1) },
+      { tenantId: "acme", eventId: "h3", page: "/c", occurredAt: day(9, 23) },
+      { tenantId: "acme", eventId: "h4", page: "/d", occurredAt: day(8, 12) },
+    ];
+
+    let writing = true;
+    let sent = 0;
+    const sink = (async () => {
+      while (writing) {
+        sent += 1;
+        await basin().insert("pithyGlobalBasinProbeHistory", [
+          { tenantId: "acme", eventId: `live-${sent}`, page: "/", occurredAt: new Date() },
+        ]);
+        await sleep(15_000);
+      }
+    })();
+    try {
+      const first = await basin().backfill("pithyGlobalBasinProbeHistory", rows);
+      expect(first.days.map((entry) => [entry.day, entry.rows])).toEqual([
+        [day(10, 0).toISOString().slice(0, 10), 1],
+        [day(9, 0).toISOString().slice(0, 10), 2],
+        [day(8, 0).toISOString().slice(0, 10), 1],
+      ]);
+      expect(await ids(day(9, 0), day(8, 0))).toEqual(["h2", "h3"]);
+      const second = await basin().backfill("pithyGlobalBasinProbeHistory", rows);
+      expect(second.rowsReplaced).toBe(rows.length);
+      expect(await ids(day(10, 0), day(7, 0))).toEqual(["h1", "h2", "h3", "h4"]);
+      const [deduped] = await basin()
+        .db.selectFrom("pithyGlobalBasinProbeHistoryDeduped")
+        .select((eb) => eb.fn.countAll<number>().as("rows"))
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", day(10, 0))
+        .where("occurredAt", "<", day(7, 0))
+        .execute();
+      expect(Number(deduped?.rows)).toBe(rows.length);
+    } finally {
+      writing = false;
+      await sink;
+    }
+
+    const now = Date.now();
+    await basin().insert("pithyGlobalBasinProbeHistory", [
+      { tenantId: "acme", eventId: "after", page: "/", occurredAt: new Date(now) },
+    ]);
+    const landed = await until("rows sent during and after the backfill to land", async () => {
+      const found = await ids(new Date(now - HOUR), new Date(now + MINUTE));
+      return found.includes("after") && found.filter((id) => id.startsWith("live-")).length >= sent + 1
+        ? found
+        : undefined;
+    });
+    expect(landed.filter((id) => id.startsWith("live-"))).toHaveLength(sent + 1);
+    const pipelineId = versions.tables.pithyGlobalBasinProbeHistory?.versions.at(-1)?.pipelineId;
+    const pipeline = (await pipelines.listPipelines()).find((item) => item.id === pipelineId);
+    expect(pipeline?.status).not.toBe("failed");
+  });
+});

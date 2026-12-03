@@ -274,6 +274,7 @@ describe("materialize on the local Basin", () => {
           if (table === tableName) throw new BasinError("refused", "the commit was refused.");
           return emulator.writer.replaceWindow(namespace, table, scope, records);
         },
+        backfillDay: emulator.writer.backfillDay,
       });
       const basinWith = (writer: TableWriter) =>
         createBasin({

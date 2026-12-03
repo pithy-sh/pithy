@@ -12,10 +12,10 @@ import {
 } from "@duckdb/node-api";
 import { tokenize } from "kysely-basin/src/guard/tokens";
 import { BasinError } from "../error";
-import { epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
+import { type BackfillScope, epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
 import { DAY } from "../table/define";
-import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, timestampLiteral } from "./columns";
+import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, sqlLiteral, timestampLiteral } from "./columns";
 import { explainedQuery, explainJson } from "./explain";
 import { engineFailure, QueryRefused } from "./failure";
 
@@ -258,6 +258,101 @@ export class BasinStore {
         if (rows.length > 0) await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
         await connection.run("COMMIT");
         return { replaced, written: rows.length };
+      } catch (error) {
+        await connection.run("ROLLBACK");
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Write one UTC day of history in one transaction, as a backfill commit does on Basin: each record's
+   * `__ingest_ts` is its own time, and with a key, the rows of that day carrying a written key go first. With
+   * an order, a record a read would not keep over a copy of its key already in the day is not written, and that
+   * copy stays. A record outside the day, or one the schema refuses, fails the whole write. A table its sink has
+   * not made yet is Basin's 404.
+   */
+  async backfillDay(
+    target: StoredTable,
+    scope: BackfillScope,
+    records: readonly Readonly<Record<string, unknown>>[],
+  ): Promise<{ replaced: number; written: number }> {
+    if (!(await this.hasTable(target.namespace, target.table))) {
+      throw new BasinError("not_found", `iceberg table not found "${target.namespace}.${target.table}"`, {
+        status: 404,
+      });
+    }
+    const orderField =
+      scope.order === undefined ? undefined : target.fields.find((field) => field.name === scope.order);
+    if (scope.order !== undefined && orderField === undefined) {
+      throw new BasinError("refused", `${target.namespace}.${target.table} has no column ${scope.order} to order by.`);
+    }
+    const ingestAt: number[] = [];
+    const rows = records.map((record, index) => {
+      const at = Date.parse(String(record[scope.timeColumn]));
+      const literals = rowLiterals(target.fields, record);
+      if (Number.isNaN(at) || at < scope.from.getTime() || at >= scope.to.getTime() || literals === undefined) {
+        throw new BasinError(
+          "invalid_row",
+          `Row ${index} does not fit ${target.namespace}.${target.table} on ${scope.from.toISOString().slice(0, 10)}.`,
+        );
+      }
+      ingestAt.push(at);
+      return `(${[timestampLiteral(at) as string, ...literals].join(", ")})`;
+    });
+    const key = scope.key;
+    const matches =
+      key === undefined
+        ? []
+        : records.map((record) =>
+            key
+              .map((column) => {
+                const field = target.fields.find((candidate) => candidate.name === column);
+                const literal = field === undefined ? undefined : sqlLiteral(field, record[column]);
+                if (literal === undefined) {
+                  throw new BasinError(
+                    "invalid_row",
+                    `A row has no ${column} for ${target.namespace}.${target.table}.`,
+                  );
+                }
+                return `${quoteIdentifier(column)} = ${literal}`;
+              })
+              .join(" AND "),
+          );
+    const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
+    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name)].map(quoteIdentifier).join(", ");
+    const ingest = quoteIdentifier(INGEST_COLUMN);
+    const inDay = `${ingest} >= ${timestampLiteral(scope.from.getTime())} AND ${ingest} < ${timestampLiteral(scope.to.getTime())}`;
+    const order = orderField === undefined ? undefined : quoteIdentifier(orderField.name);
+    const newerHeld = (index: number): string => {
+      const literal = orderField === undefined ? "NULL" : sqlLiteral(orderField, records[index]?.[orderField.name]);
+      const sameOrder = literal === "NULL" ? `${order} IS NULL` : `${order} = ${literal}`;
+      const higher = literal === "NULL" ? `${order} IS NOT NULL` : `${order} > ${literal}`;
+      const later = `${ingest} > ${timestampLiteral(ingestAt[index] as number)}`;
+      return `SELECT ${index} AS i WHERE EXISTS (SELECT 1 FROM ${into} WHERE ${inDay} AND ${matches[index]} AND (${higher} OR (${sameOrder} AND ${later})))`;
+    };
+    return this.#write(async (connection) => {
+      await connection.run("BEGIN TRANSACTION");
+      try {
+        const superseded = new Set<number>();
+        if (order !== undefined) {
+          for (let start = 0; start < matches.length; start += 500) {
+            const indices = matches.slice(start, start + 500).map((_, offset) => newerHeld(start + offset));
+            const reader = await connection.runAndReadAll(indices.join(" UNION ALL "));
+            for (const row of reader.getRowObjects()) superseded.add(Number(row.i));
+          }
+        }
+        const written = rows.filter((_, index) => !superseded.has(index));
+        const replacing = matches.filter((_, index) => !superseded.has(index));
+        let replaced = 0;
+        for (let start = 0; start < replacing.length; start += 500) {
+          const some = replacing.slice(start, start + 500).map((match) => `(${match})`);
+          const deleted = await connection.run(`DELETE FROM ${into} WHERE ${inDay} AND (${some.join(" OR ")})`);
+          replaced += deleted.rowsChanged;
+        }
+        if (written.length > 0) await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${written.join(", ")}`);
+        await connection.run("COMMIT");
+        return { replaced, written: written.length };
       } catch (error) {
         await connection.run("ROLLBACK");
         throw error;

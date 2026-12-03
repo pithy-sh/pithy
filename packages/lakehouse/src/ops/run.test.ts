@@ -51,7 +51,7 @@ async function target(): Promise<LakehouseTarget> {
     ingest: { token: emulator.token },
   });
   await basin.insert("pageViews", [view("acme", "s1", "/"), view("acme", "s2", "/"), view("other", "s3", "/")]);
-  return { basin, versions, deleter: emulator.deleter, sql };
+  return { basin, bucket: emulator.bucket, versions, writer: emulator.writer, deleter: emulator.deleter, sql };
 }
 
 async function codeOf(work: () => Promise<unknown>): Promise<string> {

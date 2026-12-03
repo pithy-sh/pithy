@@ -370,6 +370,70 @@ describe("pithy lakehouse sync --env dev", () => {
   });
 });
 
+describe("pithy lakehouse backfill --env dev", () => {
+  const Signup = z
+    .object({
+      eventId: z.string().describe("The client's id for the event."),
+      plan: z.string().describe("The plan chosen."),
+      occurredAt: z.date().describe("When it happened."),
+    })
+    .describe("One signup.");
+  const signups = defineTable({
+    name: "signups",
+    namespace: "growth",
+    schema: Signup,
+    timeField: "occurredAt",
+    dedupe: { key: "eventId" },
+  });
+  const growth = defineLakehouse({ name: "growth", tables: [signups] });
+
+  test("writes each row into its own day of the local store with no credential, a past-window read finds it, and a rerun replaces it", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [growth] })])];
+    const day = (back: number) => new Date(NOV_1.getTime() - back * 86_400_000);
+    const rows = [
+      { eventId: "e1", plan: "pro", occurredAt: new Date(day(5).getTime() + 9 * 3_600_000).toISOString() },
+      { eventId: "e2", plan: "team", occurredAt: new Date(day(3).getTime() + 9 * 3_600_000).toISOString() },
+    ];
+    await writeFile(join(dir, "rows.ndjson"), `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+    const args = { table: "signups", file: "rows.ndjson", env: "dev", append: false, "dry-run": false, json: true };
+
+    const first = await run("backfill", args, dir);
+    expect(first.stderr).toBe("");
+    expect(first.exitCode).toBeUndefined();
+    await expectConforms("lakehouse backfill", first.stdout);
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      env: "dev",
+      lakehouse: "growth",
+      bucket: "lakehouse-growth",
+      rowsWritten: 2,
+      rowsReplaced: 0,
+      days: [{ day: day(5).toISOString().slice(0, 10) }, { day: day(3).toISOString().slice(0, 10) }],
+    });
+    expect(state.calls).toEqual([]);
+    expect(existsSync(join(dir, "lakehouse.lock.json"))).toBe(false);
+
+    const again = await run("backfill", args, dir);
+    expect(JSON.parse(again.stdout)).toMatchObject({ rowsWritten: 2, rowsReplaced: 2 });
+
+    const service = await startLocalLakehouses({ persistTo: join(dir, ".wrangler", "state") });
+    try {
+      await service.sync([growth]);
+      const { localServiceClient } = await import("@pithy-sh/lakehouse/src/local/client");
+      const target = await localServiceClient({ origin: service.origin, token: service.token }).target(growth);
+      const found = await target.basin.db
+        .selectFrom("signups")
+        .select("eventId")
+        .where("occurredAt", ">=", day(5))
+        .where("occurredAt", "<", day(4))
+        .execute();
+      expect(found).toEqual([{ eventId: "e1" }]);
+    } finally {
+      await service.close();
+    }
+  });
+});
+
 describe("pithy lakehouse materialize", () => {
   test("runs a declared materialization against the local store, non-interactively with --json", async () => {
     const dir = await localProject();

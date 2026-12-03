@@ -132,7 +132,7 @@ export async function stageOverwrite(options: OverwriteOptions): Promise<StagedO
 }
 
 /** The new rows as one file per day partition. */
-function additions(schema: Schema, spec: Spec, records: Record<string, unknown>[]): FileWrite[] {
+export function additions(schema: Schema, spec: Spec, records: Record<string, unknown>[]): FileWrite[] {
   return groupByPartition(records, schema, spec).map((group) => ({
     specId: spec["spec-id"],
     partition: group.partition,

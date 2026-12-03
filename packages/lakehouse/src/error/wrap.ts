@@ -14,13 +14,31 @@ import {
 } from "./errors";
 
 /**
- * Where a failure happened. A `refused` or `not_found` from Basin means a different thing at each: at runtime it is an
- * environment sync has not reached, and during a sync it is a configuration sync will not act on.
+ * Where a failure happened. A `refused` or `not_found` from Basin means a different thing at each: at runtime, and in
+ * a seed's post to a stream, it is an environment sync has not reached, and during a sync it is a configuration sync
+ * will not act on. A refused credential is the runtime token at runtime and the CLI's own credential elsewhere.
  */
-export type FailureSite = "runtime" | "sync";
+export type FailureSite = "runtime" | "sync" | "seed";
+
+/**
+ * Which credential the CLI ran with: a person's, from a session or an exported account token, or CI's `ci-system`.
+ * It decides what a refused credential's action asks for, since a CI job cannot sign in.
+ */
+export type CliCredential = "session" | "ci";
 
 const ROTATE = commandName("token rotate");
 const CONNECT = commandName("cloudflare connect");
+
+/** What to do about a credential Basin refused, by whose it was. */
+function credentialAction(site: FailureSite, credential: CliCredential): string {
+  if (site === "runtime") {
+    return `The runtime token lacks Basin SQL Read or Pipelines Send. Rotate it: \`${ROTATE} runtime\` with this environment's --env.`;
+  }
+  if (credential === "ci") {
+    return `ci-system lacks the Basin scopes lakehouse adds. Rotate it: \`${ROTATE} ci-system\` with this environment's --env, then give the job the new CLOUDFLARE_API_TOKEN.`;
+  }
+  return `Sign in again with \`${CONNECT}\`, which asks for the Basin scopes in a project composing lakehouse.`;
+}
 
 /**
  * Whether a value is `@pithy-sh/basin`'s error. Read by name as well as by class, because a Worker can bundle two
@@ -43,7 +61,7 @@ function basinDetail(error: BasinError): string {
   return parts.join("; ");
 }
 
-function fromBasinError(error: BasinError, site: FailureSite): PithyError {
+function fromBasinError(error: BasinError, site: FailureSite, credential: CliCredential): PithyError {
   const detail = basinDetail(error);
   const options = { cause: error };
   switch (error.kind) {
@@ -64,21 +82,18 @@ function fromBasinError(error: BasinError, site: FailureSite): PithyError {
     case "invalid_table":
       return new LakehouseInvalidConfigError({ detail }, options);
     case "refused":
-      return site === "runtime"
-        ? new LakehouseNotSyncedError({ action: syncAction(), detail }, options)
-        : new LakehouseInvalidConfigError({ message: error.message, detail }, options);
+      return site === "sync"
+        ? new LakehouseInvalidConfigError({ message: error.message, detail }, options)
+        : new LakehouseNotSyncedError({ action: syncAction(), detail }, options);
     case "not_found":
-      return site === "runtime"
+      return site !== "sync"
         ? new LakehouseNotSyncedError({ action: syncAction(), detail }, options)
         : new UpstreamError({ message: "Basin could not find what was asked for.", detail }, options);
     case "auth":
       return new UpstreamError(
         {
           message: "Basin refused the token.",
-          action:
-            site === "runtime"
-              ? `The runtime token lacks Basin SQL Read or Pipelines Send. Rotate it: \`${ROTATE} runtime\` with this environment's --env.`
-              : `Sign in again with \`${CONNECT}\`, which asks for the Basin scopes in a project composing lakehouse.`,
+          action: credentialAction(site, credential),
           detail,
         },
         options,
@@ -93,9 +108,13 @@ function fromBasinError(error: BasinError, site: FailureSite): PithyError {
  * become the `lakehouse/…` code or the upstream code that names what went wrong, and anything else — an abort the
  * caller asked for among them — is returned untouched.
  */
-export function toLakehouseError(error: unknown, site: FailureSite = "runtime"): unknown {
+export function toLakehouseError(
+  error: unknown,
+  site: FailureSite = "runtime",
+  credential: CliCredential = "session",
+): unknown {
   if (error instanceof PithyError) return error;
-  if (isBasinError(error)) return fromBasinError(error, site);
+  if (isBasinError(error)) return fromBasinError(error, site, credential);
   if (isBasinSqlError(error)) {
     const detail = [
       `kysely-basin: ${error.message}`,
@@ -109,11 +128,15 @@ export function toLakehouseError(error: unknown, site: FailureSite = "runtime"):
 }
 
 /** Run `work`, translating whatever it throws or rejects with. */
-export async function translated<T>(work: () => Promise<T>, site: FailureSite = "runtime"): Promise<T> {
+export async function translated<T>(
+  work: () => Promise<T>,
+  site: FailureSite = "runtime",
+  credential: CliCredential = "session",
+): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    throw toLakehouseError(error, site);
+    throw toLakehouseError(error, site, credential);
   }
 }
 

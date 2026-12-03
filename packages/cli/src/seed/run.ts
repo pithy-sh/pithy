@@ -165,7 +165,7 @@ export interface SeedProjectOptions {
   mediaFs?: MediaFs;
   /** Test seam: the byte uploader media seeding mints through, overriding the driver-built default. */
   mediaUploader?: MediaUploader;
-  /** Seam: write one lakehouse seed group. Defaults to HTTP ingest through `@pithy-sh/lakehouse`, with the account. */
+  /** Seam: write one lakehouse seed group. Defaults to `@pithy-sh/lakehouse`'s writer, ingest and backfill, with the account. */
   lakehouse?: LakehouseSeeder;
   /**
    * Seam: empty the local lakehouse tables, which a `--redo` in `dev` does with the local D1. Defaults to

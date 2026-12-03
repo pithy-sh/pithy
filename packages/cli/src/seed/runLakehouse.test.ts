@@ -80,7 +80,7 @@ describe("pithy seed writes lakehouse rows to a real environment", () => {
         kv: [],
         r2: [],
         media: [],
-        lakehouse: [{ lakehouse: "analytics", table: "pageViews", rows: 2, written: 2 }],
+        lakehouse: [{ lakehouse: "analytics", table: "pageViews", rows: 2, written: 2, backfilled: 0 }],
       },
     ]);
     expect(posted).toEqual([

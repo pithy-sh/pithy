@@ -28,14 +28,12 @@ export function basinTarget(options: {
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
   };
   const sql = createSqlClient(connection);
+  const writer = createCatalogWriter(connection);
   return {
-    basin: createBasin({
-      tables: options.definition.tables,
-      versions: options.entry.versions,
-      sql,
-      writer: createCatalogWriter(connection),
-    }),
+    basin: createBasin({ tables: options.definition.tables, versions: options.entry.versions, sql, writer }),
+    bucket: options.entry.bucket,
     versions: options.entry.versions,
+    writer,
     deleter: createCatalogDeleter(connection),
     sql,
   };

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
+import { isContinuousIntegration } from "@pithy-sh/core/src/env/ci";
 import { ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import type { LakehouseSeedGroup } from "@pithy-sh/core/src/seed/seed";
@@ -23,9 +24,11 @@ export type LakehouseSeeder = ((
 
 /**
  * The default seeder: `@pithy-sh/lakehouse`'s writer, loaded from the project's own install, validating every row
- * against the table's Zod object from the Worker's own `lakehouse()` and posting it to the environment's newest
- * version over HTTP ingest. In `dev` it writes to the local lakehouse instead ({@link localSeeder}). The account's credential is read only when there is something to post, so a seed of an
- * environment with nothing synced needs none.
+ * against the table's Zod object from the Worker's own `lakehouse()`, then posting the newer rows to the environment's
+ * newest version over HTTP ingest and backfilling the ones older than `maxLateness` into their own days through Basin
+ * Catalog, both with the account's credential. In `dev` both go to the local lakehouse instead ({@link localSeeder}).
+ * The credential is read only when there is something to write, so a seed of an environment with nothing synced needs
+ * none.
  */
 export function lakehouseSeeder(options: {
   readonly projectDir: string;
@@ -60,6 +63,7 @@ export function lakehouseSeeder(options: {
     return module.writeLakehouseSeed(group, {
       capability,
       env: options.env,
+      credential: isContinuousIntegration() ? "ci" : "session",
       token: async () => {
         const token = cloudflareEnv({ account: options.account }).CLOUDFLARE_API_TOKEN ?? "";
         if (token === "") throw credentialsMissing();

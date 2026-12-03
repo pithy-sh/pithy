@@ -70,6 +70,9 @@ function recordingWriter(fail?: unknown) {
       calls.push({ namespace, table, scope, records });
       return { replacedRows: 2, writtenRows: records.length, attempts: 1 };
     },
+    async backfillDay() {
+      throw new Error("materialize never backfills.");
+    },
   };
   return { calls, writer };
 }

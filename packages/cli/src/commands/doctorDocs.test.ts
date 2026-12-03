@@ -1875,6 +1875,7 @@ const SHARED_JSON_KEYS: Record<string, string[]> = {
   status: ["dashboard", "token"],
   storageDeleted: ["media", "storage", "support"],
   to: ["email", "worker"],
+  version: ["lakehouse", "schema"],
   worker: ["add", "init", "ui", "upgrade", "worker", "workflow"],
   workers: ["contract", "deploy", "dev", "env", "migrate", "provision", "seed", "upgrade", "worker"],
   wrote: ["alias", "completion"],
@@ -1944,6 +1945,7 @@ const SHARED_JSON_KEY_TYPES: Record<string, string> = {
   status: "string",
   storageDeleted: "boolean",
   to: "string",
+  version: "string",
   worker: "string",
   wrote: "string[]",
 };

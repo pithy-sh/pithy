@@ -8,6 +8,7 @@ import { defineCommand } from "citty";
 import { z } from "zod";
 import { commandCredentials } from "../cloudflare/commandCredentials";
 import { withContract } from "../contract/commandContract";
+import { backfillPlan, lakehouseHolding, loadBackfill, readNdjson, renderBackfill } from "../lakehouse/backfill";
 import { assertDeleteConfirmed } from "../lakehouse/confirm";
 import { withLocalLakehouse } from "../lakehouse/local";
 import { syncLocalLakehouses } from "../lakehouse/localSync";
@@ -235,6 +236,134 @@ const sync = withContract(
     output: "document",
     schemaVersion: 2,
     payload: LakehouseSyncPayload,
+    mutates: true,
+    idempotent: true,
+    needsNetwork: true,
+  },
+);
+
+/** `pithy lakehouse backfill --json`. `docs/commands/lakehouse.md`. */
+const LakehouseBackfillPayload = z
+  .object({
+    command: z.literal("lakehouse backfill").describe('`"lakehouse backfill"`.'),
+    env: z.string().describe("The environment backfilled."),
+    lakehouse: z.string().describe("The lakehouse the table belongs to."),
+    bucket: z.string().describe("Its bucket."),
+    table: z.string().describe("The table, as defineTable names it."),
+    version: z.string().describe("The newest version's physical table, which every row went to, or would go to."),
+    dryRun: z.boolean().describe("Whether this was a dry run, which writes nothing."),
+    rowsWritten: z.number().int().describe("Rows written. 0 on a dry run."),
+    rowsReplaced: z.number().int().describe("Rows of those days a written key replaced."),
+    rowsSuperseded: z
+      .number()
+      .int()
+      .describe("Rows not written because their day already held a copy of their key a read keeps over them."),
+    duplicates: z
+      .number()
+      .int()
+      .describe("Rows dropped because another row of the file, on any day, carried the same key and a read keeps it."),
+    days: z
+      .array(
+        z
+          .object({
+            day: z.string().describe("The UTC day, `YYYY-MM-DD`."),
+            rows: z.number().int().describe("Rows for that day, one per key on a keyed table."),
+            replacedRows: z.number().int().describe("Rows of that day a written key replaced. 0 on a dry run."),
+            supersededRows: z
+              .number()
+              .int()
+              .describe(
+                "Rows of that day not written, because on a latest-wins table the day already held a copy of their key a read keeps over them. 0 on a dry run.",
+              ),
+            attempts: z.number().int().describe("Commits sent until that day's landed. 0 on a dry run."),
+          })
+          .describe("One day."),
+      )
+      .describe("Each day, oldest first, one commit each."),
+    plan: PlanKey,
+  })
+  .describe(
+    "What `pithy lakehouse backfill` wrote, or would write. A rerun replaces what it wrote, so it is idempotent, except under `--append`, which writes every row again.",
+  );
+
+const backfill = withContract(
+  defineCommand({
+    meta: {
+      name: "backfill",
+      description: "Write history into a lakehouse table, each row into its own day, one commit per day",
+    },
+    args: {
+      table: { type: "positional", required: true, description: "The table, as defineTable names it" },
+      file: {
+        type: "string",
+        required: true,
+        description: "An NDJSON file: one row per line, timestamps as ISO strings",
+      },
+      env: ENV_ARG,
+      lakehouse: {
+        type: "string",
+        description: "The lakehouse holding the table. Needed only when two lakehouses declare a table of that name",
+      },
+      append: {
+        type: "boolean",
+        default: false,
+        description:
+          "Write into a table with no latest-wins or dedupe key. Not idempotent: a rerun writes every row again",
+      },
+      "dry-run": DRY_RUN_ARG,
+      json: { type: "boolean", default: false, description: "Machine-readable output" },
+    },
+    run: ({ args }) =>
+      withErrorReporting(args.json, async () => {
+        const env = requireEnvironment(args.env);
+        const projectDir = process.cwd();
+        const dryRun = args["dry-run"];
+        const rows = await readNdjson(projectDir, args.file);
+        const module = await loadLakehouse(projectDir);
+        const definition = lakehouseHolding(
+          composedLakehouses(await resolveWorkersFor(env, { projectDir })),
+          args.table,
+          args.lakehouse,
+        );
+        const backfillModule = await loadBackfill(projectDir);
+        const options = { env, definition, table: args.table, rows, append: args.append, dryRun };
+        const report =
+          env === LOCAL_ENVIRONMENT
+            ? await withLocalLakehouse(projectDir, [definition], async (client) =>
+                backfillModule.backfillLakehouseTable({ ...options, target: await client.target(definition) }),
+              )
+            : await backfillModule.backfillLakehouseTable({
+                ...options,
+                credentials: commandCredentials(await projectCloudflareAccount(projectDir)),
+                lock: await readLock(module, projectDir),
+              });
+        if (!args.json) {
+          process.stdout.write(renderBackfill(report));
+          return;
+        }
+        process.stdout.write(
+          `${formatJsonLine({
+            command: "lakehouse backfill",
+            env,
+            lakehouse: report.lakehouse,
+            bucket: report.bucket,
+            table: report.table,
+            version: report.version,
+            dryRun: report.dryRun,
+            rowsWritten: report.rowsWritten,
+            rowsReplaced: report.rowsReplaced,
+            rowsSuperseded: report.rowsSuperseded,
+            duplicates: report.duplicates,
+            days: Array.from(report.days),
+            plan: dryRun ? backfillPlan(report) : undefined,
+          })}\n`,
+        );
+      }),
+  }),
+  {
+    output: "document",
+    schemaVersion: 1,
+    payload: LakehouseBackfillPayload,
     mutates: true,
     idempotent: true,
     needsNetwork: true,
@@ -680,7 +809,8 @@ const deleteCommand = withContract(
 export default defineCommand({
   meta: {
     name: "lakehouse",
-    description: "Sync and tear down the lakehouse tables on Cloudflare Basin, run materializations and deletes",
+    description:
+      "Sync, backfill and tear down the lakehouse tables on Cloudflare Basin, run materializations and deletes",
   },
-  subCommands: { sync, teardown, materialize, delete: deleteCommand },
+  subCommands: { sync, backfill, teardown, materialize, delete: deleteCommand },
 });
