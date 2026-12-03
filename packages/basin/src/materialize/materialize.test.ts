@@ -73,6 +73,9 @@ function recordingWriter(fail?: unknown) {
     async backfillDay() {
       throw new Error("materialize never backfills.");
     },
+    async clearDay() {
+      throw new Error("materialize never clears a backfilled day.");
+    },
   };
   return { calls, writer };
 }

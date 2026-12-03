@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import { createBasin } from "../basin";
+import type { Table } from "../table/define";
 import { DAY, defineTable } from "../table/define";
-import { Conversion, conversions, sessions } from "../testing/exampleTables";
+import { Conversion, conversions, Session, sessions } from "../testing/exampleTables";
+import type { VersionManifest } from "../versions/manifest";
 import { type BasinEmulator, startBasinEmulator } from "./emulator";
 
 const NOW = new Date("2026-12-02T12:00:00.000Z");
@@ -317,5 +320,275 @@ describe("backfill on the local Basin", () => {
       .where("occurredAt", "<", at(3, 0))
       .execute();
     expect(dayTwo).toEqual([{ eventId: "e3" }]);
+  });
+});
+
+describe("a backfill rerun across versions on the local Basin", () => {
+  const Event = z
+    .object({
+      eventId: z.string().describe("The client's id for the event."),
+      tenantId: z.string().describe("The site."),
+      value: z.int().describe("What it counted."),
+      occurredAt: z.date().describe("When it happened."),
+    })
+    .describe("One event.");
+  const eventsV1 = defineTable({
+    name: "events",
+    namespace: "analytics",
+    schema: Event,
+    timeField: "occurredAt",
+    tenantField: "tenantId",
+    dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+  });
+  const events = defineTable({
+    name: "events",
+    namespace: "analytics",
+    schema: Event.extend({ note: z.string().nullable().describe("A note. Added in the second version.") }),
+    timeField: "occurredAt",
+    tenantField: "tenantId",
+    dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+  });
+  const dayBack = (back: number, hour: number) =>
+    new Date(Math.floor(NOW.getTime() / DAY) * DAY - back * DAY + hour * 3_600_000);
+
+  /** The manifest with the newest version taking over at `cutover`, as Basin records once its marker has landed. */
+  const cutOver = (synced: VersionManifest, name: string, cutover: Date): VersionManifest => {
+    const entry = synced.tables[name];
+    if (entry === undefined) throw new Error(`${name} was not synced`);
+    return {
+      ...synced,
+      tables: {
+        ...synced.tables,
+        [name]: {
+          ...entry,
+          versions: entry.versions.map((version, index) =>
+            index === entry.versions.length - 1 ? { ...version, cutoverAt: cutover.toISOString() } : version,
+          ),
+        },
+      },
+    };
+  };
+
+  /** A day backfilled into the first version, then a second version synced and cut over to, its sink live. */
+  async function splitAt<A extends Table, B extends Table>(
+    first: A,
+    second: B,
+    firstRows: readonly unknown[],
+    liveRow: unknown,
+  ) {
+    let clock = new Date(NOW.getTime() - 2 * 3_600_000);
+    const emulator = await startBasinEmulator({ ephemeral: true, now: () => clock, backfillMakesTables: true });
+    running = emulator;
+    const v1 = await emulator.sync([first]);
+    const before = createBasin({
+      tables: [first],
+      versions: v1,
+      sql: emulator.sql,
+      writer: emulator.writer,
+      now: () => NOW,
+    });
+    await before.backfill(first.name as never, firstRows as never);
+    const synced = await emulator.sync([second]);
+    clock = NOW;
+    const versions = cutOver(synced, second.name, new Date(NOW.getTime() - 3_600_000));
+    const basin = createBasin({
+      tables: [second],
+      versions,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+      writer: emulator.writer,
+      now: () => NOW,
+    });
+    await basin.insert(second.name as never, [liveRow] as never);
+    const tables = versions.tables[second.name]?.versions.map((version) => version.tableName) ?? [];
+    return { basin, tables };
+  }
+
+  it("replaces the day in every version, so a plain read of the day returns one copy per key, the newest values", async () => {
+    const { basin, tables } = await splitAt(
+      eventsV1,
+      events,
+      [
+        { eventId: "e1", tenantId: "acme", value: 90, occurredAt: dayBack(9, 9) },
+        { eventId: "e2", tenantId: "acme", value: 91, occurredAt: dayBack(9, 10) },
+      ],
+      { eventId: "live", tenantId: "acme", value: 1, note: null, occurredAt: NOW },
+    );
+    const rerun = await basin.backfill("events", [
+      { eventId: "e1", tenantId: "acme", value: 1090, note: null, occurredAt: dayBack(9, 9) },
+      { eventId: "e2", tenantId: "acme", value: 1091, note: null, occurredAt: dayBack(9, 10) },
+    ]);
+    expect(rerun).toMatchObject({
+      version: tables[1],
+      rowsWritten: 2,
+      olderRowsReplaced: 2,
+      days: [{ rows: 2, olderRows: 2, olderVersions: [{ tableName: tables[0], rows: 2, attempts: 1 }] }],
+    });
+    for (const table of ["events", "eventsDeduped"] as const) {
+      const day = await basin.db
+        .selectFrom(table)
+        .select(["eventId", "value"])
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", dayBack(9, 0))
+        .where("occurredAt", "<", dayBack(8, 0))
+        .orderBy("eventId")
+        .execute();
+      expect(day).toEqual([
+        { eventId: "e1", value: 1090 },
+        { eventId: "e2", value: 1091 },
+      ]);
+    }
+    const [total] = await basin.db
+      .selectFrom("events")
+      .select((eb) => eb.fn.sum<number>("value").as("total"))
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", dayBack(9, 0))
+      .where("occurredAt", "<", dayBack(8, 0))
+      .execute();
+    expect(Number(total?.total)).toBe(2181);
+    const live = await basin.db
+      .selectFrom("events")
+      .select("eventId")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", new Date(NOW.getTime() - 60_000))
+      .where("occurredAt", "<", new Date(NOW.getTime() + 60_000))
+      .execute();
+    expect(live).toEqual([{ eventId: "live" }]);
+  });
+
+  it("on today's ingest day, replaces an older version's stream-landed copy of a written key, and leaves every other live row", async () => {
+    const today = (hour: number) => dayBack(0, hour);
+    let clock = today(5);
+    const emulator = await startBasinEmulator({ ephemeral: true, now: () => clock });
+    running = emulator;
+    const v1 = await emulator.sync([eventsV1]);
+    const before = createBasin({
+      tables: [eventsV1],
+      versions: v1,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+      writer: emulator.writer,
+      now: () => clock,
+    });
+    await before.insert("events", [
+      { eventId: "k", tenantId: "acme", value: 1, occurredAt: today(5) },
+      { eventId: "kept", tenantId: "acme", value: 2, occurredAt: today(5) },
+    ]);
+    clock = today(6);
+    const versions = cutOver(await emulator.sync([events]), "events", today(6));
+    clock = today(12);
+    const basin = createBasin({
+      tables: [events],
+      versions,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+      writer: emulator.writer,
+      now: () => clock,
+    });
+    await basin.insert("events", [{ eventId: "live", tenantId: "acme", value: 3, note: null, occurredAt: today(12) }]);
+    const tables = versions.tables.events?.versions.map((version) => version.tableName) ?? [];
+    const result = await basin.backfill("events", [
+      { eventId: "k", tenantId: "acme", value: 10, note: null, occurredAt: today(5) },
+    ]);
+    expect(result).toMatchObject({
+      days: [
+        { day: today(0).toISOString().slice(0, 10), olderRows: 1, olderVersions: [{ tableName: tables[0], rows: 1 }] },
+      ],
+    });
+    const day = await basin.db
+      .selectFrom("events")
+      .select(["eventId", "value"])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", today(0))
+      .where("occurredAt", "<", today(24))
+      .orderBy("eventId")
+      .execute();
+    expect(day).toEqual([
+      { eventId: "k", value: 10 },
+      { eventId: "kept", value: 2 },
+      { eventId: "live", value: 3 },
+    ]);
+  });
+
+  it("on a dry run reports the older version's rows a rerun would remove, and removes none", async () => {
+    const { basin, tables } = await splitAt(
+      eventsV1,
+      events,
+      [
+        { eventId: "e1", tenantId: "acme", value: 90, occurredAt: dayBack(9, 9) },
+        { eventId: "e2", tenantId: "acme", value: 91, occurredAt: dayBack(9, 10) },
+      ],
+      { eventId: "live", tenantId: "acme", value: 1, note: null, occurredAt: NOW },
+    );
+    const dry = await basin.backfill(
+      "events",
+      [{ eventId: "e1", tenantId: "acme", value: 1090, note: null, occurredAt: dayBack(9, 9) }],
+      { dryRun: true },
+    );
+    expect(dry).toMatchObject({
+      dryRun: true,
+      rowsWritten: 0,
+      olderRowsReplaced: 1,
+      days: [{ rows: 1, olderRows: 1, olderVersions: [{ tableName: tables[0], rows: 1, attempts: 0 }] }],
+    });
+    const day = await basin.db
+      .selectFrom("events")
+      .select(["eventId", "value"])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", dayBack(9, 0))
+      .where("occurredAt", "<", dayBack(8, 0))
+      .orderBy("eventId")
+      .execute();
+    expect(day).toEqual([
+      { eventId: "e1", value: 90 },
+      { eventId: "e2", value: 91 },
+    ]);
+  });
+
+  it("on a latest-wins table, keeps the newest copy across the split, and writes none an older version outranks", async () => {
+    const visitV1 = (sessionId: string, closedHour: number, pageViews: number) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: dayBack(9, 9),
+      closedAt: dayBack(9, closedHour),
+      pageViews,
+    });
+    const sessionsV1 = defineTable({
+      name: "sessions",
+      namespace: "analytics",
+      schema: Session.omit({ exitPage: true }),
+      timeField: "startedAt",
+      tenantField: "tenantId",
+      maxLateness: sessions.maxLateness,
+      latestWins: { key: ["tenantId", "sessionId"], orderBy: "closedAt", fixedPerKey: "startedAt" },
+    });
+    const { basin, tables } = await splitAt(sessionsV1, sessions, [visitV1("s1", 11, 5), visitV1("s2", 13, 8)], {
+      ...visitV1("live", 0, 1),
+      startedAt: NOW,
+      closedAt: NOW,
+      exitPage: null,
+    });
+    const rerun = await basin.backfill("sessions", [
+      { ...visitV1("s1", 12, 7), exitPage: "/done" },
+      { ...visitV1("s2", 12, 6), exitPage: "/stale" },
+    ]);
+    expect(rerun).toMatchObject({
+      rowsWritten: 1,
+      rowsSuperseded: 1,
+      olderRowsReplaced: 1,
+      days: [{ olderVersions: [{ tableName: tables[0], rows: 1 }] }],
+    });
+    const read = await basin.db
+      .selectFrom("sessions")
+      .select(["sessionId", "pageViews", "exitPage"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", dayBack(9, 0))
+      .where("startedAt", "<", dayBack(8, 0))
+      .orderBy("sessionId")
+      .execute();
+    expect(read).toEqual([
+      { sessionId: "s1", pageViews: 7, exitPage: "/done" },
+      { sessionId: "s2", pageViews: 8, exitPage: null },
+    ]);
   });
 });

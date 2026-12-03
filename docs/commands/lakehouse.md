@@ -31,7 +31,7 @@ delete flags: [--lakehouse <name>] [--env <environment>] [--dry-run] [--confirm-
 | `--file <rows.ndjson>` | `backfill` | — | The rows: one JSON object per line, each timestamp an ISO string |
 | `--lakehouse <name>` | `backfill` | — | The lakehouse holding the table. Needed only when two lakehouses declare a table of that name |
 | `--append` | `backfill` | `false` | Write into a table with no latest-wins or dedupe key. Not idempotent: a rerun writes every row again |
-| `--dry-run` | `backfill` | `false` | Report the rows per day and the version they would go to, and write nothing |
+| `--dry-run` | `backfill` | `false` | Report the rows per day, the version they would go to and the rows older versions would lose, and write nothing |
 | `--confirm-reset <phrase>` | `teardown` | — | Unlock a non-`dev` teardown non-interactively. The exact, environment-named phrase: `yes, i really want to reset <env>` |
 | `--params <json>` | `materialize` | `{}` | The run's parameters, a JSON object its Zod object takes. A field the object takes as a date is read from an ISO string |
 | `--lakehouse <name>` | `backfill`, `materialize`, `delete` | the only one | The lakehouse, as `defineLakehouse` names it. Needed only when the project composes more than one |
@@ -39,7 +39,7 @@ delete flags: [--lakehouse <name>] [--env <environment>] [--dry-run] [--confirm-
 | `--tenant <tenant>` | `delete` | — | The tenant, as the table's `tenantField` holds it. Required for `purge`; scopes `expire` and `erase` to one tenant |
 | `--before <date>` | `delete expire` | — | An ISO-8601 date. Every row ingested on a UTC day before its day goes |
 | `--where <json>` | `delete erase` | — | A JSON object of fields to match, such as `{"userId":"u_123"}` |
-| `--dry-run` | `backfill`, `delete` | `false` | For `backfill`, report the rows per day and the version they would go to, and write nothing. For `delete`, count what it would remove, version by version, and delete nothing |
+| `--dry-run` | `backfill`, `delete` | `false` | For `backfill`, report the rows per day, the version they would go to and the rows older versions would lose, and write nothing. For `delete`, count what it would remove, version by version, and delete nothing |
 | `--confirm-delete` | `delete` | `false` | Confirm a real delete without being asked. Required under `--json` |
 | `--json` | all | `false` | One line of machine-readable output |
 
@@ -70,8 +70,9 @@ Moves existing history into one table, from a D1, Postgres or warehouse export, 
 1. Reads the NDJSON file and holds every row to the table's Zod object. One that fails refuses the run before anything is written, and so does a row newer than now less the table's `maxLateness`: it belongs on the live path.
 2. Groups the rows by the UTC day of the table's time field, and commits each day on its own, oldest first, through Basin Catalog into the environment's newest version in `lakehouse.lock.json`, or in `dev` into the newest local version. Each row's `__ingest_ts` is its own time. A commit asserts the snapshot it was built on, so when the table's sink commits first it is staged again on the new snapshot: no row is lost or doubled, and the pipeline keeps running.
 3. On a table with a `latestWins` or `dedupe` key, each day's commit replaces that day's rows carrying a written key, so a rerun leaves one copy. Two rows of the file with one key keep one, even on two days. On a `latestWins` table a row replaces the copies of its key already in its day only when a read would keep it over them; otherwise they stay, and the row is counted as kept out by a newer copy, so a live row is never replaced by an older one. A table with neither is refused unless you pass `--append`, which accepts duplicates on a rerun.
+4. After a schema change the table has older versions, and a day backfilled before it is held by one of them. So after each day's commit into the newest version, a commit to each older version removes that day's rows carrying a written key, under the same retry on a moving snapshot. Every read, plain or keyed, then sees one copy of each key, the newest values. On a `latestWins` table a key an older version holds a copy of that a read keeps over the row is not written, and that copy stays. The newest version's commit lands first, so a failure partway leaves a day counted twice, never lost, and the failure names the older version: rerun to settle it. A day no older version holds takes no commit there.
 
-On Basin it runs on the credential the CLI holds: your session on your machine, `ci-system` in CI, which lakehouse extends with Basin Catalog Write and R2 Write. The runtime token stays R2 Read. In `dev` it writes the local store instead, with no credential, and a local read of a past window sees the rows. Run `sync` first: an environment with no lockfile entry, a newest version that predates the Zod object, and, on Basin, a version whose table the sink has not made yet are each refused. Locally the service makes the table, so `dev` has no such refusal. A failure partway names the days already committed. `--dry-run` reads and validates the file, prints the rows per day and the version, and sends nothing. It makes the refusals the real run makes before its first commit, missing Cloudflare credentials among them. The one it cannot make is a version whose table the sink has not made yet, which only Basin Catalog answers, so a dry run that passes can still be refused there.
+On Basin it runs on the credential the CLI holds: your session on your machine, `ci-system` in CI, which lakehouse extends with Basin Catalog Write and R2 Write. The runtime token stays R2 Read. In `dev` it writes the local store instead, with no credential, and a local read of a past window sees the rows. Run `sync` first: an environment with no lockfile entry, a newest version that predates the Zod object, and, on Basin, a version whose table the sink has not made yet are each refused. Locally the service makes the table, so `dev` has no such refusal. A failure partway names the days already committed. `--dry-run` reads and validates the file, prints the rows per day and the version, reads each older version's days to count the rows a run would remove, and commits nothing. It makes the refusals the real run makes before its first commit, missing Cloudflare credentials among them. The one it cannot make is a version whose table the sink has not made yet, which only Basin Catalog answers, so a dry run that passes can still be refused there.
 
 ```
 $ pithy lakehouse backfill conversions --file conversions.ndjson --env prod
@@ -130,7 +131,7 @@ Under `--env dev`, `schemaVersion` is 2, `lockfile` is `null`, `lakehouses` is e
 
 ```
 $ pithy lakehouse backfill conversions --file conversions.ndjson --env prod --json
-{"command":"lakehouse backfill","schemaVersion":1,"env":"prod","lakehouse":"analytics","bucket":"shop-prod-lakehouse-analytics","table":"conversions","version":"conversions__c0de2a91","dryRun":false,"rowsWritten":4,"rowsReplaced":0,"rowsSuperseded":0,"duplicates":0,"days":[{"day":"2026-11-01","rows":1,"replacedRows":0,"supersededRows":0,"attempts":1},…]}
+{"command":"lakehouse backfill","schemaVersion":1,"env":"prod","lakehouse":"analytics","bucket":"shop-prod-lakehouse-analytics","table":"conversions","version":"conversions__c0de2a91","dryRun":false,"rowsWritten":4,"rowsReplaced":0,"rowsSuperseded":0,"olderRowsReplaced":0,"duplicates":0,"days":[{"day":"2026-11-01","rows":1,"replacedRows":0,"supersededRows":0,"attempts":1,"olderRows":0,"olderVersions":[]},…]}
 ```
 
 | key | type | meaning |
@@ -144,9 +145,10 @@ $ pithy lakehouse backfill conversions --file conversions.ndjson --env prod --js
 | `rowsWritten` | integer | Rows written. `0` on a dry run |
 | `rowsReplaced` | integer | Rows of those days a written key replaced |
 | `rowsSuperseded` | integer | Rows not written because their day already held a copy of their key a read keeps over them |
+| `olderRowsReplaced` | integer | Rows older versions held under a written key, removed so every read sees one copy. On a dry run, the rows a run would remove |
 | `duplicates` | integer | Rows dropped because another row of the file, on any day, carried the same key and a read keeps it |
-| `days` | `object[]` | Each day, oldest first: `day` (`YYYY-MM-DD`), its `rows`, the `replacedRows` it replaced, the `supersededRows` a newer copy kept out, and the commit `attempts` it took |
-| `plan` | `object` | Only under `--dry-run`: the plan every dry run shares ([`docs/CLI.md`](../CLI.md) §1.2), one `data` entry per day, `store` `lakehouse`, `target` the version and the day, `count` its rows |
+| `days` | `object[]` | Each day, oldest first: `day` (`YYYY-MM-DD`), its `rows`, the `replacedRows` it replaced, the `supersededRows` a newer copy kept out, the commit `attempts` it took, the `olderRows` older versions lost to it, and `olderVersions`, each older version that held such rows as `tableName`, `rows` and `attempts` |
+| `plan` | `object` | Only under `--dry-run`: the plan every dry run shares ([`docs/CLI.md`](../CLI.md) §1.2), one `data` entry per day, `store` `lakehouse`, `target` the version and the day, `count` its rows, and one note per older version's day that would lose rows |
 
 `teardown --json` prints `{"command":"lakehouse teardown","schemaVersion":1,"env":…,"lakehouses":[{"lakehouse":…,"bucket":…,"deleted":[…]}]}`, where `deleted` lists the stream, sink and pipeline ids removed and `bucket` is `null` for a lakehouse never synced there.
 

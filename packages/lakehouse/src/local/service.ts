@@ -64,7 +64,7 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024;
 const QUERY_PATH = /^\/api\/v1\/accounts\/[^/]+\/basin-sql\/query\/([^/]+)$/;
 const INGEST_PATH = /^\/ingest\/([0-9a-f]{32})$/;
 const VERSIONS_PATH = /^\/versions\/([^/]+)$/;
-const BUCKET_PATH = /^\/buckets\/([^/]+)\/(replace-window|backfill-day|delete-rows)$/;
+const BUCKET_PATH = /^\/buckets\/([^/]+)\/(replace-window|backfill-day|clear-day|delete-rows)$/;
 
 const Scalar = z.union([z.string(), z.number(), z.boolean()]).describe("A value a column is matched against.");
 
@@ -152,6 +152,26 @@ const BackfillDayBody = z
   })
   .describe("One backfilled day.");
 
+const ClearDayBody = z
+  .object({
+    namespace: z.string().min(1).describe("The table's namespace."),
+    table: z.string().min(1).describe("The older version's physical table."),
+    scope: z
+      .object({
+        timeColumn: z.string().min(1).describe("The column the day bounds."),
+        from: Isodate,
+        to: Isodate,
+        key: z.array(z.string().min(1).describe("A column.")).min(1).describe("The columns one row is named by."),
+        order: z.string().min(1).optional().describe("On a latest-wins table, the column a read keeps the highest of."),
+      })
+      .describe("The day cleared."),
+    records: z
+      .array(z.record(z.string(), z.unknown()).describe("One encoded row."))
+      .describe("The rows the day wrote into the newest version."),
+    dryRun: z.boolean().optional().describe("Count what would go, and remove nothing."),
+  })
+  .describe("One older version's day, cleared of the keys a backfill wrote.");
+
 const DeleteRowsBody = z
   .object({
     namespace: z.string().min(1).describe("The table's namespace."),
@@ -233,9 +253,9 @@ function json(text: string): unknown {
  * - `POST /ingest/{streamId}`, standing in for each live stream's endpoint and binding;
  * - `GET /versions/{bucket}`, the version manifest the runtime unions reads over;
  * - `POST /sync`, which syncs local tables from the specs a process that loaded the definitions sends;
- * - `POST /buckets/{bucket}/replace-window`, `/backfill-day` and `/delete-rows`, the writer `materialize()` and
- *   `backfill()` run through and the deleter a delete runs through, so a CLI run reaches the files the session holds
- *   open;
+ * - `POST /buckets/{bucket}/replace-window`, `/backfill-day`, `/clear-day` and `/delete-rows`, the writer
+ *   `materialize()` and `backfill()` run through and the deleter a delete runs through, so a CLI run reaches the files
+ *   the session holds open;
  * - `POST /reset`, which empties every table.
  *
  * Every request carries the session's bearer token, so nothing else on the machine reads or writes it. Every Worker
@@ -359,6 +379,23 @@ export async function startLocalLakehouses(options: LocalLakehouseOptions): Prom
           ...(body.scope.order === undefined ? {} : { order: body.scope.order }),
         };
         succeed(response, await emulator.writer.backfillDay(body.namespace, body.table, scope, body.records));
+        return;
+      }
+      if (operation === "clear-day") {
+        const body = ClearDayBody.parse(json(text));
+        const scope = {
+          timeColumn: body.scope.timeColumn,
+          from: new Date(body.scope.from),
+          to: new Date(body.scope.to),
+          key: body.scope.key,
+          ...(body.scope.order === undefined ? {} : { order: body.scope.order }),
+        };
+        succeed(
+          response,
+          await emulator.writer.clearDay(body.namespace, body.table, scope, body.records, {
+            dryRun: body.dryRun === true,
+          }),
+        );
         return;
       }
       const body = DeleteRowsBody.parse(json(text));

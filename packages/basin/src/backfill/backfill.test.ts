@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { BasinError } from "../error";
 import type { BackfillScope } from "../iceberg/filter";
-import type { TableWriter } from "../materialize/materialize";
+import type { DayClear, TableWriter } from "../materialize/materialize";
 import { DAY, defineTable, HOUR } from "../table/define";
 import {
   conversions,
@@ -32,13 +32,25 @@ const conversion = (eventId: string, occurredAt: Date, goal = "signup") => ({
   occurredAt,
 });
 
-/** A writer recording each day it was asked to write. */
-function recordingWriter(fail?: (scope: BackfillScope) => unknown) {
+/** What an older version's clear answers, by table. */
+type Clearing = (table: string, records: readonly Record<string, unknown>[], dryRun: boolean) => DayClear;
+
+/** A writer recording each day it was asked to write, and each older version's day it was asked to clear. */
+function recordingWriter(
+  fail?: (scope: BackfillScope) => unknown,
+  clearing: Clearing = () => ({ clearedRows: 0, outranked: [], attempts: 0 }),
+) {
   const calls: {
     namespace: string;
     table: string;
     scope: BackfillScope;
     records: readonly Record<string, unknown>[];
+  }[] = [];
+  const clears: {
+    table: string;
+    scope: BackfillScope;
+    records: readonly Record<string, unknown>[];
+    dryRun: boolean;
   }[] = [];
   const writer: TableWriter = {
     async replaceWindow() {
@@ -50,9 +62,23 @@ function recordingWriter(fail?: (scope: BackfillScope) => unknown) {
       calls.push({ namespace, table, scope, records });
       return { replacedRows: 1, writtenRows: records.length, attempts: 2 };
     },
+    async clearDay(_namespace, table, scope, records, options) {
+      const dryRun = options?.dryRun === true;
+      clears.push({ table, scope, records, dryRun });
+      return clearing(table, records, dryRun);
+    },
   };
-  return { calls, writer };
+  return { calls, clears, writer };
 }
+
+/** The manifest with conversions at one version only. */
+const oneVersion: VersionManifest = {
+  ...manifest,
+  tables: {
+    ...manifest.tables,
+    conversions: { namespace: "analytics", versions: [version("conversions__c0de0002", conversions.fields)] },
+  },
+};
 
 function context(writer?: TableWriter, versions: VersionManifest = manifest): BackfillContext {
   return { versions, writer, now: () => NOW };
@@ -145,6 +171,9 @@ describe("runBackfill", () => {
         calls.push(scope);
         return { replacedRows: 0, writtenRows: records.length - 1, attempts: 1 };
       },
+      async clearDay() {
+        return { clearedRows: 0, outranked: [], attempts: 0 };
+      },
     };
     const visit = (sessionId: string) => ({
       tenantId: "acme",
@@ -204,17 +233,21 @@ describe("runBackfill", () => {
     expect(result).toMatchObject({ rowsWritten: 2, duplicates: 0, version: "game_events__9c2d9999" });
   });
 
-  it("reports rows per day and the version on a dry run, and writes nothing, needing no writer", async () => {
-    const result = await runBackfill(context(), conversions, [conversion("e1", at(1, 9)), conversion("e2", at(3, 9))], {
-      dryRun: true,
-    });
+  it("reports rows per day and the version on a dry run, and writes nothing, needing no writer for a table at one version", async () => {
+    const result = await runBackfill(
+      context(undefined, oneVersion),
+      conversions,
+      [conversion("e1", at(1, 9)), conversion("e2", at(3, 9))],
+      { dryRun: true },
+    );
     expect(result).toMatchObject({
       dryRun: true,
       version: "conversions__c0de0002",
       rowsWritten: 0,
+      olderRowsReplaced: 0,
       days: [
-        { day: "2026-11-01", rows: 1, replacedRows: 0, attempts: 0 },
-        { day: "2026-11-03", rows: 1, replacedRows: 0, attempts: 0 },
+        { day: "2026-11-01", rows: 1, replacedRows: 0, attempts: 0, olderRows: 0, olderVersions: [] },
+        { day: "2026-11-03", rows: 1, replacedRows: 0, attempts: 0, olderRows: 0, olderVersions: [] },
       ],
     });
   });
@@ -279,6 +312,236 @@ describe("runBackfill", () => {
     const { writer } = recordingWriter(() => new BasinError("not_found", "Table does not exist", { status: 404 }));
     await expect(runBackfill(context(writer), conversions, [conversion("e1", at(1, 9))])).rejects.toThrow(
       /conversions__c0de0002 has no table yet\. Its sink makes it with its first rows/,
+    );
+  });
+});
+
+describe("runBackfill across versions", () => {
+  it("clears each day's written keys from every older version after the newest commit, and reports what went", async () => {
+    const { calls, clears, writer } = recordingWriter(undefined, (_table, records) => ({
+      clearedRows: records.length,
+      outranked: [],
+      attempts: 1,
+    }));
+    const result = await runBackfill(context(writer), conversions, [
+      conversion("e1", at(1, 9)),
+      conversion("e2", at(1, 10)),
+      conversion("e3", at(2, 9)),
+    ]);
+    expect(
+      clears.map((clear) => [clear.table, clear.scope.from.toISOString(), clear.records.length, clear.dryRun]),
+    ).toEqual([
+      ["conversions__c0de0001", "2026-11-01T00:00:00.000Z", 2, false],
+      ["conversions__c0de0001", "2026-11-02T00:00:00.000Z", 1, false],
+    ]);
+    expect(clears[0]?.scope).toEqual(calls[0]?.scope);
+    expect(clears[0]?.records).toEqual(calls[0]?.records);
+    expect(result).toMatchObject({
+      rowsWritten: 3,
+      olderRowsReplaced: 3,
+      days: [
+        {
+          day: "2026-11-01",
+          olderRows: 2,
+          olderVersions: [{ tableName: "conversions__c0de0001", rows: 2, attempts: 1 }],
+        },
+        {
+          day: "2026-11-02",
+          olderRows: 1,
+          olderVersions: [{ tableName: "conversions__c0de0001", rows: 1, attempts: 1 }],
+        },
+      ],
+    });
+  });
+
+  it("changes nothing for a day no older version holds: no older version is listed, and a table at one version sends no clear", async () => {
+    const { clears, writer } = recordingWriter();
+    const result = await runBackfill(context(writer), conversions, [conversion("e1", at(1, 9))]);
+    expect(clears).toHaveLength(1);
+    expect(result.days).toEqual([
+      { day: "2026-11-01", rows: 1, replacedRows: 1, supersededRows: 0, attempts: 2, olderRows: 0, olderVersions: [] },
+    ]);
+    const single = recordingWriter();
+    await runBackfill(context(single.writer, oneVersion), conversions, [conversion("e1", at(1, 9))]);
+    expect(single.clears).toEqual([]);
+  });
+
+  it("sends no clear on an append, to a version lacking a key column, or to one sharing the newest's table, and passes over one with no table", async () => {
+    const append = recordingWriter();
+    await runBackfill(
+      context(append.writer),
+      gameEvents,
+      [{ playerId: "p1", score: 1, mode: null, occurredAt: at(1, 9) }],
+      {
+        append: true,
+      },
+    );
+    expect(append.clears).toEqual([]);
+
+    const versions: VersionManifest = {
+      ...manifest,
+      tables: {
+        ...manifest.tables,
+        conversions: {
+          namespace: "analytics",
+          versions: [
+            version(
+              "conversions__0ld00001",
+              conversions.fields.filter((field) => field.name !== "event_id"),
+              false,
+            ),
+            version("conversions__0ld00002", conversions.fields, false),
+            version("conversions__c0de0002", conversions.fields, false),
+            version("conversions__c0de0002", conversions.fields),
+          ],
+        },
+      },
+    };
+    const missing = recordingWriter(undefined, () => {
+      throw new BasinError("not_found", "Table does not exist", { status: 404 });
+    });
+    const result = await runBackfill(context(missing.writer, versions), conversions, [conversion("e1", at(1, 9))]);
+    expect(missing.clears.map((clear) => clear.table)).toEqual(["conversions__0ld00002"]);
+    expect(result).toMatchObject({ rowsWritten: 1, olderRowsReplaced: 0, days: [{ olderVersions: [] }] });
+  });
+
+  it("on a latest-wins table, writes no row an older version holds a copy of that a read keeps, and clears none of its key", async () => {
+    const { calls, clears, writer } = recordingWriter(undefined, (_table, records, dryRun) =>
+      dryRun
+        ? {
+            clearedRows: 0,
+            outranked: records.flatMap((record, index) => (record.session_id === "s1" ? [index] : [])),
+            attempts: 0,
+          }
+        : { clearedRows: records.length, outranked: [], attempts: 1 },
+    );
+    const visit = (sessionId: string) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: at(1, 9),
+      closedAt: at(1, 10),
+      pageViews: 1,
+      exitPage: null,
+    });
+    const result = await runBackfill(context(writer), sessions, [visit("s1"), visit("s2")]);
+    expect(clears.map((clear) => [clear.dryRun, clear.records.map((record) => record.session_id)])).toEqual([
+      [true, ["s1", "s2"]],
+      [false, ["s2"]],
+    ]);
+    expect(calls[0]?.records.map((record) => record.session_id)).toEqual(["s2"]);
+    expect(result).toMatchObject({
+      rowsWritten: 1,
+      rowsSuperseded: 1,
+      olderRowsReplaced: 1,
+      days: [{ rows: 1, supersededRows: 1, olderRows: 1 }],
+    });
+
+    const beaten = recordingWriter(undefined, (_table, records) => ({
+      clearedRows: 0,
+      outranked: records.map((_, index) => index),
+      attempts: 0,
+    }));
+    const none = await runBackfill(context(beaten.writer), sessions, [visit("s1")]);
+    expect(beaten.calls).toEqual([]);
+    expect(beaten.clears.map((clear) => clear.dryRun)).toEqual([true]);
+    expect(none).toMatchObject({ rowsWritten: 0, rowsSuperseded: 1, days: [{ rows: 0, attempts: 0, olderRows: 0 }] });
+  });
+
+  it("on a dry run counts what each older version would lose, commits nothing, and needs the writer to read them", async () => {
+    const { calls, clears, writer } = recordingWriter(undefined, (_table, records) => ({
+      clearedRows: records.length,
+      outranked: [],
+      attempts: 0,
+    }));
+    const result = await runBackfill(
+      context(writer),
+      conversions,
+      [conversion("e1", at(1, 9)), conversion("e2", at(1, 10))],
+      {
+        dryRun: true,
+      },
+    );
+    expect(calls).toEqual([]);
+    expect(clears.map((clear) => clear.dryRun)).toEqual([true]);
+    expect(result).toMatchObject({
+      dryRun: true,
+      rowsWritten: 0,
+      olderRowsReplaced: 2,
+      days: [{ rows: 2, olderRows: 2, olderVersions: [{ tableName: "conversions__c0de0001", rows: 2, attempts: 0 }] }],
+    });
+    await expect(runBackfill(context(), conversions, [conversion("e1", at(1, 9))], { dryRun: true })).rejects.toThrow(
+      /no writer was given, and a dry run reads what each older version holds/,
+    );
+  });
+
+  it("says the newest holds the day and the older version still holds old copies when a clear fails after the commit", async () => {
+    const { writer } = recordingWriter(undefined, () => {
+      throw new BasinError("conflict", "moved.", { status: 409 });
+    });
+    const failure = (await runBackfill(context(writer), conversions, [conversion("e1", at(1, 9))]).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(failure).toMatchObject({ kind: "conflict", retryable: true, status: 409 });
+    expect(failure.message).toMatch(
+      /clearing 2026-11-01 from conversions__c0de0001 failed, retryable\. 1 of 1 days were committed to conversions__c0de0002, through 2026-11-01, and conversions__c0de0001 still holds older copies .* counts them twice until a rerun succeeds\. A rerun replaces what landed/,
+    );
+
+    const dry = recordingWriter(undefined, () => {
+      throw new BasinError("auth", "no.", { status: 403 });
+    });
+    const dryFailure = (await runBackfill(context(dry.writer), conversions, [conversion("e1", at(1, 9))], {
+      dryRun: true,
+    }).catch((error: unknown) => error)) as BasinError;
+    expect(dryFailure).toMatchObject({ kind: "auth", retryable: false });
+    expect(dryFailure.message).toMatch(
+      /^backfill conversions: reading 2026-11-01 of conversions__c0de0001 failed, final\. A dry run commits nothing, so nothing landed\. no\.$/,
+    );
+  });
+
+  it("names the older version, and claims no commit, when a dry run's read of a later day fails", async () => {
+    let reads = 0;
+    const { calls, writer } = recordingWriter(undefined, (_table, records) => {
+      reads += 1;
+      if (reads === 2) throw new BasinError("edge", "edge 503.", { status: 503 });
+      return { clearedRows: records.length, outranked: [], attempts: 0 };
+    });
+    const failure = (await runBackfill(
+      context(writer),
+      conversions,
+      [conversion("e1", at(1, 9)), conversion("e2", at(2, 9))],
+      { dryRun: true },
+    ).catch((error: unknown) => error)) as BasinError;
+    expect(calls).toEqual([]);
+    expect(failure).toMatchObject({ kind: "edge", retryable: true, status: 503 });
+    expect(failure.message).toBe(
+      "backfill conversions: reading 2026-11-02 of conversions__c0de0001 failed, retryable. A dry run commits nothing, so nothing landed. edge 503.",
+    );
+  });
+
+  it("names the older version a latest-wins read failed on, before the day's commit, and the days that did commit", async () => {
+    let probes = 0;
+    const { calls, writer } = recordingWriter(undefined, (_table, records, dryRun) => {
+      if (dryRun) {
+        probes += 1;
+        if (probes === 2) throw new BasinError("edge", "edge 503.", { status: 503 });
+      }
+      return { clearedRows: dryRun ? 0 : records.length, outranked: [], attempts: 1 };
+    });
+    const visit = (sessionId: string, startedAt: Date) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt,
+      closedAt: new Date(startedAt.getTime() + HOUR),
+      pageViews: 1,
+      exitPage: null,
+    });
+    const failure = (await runBackfill(context(writer), sessions, [visit("s1", at(1, 9)), visit("s2", at(2, 9))]).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(calls.map((call) => call.scope.from.toISOString())).toEqual(["2026-11-01T00:00:00.000Z"]);
+    expect(failure).toMatchObject({ kind: "edge", retryable: true, status: 503 });
+    expect(failure.message).toBe(
+      "backfill sessions: reading 2026-11-02 of sessions__5e550001 failed, retryable, before that day's commit. 1 of 2 days were committed to sessions__5e550002, through 2026-11-01. A rerun replaces what landed, so it leaves one copy. edge 503.",
     );
   });
 });

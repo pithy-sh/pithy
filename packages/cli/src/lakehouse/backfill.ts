@@ -83,7 +83,10 @@ export function lakehouseHolding(
   );
 }
 
-/** What a backfill's dry run would write: one row count per day, into the newest version. */
+/**
+ * What a backfill's dry run would write: one row count per day, into the newest version, and a note for each older
+ * version's day that would lose the rows a written key names.
+ */
 export function backfillPlan(report: LakehouseBackfillReport): Plan {
   return {
     ...emptyPlan(),
@@ -94,7 +97,13 @@ export function backfillPlan(report: LakehouseBackfillReport): Plan {
       action: "write",
     })),
     notes: [
-      "Each day is one commit. On a keyed table it replaces that day's rows carrying a written key, which the dry run does not count.",
+      "Each day is one commit into the newest version. On a keyed table it replaces that day's rows carrying a written key, which the dry run does not count. Each older version's day that would lose rows takes one commit more, and has a note of its own.",
+      ...report.days.flatMap((day) =>
+        day.olderVersions.map(
+          (older) =>
+            `${older.tableName}, ${day.day}: ${older.rows} row(s) under a written key would go, so every read sees one copy.`,
+        ),
+      ),
     ],
   };
 }
@@ -108,7 +117,9 @@ export function renderBackfill(report: LakehouseBackfillReport): string {
   for (const day of report.days) {
     const replaced = day.replacedRows === 0 ? "" : `, ${day.replacedRows} replaced`;
     const superseded = day.supersededRows === 0 ? "" : `, ${day.supersededRows} kept out by a newer copy`;
-    lines.push(`  ${day.day}  ${day.rows} row(s)${replaced}${superseded}.`);
+    const older =
+      day.olderRows === 0 ? "" : `, ${day.olderRows} ${report.dryRun ? "to replace" : "replaced"} in older versions`;
+    lines.push(`  ${day.day}  ${day.rows} row(s)${replaced}${superseded}${older}.`);
   }
   if (report.duplicates > 0) lines.push(`${report.duplicates} repeated key(s) kept once.`);
   lines.push(report.dryRun ? "Dry run. Nothing written." : formatDone());

@@ -287,7 +287,7 @@ describe("startLocalLakehouses", () => {
     expect(await acmeViews(fresh)).toEqual([]);
   });
 
-  test("backfills another process's history into its own days, into a version no row has reached yet", async () => {
+  test("backfills another process's history into its own days, into a version no row has reached yet, and clears an older day", async () => {
     const { service } = await started();
     const target = await localServiceClient({ origin: service.origin, token: service.token }).target(analytics);
     const OCT_20 = new Date("2026-10-20T00:00:00.000Z");
@@ -313,6 +313,33 @@ describe("startLocalLakehouses", () => {
       .where("occurredAt", "<", new Date(OCT_20.getTime() + 86_400_000))
       .execute();
     expect(dayOne).toEqual([{ sessionId: "h1" }]);
+
+    const tableName = target.versions.tables.pageViews?.versions.at(-1)?.tableName as string;
+    const scope = {
+      timeColumn: "occurred_at",
+      from: OCT_20,
+      to: new Date(OCT_20.getTime() + 86_400_000),
+      key: ["tenant_id", "session_id"],
+    };
+    const records = [{ tenant_id: "acme", session_id: "h1", occurred_at: old("h1", 9).occurredAt.toISOString() }];
+    expect(await target.writer.clearDay("analytics", tableName, scope, records, { dryRun: true })).toEqual({
+      clearedRows: 1,
+      outranked: [],
+      attempts: 0,
+    });
+    expect(await target.writer.clearDay("analytics", tableName, scope, records)).toEqual({
+      clearedRows: 1,
+      outranked: [],
+      attempts: 1,
+    });
+    const cleared = await surface.pageViews
+      .query()
+      .select(["sessionId"])
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", OCT_20)
+      .where("occurredAt", "<", new Date(OCT_20.getTime() + 86_400_000))
+      .execute();
+    expect(cleared).toEqual([]);
   });
 
   test("syncs another process's definitions, and sends a local Basin failure back as the BasinError it was", async () => {

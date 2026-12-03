@@ -4,7 +4,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { DAY } from "../table/define";
 import { type MemoryBasin, memoryBasin } from "../testing/memoryBasin";
-import { keyOf, stageBackfill } from "./backfill";
+import { keyOf, stageBackfill, stageDayClear } from "./backfill";
 import { type BackfillScope, partitionDay } from "./filter";
 import type { IcebergTableMetadata } from "./metadata";
 import { liveEntries, scanTable } from "./stage";
@@ -345,5 +345,167 @@ describe("stageBackfill", () => {
     });
     await basin.append(NS, TABLE, [landed("acme", "live", TODAY, TODAY)]);
     expect(await basin.commit(NS, TABLE, staged?.staged as NonNullable<typeof staged>["staged"])).toBe(false);
+  });
+});
+
+describe("stageDayClear", () => {
+  const clear = async (
+    scope: BackfillScope,
+    records: readonly Record<string, unknown>[],
+    options: { dryRun?: boolean; storage?: IcebergStorage; table?: string } = {},
+  ) => {
+    const table = options.table ?? TABLE;
+    const cleared = await stageDayClear({
+      metadata: basin.metadata(NS, table),
+      storage: options.storage ?? basin.storage,
+      scope,
+      records,
+      now: () => TODAY,
+      ...(options.dryRun === undefined ? {} : { dryRun: options.dryRun }),
+    });
+    if (cleared.staged !== undefined) expect(await basin.commit(NS, table, cleared.staged)).toBe(true);
+    return cleared;
+  };
+
+  it("removes that day's rows carrying a given key, and writes none of the given rows", async () => {
+    await basin.append(NS, TABLE, [
+      landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+      landed("acme", "e2", at(NOV_1, 10), at(NOV_1, 10)),
+      landed("other", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+    ]);
+    await basin.append(NS, TABLE, [landed("acme", "e1", at(NOV_2, 9), at(NOV_2, 9))]);
+    const cleared = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9), "purchase")]);
+    expect(cleared.counts).toEqual({ clearedRows: 1, outranked: [], deletedFiles: 0, rewrittenFiles: 1 });
+    expect(await stored()).toEqual([
+      "acme:e1:signup:2026-11-02T09:00:00.000Z=2026-11-02T09:00:00.000Z",
+      "acme:e2:signup:2026-11-01T10:00:00.000Z=2026-11-01T10:00:00.000Z",
+      "other:e1:signup:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+    ]);
+    expect(operation(basin.metadata(NS, TABLE))).toBe("overwrite");
+  });
+
+  it("drops a file whole when every row in it goes, as a delete snapshot", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9))]);
+    const cleared = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))]);
+    expect(cleared.counts).toEqual({ clearedRows: 1, outranked: [], deletedFiles: 1, rewrittenFiles: 0 });
+    expect(await stored()).toEqual([]);
+    expect(operation(basin.metadata(NS, TABLE))).toBe("delete");
+  });
+
+  it("on a dry run counts the same rows and stages nothing", async () => {
+    await basin.append(NS, TABLE, [
+      landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+      landed("acme", "e2", at(NOV_1, 10), at(NOV_1, 10)),
+    ]);
+    const before = basin.metadata(NS, TABLE)["current-snapshot-id"];
+    const cleared = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9)), record("acme", "e2", at(NOV_1, 10))], {
+      dryRun: true,
+    });
+    expect(cleared.staged).toBeUndefined();
+    expect(cleared.counts).toMatchObject({ clearedRows: 2, outranked: [] });
+    expect(basin.metadata(NS, TABLE)["current-snapshot-id"]).toBe(before);
+    expect(await stored()).toHaveLength(2);
+  });
+
+  it("stages nothing when no row of the day carries a given key, the table has no snapshot, or lacks a key column", async () => {
+    const empty = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))]);
+    expect(empty).toEqual({
+      staged: undefined,
+      counts: { clearedRows: 0, outranked: [], deletedFiles: 0, rewrittenFiles: 0 },
+    });
+    await basin.append(NS, TABLE, [landed("acme", "e9", at(NOV_1, 9), at(NOV_1, 9))]);
+    expect((await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))])).staged).toBeUndefined();
+    const lacking = await clear({ ...day(NOV_1), key: ["tenant_id", "session_id"] }, [
+      { ...record("acme", "e9", at(NOV_1, 9)), session_id: "s1" },
+    ]);
+    expect(lacking.counts.clearedRows).toBe(0);
+    expect(await stored()).toHaveLength(1);
+  });
+
+  it("reads no data file of another day, the live sink's among them", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9))]);
+    await basin.append(NS, TABLE, [landed("acme", "live", TODAY, TODAY)]);
+    const read: string[] = [];
+    const storage: IcebergStorage = {
+      ...basin.storage,
+      reader(path, byteLength) {
+        read.push(path);
+        return basin.storage.reader(path, byteLength);
+      },
+    };
+    const cleared = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))], { storage });
+    expect(cleared.counts.clearedRows).toBe(1);
+    expect(read.filter((path) => path.endsWith(".parquet"))).toHaveLength(1);
+  });
+
+  it("on a latest-wins table, keeps a copy a read keeps over the given row and names that row, and removes one it does not", async () => {
+    const SESSIONS = "sessions__5e550001";
+    basin.createTable(NS, SESSIONS, [
+      { name: "closed_at", type: "timestamp", required: true },
+      { name: "page_views", type: "long", required: true },
+      { name: "session_id", type: "string", required: true },
+      { name: "started_at", type: "timestamp", required: true },
+      { name: "tenant_id", type: "string", required: true },
+    ]);
+    const held = (session: string, closedAt: Date, pageViews: bigint) => ({
+      __ingest_ts: closedAt,
+      closed_at: closedAt,
+      page_views: pageViews,
+      session_id: session,
+      started_at: at(NOV_1, 10),
+      tenant_id: "acme",
+    });
+    await basin.append(NS, SESSIONS, [held("s1", at(NOV_1, 12), 9n), held("s2", at(NOV_1, 11), 4n)]);
+    const visit = (session: string, closedAt: Date, pageViews: number) => ({
+      tenant_id: "acme",
+      session_id: session,
+      started_at: at(NOV_1, 10).toISOString(),
+      closed_at: closedAt.toISOString(),
+      page_views: pageViews,
+      exit_page: "/",
+    });
+    const scope: BackfillScope = {
+      ...day(NOV_1, ["tenant_id", "session_id"]),
+      timeColumn: "started_at",
+      order: "closed_at",
+    };
+    const cleared = await clear(scope, [visit("s1", at(NOV_1, 11), 2), visit("s2", at(NOV_1, 13), 6)], {
+      table: SESSIONS,
+    });
+    expect(cleared.counts).toMatchObject({ clearedRows: 1, outranked: [0] });
+    const views = (await basin.rows(NS, SESSIONS)).map((row) => `${row.session_id}:${Number(row.page_views)}`);
+    expect(views).toEqual(["s1:9"]);
+  });
+
+  it("never removes a stable-stream version's cutover marker row", async () => {
+    const STABLE = "conversions__c0de0003";
+    basin.createTable(NS, STABLE, [
+      { name: "event_id", type: "string" },
+      { name: "goal", type: "string" },
+      { name: "occurred_at", type: "timestamp" },
+      { name: "tenant_id", type: "string" },
+      { name: "__basin_marker", type: "string" },
+      { name: "__basin_backfill", type: "boolean" },
+    ]);
+    await basin.append(NS, STABLE, [
+      { ...landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)), __basin_marker: null, __basin_backfill: true },
+      {
+        __ingest_ts: at(NOV_1, 12),
+        event_id: "e1",
+        goal: null,
+        occurred_at: null,
+        tenant_id: "acme",
+        __basin_marker: "conversions__c0de0003:m",
+        __basin_backfill: null,
+      },
+    ]);
+    const cleared = await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))], { table: STABLE });
+    expect(cleared.counts.clearedRows).toBe(1);
+    expect((await basin.rows(NS, STABLE)).map((row) => row.__basin_marker)).toEqual(["conversions__c0de0003:m"]);
+  });
+
+  it("refuses a scope with no key and a window that is not one UTC day", async () => {
+    await expect(clear(day(NOV_1, "append"), [])).rejects.toThrow(/by key/);
+    await expect(clear({ ...day(NOV_1), to: NOV_3 }, [])).rejects.toThrow(/one UTC day/);
   });
 });

@@ -12,14 +12,15 @@ import { createPipelinesClient, type PipelinesClient } from "../pipelines/client
 import { createSqlClient, type SqlClient } from "../sql/client";
 import { sync } from "../sync/sync";
 import { DAY, defineTable, HOUR, MINUTE } from "../table/define";
+import { deleteLiveBucket } from "../testing/liveBucket";
 import { EMPTY_MANIFEST, type VersionManifest } from "../versions/manifest";
 
 /**
- * Backfill against a real Basin account, into a table its sink is writing. It runs only when
- * `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the token needs R2 Storage Edit, Basin Catalog Edit,
- * Basin SQL Read and Basin Pipelines Edit and Send. Every resource it makes is named
+ * Backfill against a real Basin account, into a table its sink is writing, then again after a schema change, into
+ * a day its first version holds. It runs only when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set; the
+ * token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read and Basin Pipelines Edit and Send. Every resource it makes is named
  * `pithy-global-basin-probe-*` (the bucket) or `pithy_global_basin_probe_*`, and every one is deleted at the
- * end, the bucket last.
+ * end, the bucket last, with any incomplete multipart upload a sink left aborted first.
  */
 
 const ACCOUNT = process.env.BASIN_LIVE_ACCOUNT_ID;
@@ -75,6 +76,16 @@ const history = defineTable({
   dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
 });
 
+/** The table's second version, which added `note`. */
+const historyV2 = defineTable({
+  name: "pithyGlobalBasinProbeHistory",
+  namespace: NAMESPACE,
+  schema: History.extend({ note: z.string().nullable().describe("A note. Added in the second version.") }),
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+  dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+});
+
 describe.skipIf(!live)("live backfill", () => {
   let pipelines: PipelinesClient;
   let catalog: CatalogClient;
@@ -114,16 +125,7 @@ describe.skipIf(!live)("live backfill", () => {
     for (const table of tables) await catalog.dropTable(NAMESPACE, table);
     await catalog.dropNamespace(NAMESPACE).catch(() => undefined);
     await cloudflare("POST", `/r2-catalog/${BUCKET}/disable`);
-    for (let round = 0; round < 20; round += 1) {
-      const listed = (await cloudflare("GET", `/r2/buckets/${BUCKET}/objects?per_page=1000`)).json as {
-        result?: { key: string }[];
-      } | null;
-      const objects = listed?.result ?? [];
-      if (objects.length === 0) break;
-      for (const object of objects)
-        await cloudflare("DELETE", `/r2/buckets/${BUCKET}/objects/${encodeURIComponent(object.key)}`);
-    }
-    await cloudflare("DELETE", `/r2/buckets/${BUCKET}`);
+    await deleteLiveBucket({ accountId: ACCOUNT as string, token: TOKEN as string, bucket: BUCKET });
     expect((await cloudflare("GET", `/r2/buckets/${BUCKET}`)).status).toBe(404);
     const left = [
       ...(await pipelines.listStreams()),
@@ -223,4 +225,73 @@ describe.skipIf(!live)("live backfill", () => {
     const pipeline = (await pipelines.listPipelines()).find((item) => item.id === pipelineId);
     expect(pipeline?.status).not.toBe("failed");
   });
+
+  it("after a schema change, a rerun of a day the first version holds replaces it there: a plain read returns one copy per key, the newest values", async () => {
+    const today = Math.floor(Date.now() / DAY) * DAY;
+    const day = (back: number, hour: number) => new Date(today - back * DAY + hour * HOUR);
+    const synced = await sync({
+      tables: [historyV2],
+      versions,
+      accountId: ACCOUNT as string,
+      bucket: BUCKET,
+      token: TOKEN as string,
+      prefix: PREFIX,
+    });
+    versions = synced.versions;
+    const [older, newer] = versions.tables.pithyGlobalBasinProbeHistory?.versions ?? [];
+    expect(newer?.tableName).not.toBe(older?.tableName);
+    const v2 = () =>
+      createBasin({
+        tables: [historyV2],
+        versions,
+        sql: sqlClient,
+        ingest: { token: TOKEN as string },
+        writer: createCatalogWriter({ accountId: ACCOUNT as string, bucket: BUCKET, token: TOKEN as string }),
+      });
+    await v2().insert("pithyGlobalBasinProbeHistory", [
+      { tenantId: "acme", eventId: "live-v2", page: "/", note: null, occurredAt: new Date() },
+    ]);
+    await until("the second version's sink to make its table", async () =>
+      (await catalog.tableExists(NAMESPACE, newer?.tableName as string)) ? true : undefined,
+    );
+
+    const rerun = [
+      { tenantId: "acme", eventId: "h2", page: "/b2", note: "rerun", occurredAt: day(9, 1) },
+      { tenantId: "acme", eventId: "h3", page: "/c2", note: "rerun", occurredAt: day(9, 23) },
+    ];
+    const dry = await v2().backfill("pithyGlobalBasinProbeHistory", rerun, { dryRun: true });
+    expect(dry).toMatchObject({
+      dryRun: true,
+      olderRowsReplaced: 2,
+      days: [{ olderRows: 2, olderVersions: [{ tableName: older?.tableName, rows: 2, attempts: 0 }] }],
+    });
+    const done = await v2().backfill("pithyGlobalBasinProbeHistory", rerun);
+    expect(done).toMatchObject({ version: newer?.tableName, rowsWritten: 2, olderRowsReplaced: 2 });
+
+    for (const table of ["pithyGlobalBasinProbeHistory", "pithyGlobalBasinProbeHistoryDeduped"] as const) {
+      const read = await v2()
+        .db.selectFrom(table)
+        .select(["eventId", "page"])
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", day(9, 0))
+        .where("occurredAt", "<", day(8, 0))
+        .orderBy("eventId")
+        .execute();
+      expect(read).toEqual([
+        { eventId: "h2", page: "/b2" },
+        { eventId: "h3", page: "/c2" },
+      ]);
+    }
+    const around = await v2()
+      .db.selectFrom("pithyGlobalBasinProbeHistory")
+      .select("eventId")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", day(10, 0))
+      .where("occurredAt", "<", day(7, 0))
+      .orderBy("eventId")
+      .execute();
+    expect(around.map((row) => row.eventId)).toEqual(["h1", "h2", "h3", "h4"]);
+    const again = await v2().backfill("pithyGlobalBasinProbeHistory", rerun, { dryRun: true });
+    expect(again.olderRowsReplaced).toBe(0);
+  }, 1_800_000);
 });

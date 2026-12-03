@@ -45,15 +45,17 @@ export interface LakehouseBackfillReport {
   readonly rowsWritten: number;
   readonly rowsReplaced: number;
   readonly rowsSuperseded: number;
+  readonly olderRowsReplaced: number;
   readonly duplicates: number;
   readonly days: readonly BackfillDayResult[];
 }
 
 /**
  * Backfill history into one table of a synced lakehouse: each JSON row revived and validated against the table's
- * Zod object, then committed one UTC day at a time into the environment's newest version, as `@pithy-sh/basin`'s
- * `backfill()` does: through `target`'s writer when given, through Basin Catalog with the credential otherwise. A
- * table the lakehouse does not declare is refused, and so is an environment sync has not reached.
+ * Zod object, then committed one UTC day at a time into the environment's newest version, each day's keys then cleared
+ * from every older version, as `@pithy-sh/basin`'s `backfill()` does: through `target`'s writer when given, through
+ * Basin Catalog with the credential otherwise. A dry run reads each older version's days through the same writer and
+ * commits nothing. A table the lakehouse does not declare is refused, and so is an environment sync has not reached.
  */
 export async function backfillLakehouseTable(options: BackfillLakehouseOptions): Promise<LakehouseBackfillReport> {
   const { definition } = options;
@@ -68,15 +70,13 @@ export async function backfillLakehouseTable(options: BackfillLakehouseOptions):
   return translated(async () => {
     const writer =
       options.writer ??
-      (options.dryRun === true
-        ? undefined
-        : (resolved.writer ??
-          (await import("@pithy-sh/basin/src/materialize/catalog")).createCatalogWriter({
-            accountId: options.credentials?.accountId ?? "",
-            bucket: resolved.bucket,
-            token: options.credentials?.apiToken ?? "",
-            ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-          })));
+      resolved.writer ??
+      (await import("@pithy-sh/basin/src/materialize/catalog")).createCatalogWriter({
+        accountId: options.credentials?.accountId ?? "",
+        bucket: resolved.bucket,
+        token: options.credentials?.apiToken ?? "",
+        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      });
     const result = await runBackfill(
       { versions: resolved.versions, writer, now: options.now ?? (() => new Date()) },
       table,
@@ -95,6 +95,7 @@ export async function backfillLakehouseTable(options: BackfillLakehouseOptions):
       rowsWritten: result.rowsWritten,
       rowsReplaced: result.rowsReplaced,
       rowsSuperseded: result.rowsSuperseded,
+      olderRowsReplaced: result.olderRowsReplaced,
       duplicates: result.duplicates,
       days: result.days,
     };

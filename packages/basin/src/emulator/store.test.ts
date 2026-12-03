@@ -340,3 +340,79 @@ describe("BasinStore.backfillDay", () => {
     });
   });
 });
+
+describe("BasinStore.clearDay", () => {
+  const day = (key: readonly string[] | undefined, order?: string) => ({
+    timeColumn: "occurred_at",
+    from: new Date("2026-11-01T00:00:00.000Z"),
+    to: new Date("2026-11-02T00:00:00.000Z"),
+    key,
+    ...(order === undefined ? {} : { order }),
+  });
+  const rows = async () =>
+    (
+      await store.read(
+        `SELECT page, views, strftime(__ingest_ts, '%Y-%m-%dT%H:%M') AS ingested FROM analytics.page_views__abcd1234 ORDER BY page, views`,
+      )
+    ).rows.map((row) => `${String(row.page)}:${String(row.views)}@${String(row.ingested)}`);
+  const seeded = async () => {
+    await store.append(target, [{ page: "/", views: 1, occurred_at: at.toISOString() }], at);
+    await store.backfillDay(target, day(["page"]), [
+      { page: "/", views: 3, occurred_at: "2026-11-01T09:30:00.000Z" },
+      { page: "/a", views: 4, occurred_at: "2026-11-01T10:00:00.000Z" },
+    ]);
+  };
+
+  it("removes that day's rows carrying a given key, writes none of the records, and leaves other days", async () => {
+    await seeded();
+    const cleared = await store.clearDay(target, day(["page"]), [
+      { page: "/", views: 30, occurred_at: "2026-11-01T09:30:00.000Z", revenue: 2 },
+    ]);
+    expect(cleared).toEqual({ cleared: 1, outranked: [] });
+    expect(await rows()).toEqual(["/:1@2026-12-01T12:00", "/a:4@2026-11-01T10:00"]);
+  });
+
+  it("on a dry run counts the same rows and removes nothing", async () => {
+    await seeded();
+    const counted = await store.clearDay(
+      target,
+      day(["page"]),
+      [
+        { page: "/", views: 30, occurred_at: "2026-11-01T09:30:00.000Z" },
+        { page: "/a", views: 40, occurred_at: "2026-11-01T10:00:00.000Z" },
+      ],
+      { dryRun: true },
+    );
+    expect(counted).toEqual({ cleared: 2, outranked: [] });
+    expect(await rows()).toHaveLength(3);
+  });
+
+  it("with an order, keeps a key whose copy a read keeps over the record and names the record", async () => {
+    await seeded();
+    const cleared = await store.clearDay(target, day(["page"], "views"), [
+      { page: "/", views: 2, occurred_at: "2026-11-01T09:30:00.000Z" },
+      { page: "/a", views: 9, occurred_at: "2026-11-01T10:00:00.000Z" },
+    ]);
+    expect(cleared).toEqual({ cleared: 1, outranked: [0] });
+    expect(await rows()).toEqual(["/:1@2026-12-01T12:00", "/:3@2026-11-01T09:30"]);
+  });
+
+  it("clears nothing on a version lacking a key column or holding no fitting value, and a table not there is not found", async () => {
+    await seeded();
+    expect(
+      await store.clearDay(target, day(["page", "referrer"]), [
+        { page: "/", referrer: "x", occurred_at: "2026-11-01T09:30:00.000Z" },
+      ]),
+    ).toEqual({ cleared: 0, outranked: [] });
+    expect(
+      await store.clearDay(target, day(["views"]), [
+        { page: "/", views: "three", occurred_at: "2026-11-01T09:30:00.000Z" },
+      ]),
+    ).toEqual({ cleared: 0, outranked: [] });
+    expect(await rows()).toHaveLength(3);
+    await expect(store.clearDay({ ...target, table: "missing__00000000" }, day(["page"]), [])).rejects.toMatchObject({
+      kind: "not_found",
+    });
+    await expect(store.clearDay(target, day(undefined), [])).rejects.toThrow(/by key/);
+  });
+});

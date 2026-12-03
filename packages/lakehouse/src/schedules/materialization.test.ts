@@ -49,6 +49,7 @@ function world(rows: readonly Record<string, unknown>[]) {
       return { replacedRows: 0, writtenRows: records.length, attempts: 1 };
     },
     backfillDay: async () => Promise.reject(new Error("a scheduled run backfills nothing")),
+    clearDay: async () => Promise.reject(new Error("a scheduled run clears no backfilled day")),
   };
   const basin = createBasin({ tables: [pageViews, pageViewsDaily], versions: manifest, sql, writer });
   return { basin, sent, writes };

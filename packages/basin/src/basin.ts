@@ -117,7 +117,8 @@ export interface Basin<T extends readonly Table[]> {
    * by the UTC day of its time field, and committed one day at a time through Basin Catalog into the newest
    * version, with its `__ingest_ts` set to its own time, so a read bounded on the time field finds it. A row
    * newer than `now - maxLateness` is refused: it belongs to `insert()`. On a table with a latest-wins or
-   * dedupe key a rerun leaves one copy; a table with neither needs `append: true`.
+   * dedupe key a rerun leaves one copy, across every version, since each day's keys are cleared from the older
+   * ones; a table with neither needs `append: true`.
    */
   backfill<N extends NameOf<T[number]>>(
     table: N,

@@ -275,6 +275,7 @@ describe("materialize on the local Basin", () => {
           return emulator.writer.replaceWindow(namespace, table, scope, records);
         },
         backfillDay: emulator.writer.backfillDay,
+        clearDay: emulator.writer.clearDay,
       });
       const basinWith = (writer: TableWriter) =>
         createBasin({

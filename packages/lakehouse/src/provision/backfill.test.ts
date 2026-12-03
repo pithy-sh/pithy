@@ -89,10 +89,27 @@ describe("backfillLakehouseTable", () => {
       rowsWritten: 2,
       rowsReplaced: 0,
       rowsSuperseded: 0,
+      olderRowsReplaced: 0,
       duplicates: 0,
       days: [
-        { day: "2026-11-01", rows: 1, replacedRows: 0, supersededRows: 0, attempts: 1 },
-        { day: "2026-11-03", rows: 1, replacedRows: 0, supersededRows: 0, attempts: 1 },
+        {
+          day: "2026-11-01",
+          rows: 1,
+          replacedRows: 0,
+          supersededRows: 0,
+          attempts: 1,
+          olderRows: 0,
+          olderVersions: [],
+        },
+        {
+          day: "2026-11-03",
+          rows: 1,
+          replacedRows: 0,
+          supersededRows: 0,
+          attempts: 1,
+          olderRows: 0,
+          olderVersions: [],
+        },
       ],
     });
     const stored = await basin.rows("growth", TABLE);
@@ -109,6 +126,46 @@ describe("backfillLakehouseTable", () => {
     expect(report).toMatchObject({ dryRun: true, rowsWritten: 0, version: TABLE });
     expect(report.days.map((day) => day.rows)).toEqual([1, 1]);
     expect(basin.requests).toEqual([]);
+  });
+
+  test("clears each day's keys from an older version, and a dry run counts them through Basin Catalog, committing nothing", async () => {
+    const OLDER = "signups__5160a000";
+    const basin = catalog();
+    basin.createTable("growth", OLDER, [
+      { name: "event_id", type: "string", required: true },
+      { name: "occurred_at", type: "timestamp", required: true },
+    ]);
+    const at = new Date("2026-11-01T09:00:00.000Z");
+    await basin.append("growth", OLDER, [{ __ingest_ts: at, event_id: "e1", occurred_at: at }]);
+    const older: TableVersion = {
+      ...version,
+      schemaHash: "5160a000".padEnd(64, "0"),
+      tableName: OLDER,
+      fields: signups.fields.filter((field) => field.name !== "plan"),
+    };
+    const twoVersions = withLockEntry(EMPTY_LOCKFILE, "staging", "growth", {
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      prefix: "shop_staging_growth",
+      versions: { format: 1, tables: { signups: { namespace: "growth", versions: [older, version] } } },
+    });
+
+    const dry = await backfillLakehouseTable(options(basin.fetch, { dryRun: true, lock: twoVersions }));
+    expect(dry).toMatchObject({
+      dryRun: true,
+      rowsWritten: 0,
+      olderRowsReplaced: 1,
+      days: [
+        { day: "2026-11-01", olderRows: 1, olderVersions: [{ tableName: OLDER, rows: 1, attempts: 0 }] },
+        { olderRows: 0 },
+      ],
+    });
+    expect(basin.requests.filter((request) => request.method === "POST")).toEqual([]);
+    expect(await basin.rows("growth", OLDER)).toHaveLength(1);
+
+    const run = await backfillLakehouseTable(options(basin.fetch, { lock: twoVersions }));
+    expect(run).toMatchObject({ rowsWritten: 2, olderRowsReplaced: 1 });
+    expect(await basin.rows("growth", OLDER)).toEqual([]);
   });
 
   test("refuses a table the lakehouse does not declare, an environment sync has not reached, and a bad row", async () => {

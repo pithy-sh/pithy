@@ -147,6 +147,7 @@ beforeEach(async () => {
       writer: {
         replaceWindow: async () => Promise.reject(new Error("the purge writes no window")),
         backfillDay: async () => Promise.reject(new Error("the purge backfills nothing")),
+        clearDay: async () => Promise.reject(new Error("the purge clears no backfilled day")),
       },
       deleter: {
         deleteRows: async (namespace, table, filter) => {

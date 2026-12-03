@@ -901,13 +901,17 @@ describe("createBasin backfill", () => {
           days.push(`${table}:${scope.from.toISOString().slice(0, 10)}`);
           return { replacedRows: 0, writtenRows: records.length, attempts: 1 };
         },
+        async clearDay(_namespace, table, scope) {
+          days.push(`clear ${table}:${scope.from.toISOString().slice(0, 10)}`);
+          return { clearedRows: 0, outranked: [], attempts: 0 };
+        },
       },
     });
     expectTypeOf(basin.backfill<"conversions">)
       .parameter(1)
       .toEqualTypeOf<readonly z.input<typeof conversions.schema>[]>();
     const result = await basin.backfill("conversions", [row]);
-    expect(days).toEqual(["conversions__c0de0002:2026-11-01"]);
+    expect(days).toEqual(["conversions__c0de0002:2026-11-01", "clear conversions__c0de0001:2026-11-01"]);
     expect(result).toMatchObject({ rowsWritten: 1, version: "conversions__c0de0002" });
     await expect(basin.backfill("conversions", [{ ...row, occurredAt: now }])).rejects.toThrow(/live path/);
   });
