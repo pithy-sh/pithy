@@ -32,6 +32,30 @@ export const TableVersion = z
     sinkId: z.string().nullable().describe("The sink that creates and writes the table."),
     pipelineId: z.string().nullable().describe("The pipeline joining the stream to the sink."),
     createdAt: z.iso.datetime().describe("When sync() minted this version."),
+    stream: z
+      .enum(["stable", "fixed"])
+      .optional()
+      .describe(
+        "How rows reach this version: stable, through the table's one schema-less stream as { value: row }, or fixed, through a typed stream of its own. Absent is fixed.",
+      ),
+    cutoverAt: z.iso
+      .datetime()
+      .nullable()
+      .optional()
+      .describe(
+        "On a stable version that took over from the one before it on the same stream: the moment it did. Reads take that version's rows ingested before it and this one's from it on.",
+      ),
+    variants: z
+      .object({
+        column: z.string().describe("The discriminator column."),
+        required: z
+          .record(z.string(), z.array(z.string()).describe("The columns that variant requires."))
+          .describe("Each variant's required columns, by discriminator value."),
+      })
+      .optional()
+      .describe(
+        "A union table's variants as this version's pipeline guards them, so a later version can be held to them.",
+      ),
   })
   .describe("One schema version of a Basin table.");
 export type TableVersion = z.infer<typeof TableVersion>;
@@ -109,11 +133,31 @@ async function sha256(value: unknown): Promise<string> {
  * The hash that names a table's version. For a table a stream writes it is {@link schemaHash}. A derived
  * table's also covers that it is derived and its time column, which its partition spec is built on, so
  * turning a table derived, or moving its time field, mints a new version rather than reusing a table
- * laid out another way.
+ * laid out another way. A stable-stream union table's also covers each variant's required columns, which
+ * its generated pipeline guards per variant, so relaxing or tightening a variant-only field mints a new
+ * version with a new pipeline rather than leaving the old guard live.
  */
 export async function versionHash(table: Table): Promise<string> {
-  if (!table.derived) return schemaHash(table.fields);
-  return sha256(canonical({ derived: { timeColumn: table.timeColumn }, fields: table.fields }));
+  if (table.derived) return sha256(canonical({ derived: { timeColumn: table.timeColumn }, fields: table.fields }));
+  const discriminator = table.discriminator;
+  if (table.stream !== "stable" || discriminator === undefined) return schemaHash(table.fields);
+  const required = Object.fromEntries(
+    discriminator.variants.map((variant) => [variant.value, [...variant.required].sort()]),
+  );
+  return sha256(canonical({ fields: table.fields, variants: { column: discriminator.column, required } }));
+}
+
+/**
+ * The hash `sync()` files a table's version under, given the newest version the manifest holds for it. It is
+ * {@link versionHash}, except that a newest version on a structured stream keeps its hash while the table's fields
+ * still match it: a union table hashes its variants once it is on a stable stream, and a table moves onto one only
+ * at its next schema change.
+ */
+export async function manifestHash(table: Table, newest: TableVersion | undefined): Promise<string> {
+  const hash = await versionHash(table);
+  if (table.derived || newest === undefined || newest.stream === "stable") return hash;
+  const fields = await schemaHash(table.fields);
+  return newest.schemaHash === fields ? fields : hash;
 }
 
 /** The physical table a version is written to: `<table>__<first 8 hex of the hash>`. */

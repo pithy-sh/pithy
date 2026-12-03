@@ -57,11 +57,13 @@ async function onEmulator() {
       now = visit.at;
       await stream.send([
         {
-          tenant_id: visit.tenantId,
-          visitor_id: visit.visitorId,
-          page: "/",
-          occurred_at: visit.at.toISOString(),
-          referrer: null,
+          value: {
+            tenant_id: visit.tenantId,
+            visitor_id: visit.visitorId,
+            page: "/",
+            occurred_at: visit.at.toISOString(),
+            referrer: null,
+          },
         },
       ]);
     }

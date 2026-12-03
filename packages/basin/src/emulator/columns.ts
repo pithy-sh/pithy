@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { StreamField, StreamType } from "../pipelines/client";
+import { BACKFILL_COLUMN, MARKER_COLUMN } from "../table/naming";
 
 /** The hidden column every sink-created table carries, and the one it is partitioned on. */
 export const INGEST_COLUMN = "__ingest_ts";
@@ -45,11 +46,23 @@ export function duckdbType(type: StreamType): string {
   }
 }
 
-/** The statements that create a version's namespace and table, as a sink does with the first rows. */
-export function createTableSql(namespace: string, table: string, fields: readonly StreamField[]): string[] {
+/**
+ * The statements that create a version's namespace and table, as a sink does with the first rows. A stable-stream
+ * version's table holds every column nullable, as its generated pipeline writes them, and the marker and backfill
+ * columns.
+ */
+export function createTableSql(
+  namespace: string,
+  table: string,
+  fields: readonly StreamField[],
+  stable = false,
+): string[] {
   const columns = [
     `${quoteIdentifier(INGEST_COLUMN)} TIMESTAMP NOT NULL`,
-    ...fields.map((field) => `${quoteIdentifier(field.name)} ${duckdbType(field)}${field.required ? " NOT NULL" : ""}`),
+    ...fields.map(
+      (field) => `${quoteIdentifier(field.name)} ${duckdbType(field)}${field.required && !stable ? " NOT NULL" : ""}`,
+    ),
+    ...(stable ? [`${quoteIdentifier(MARKER_COLUMN)} VARCHAR`, `${quoteIdentifier(BACKFILL_COLUMN)} BOOLEAN`] : []),
   ];
   return [
     `CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier(namespace)}`,

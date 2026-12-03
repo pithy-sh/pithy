@@ -48,7 +48,7 @@ describe("basin sync", () => {
     expect(await main(ARGS, io)).toBe(0);
     const manifest = parseManifest(JSON.parse(await readFile(join(dir, "basin.versions.json"), "utf8")));
     expect(manifest.tables.gameEvents?.versions).toHaveLength(1);
-    expect(out[0]).toMatch(/^Created stream shop_prod_analytics_game_events__[0-9a-f]{8}_stream\.$/);
+    expect(out[0]).toBe("Created stream shop_prod_analytics_game_events_stream.");
     expect(out.at(-1)).toBe("Done.");
     expect(account.streams.size).toBe(1);
   });

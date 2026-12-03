@@ -12,7 +12,9 @@ describe("basinClients", () => {
     const clients = basinClients({ accountId: ACCOUNT, token: "operator", fetch: account.fetch });
     expect(await clients.pipelines.listStreams()).toEqual([]);
     expect((await clients.catalog(BUCKET).get()).status).toBe("active");
+    expect(await clients.cutover(BUCKET).landed("telemetry", "spans__00000000", "m-1")).toBe(false);
     expect(account.requests.map((request) => request.headers.authorization)).toEqual([
+      "Bearer operator",
       "Bearer operator",
       "Bearer operator",
     ]);

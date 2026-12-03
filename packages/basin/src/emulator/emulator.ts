@@ -164,7 +164,7 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
     if (version === undefined) {
       throw new BasinError("not_found", `iceberg table not found "${namespace}.${table}"`, { status: 404 });
     }
-    return { namespace, table, fields: version.fields };
+    return { namespace, table, fields: version.fields, ...(version.stream === "stable" ? { stable: {} } : {}) };
   };
 
   return {
@@ -204,7 +204,12 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
       return {
         async send(records) {
           await store.append(
-            { namespace: target.namespace, table: target.tableName, fields: target.fields },
+            {
+              namespace: target.namespace,
+              table: target.tableName,
+              fields: target.fields,
+              ...(target.stable === undefined ? {} : { stable: target.stable }),
+            },
             records,
             now(),
           );

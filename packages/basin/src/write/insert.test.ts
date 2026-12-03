@@ -23,6 +23,50 @@ const view = (occurredAt: Date, page = "/") => ({
 });
 
 describe("insertRows", () => {
+  const stable: TableVersion = { ...newest, stream: "stable" };
+  const encoded = {
+    occurred_at: "2026-12-02T11:59:00.000Z",
+    page: "/",
+    page_type: "home",
+    referrer_host: null,
+    session_id: "s1",
+    tenant_id: "acme",
+    utm_source: null,
+  };
+
+  it("sends each row as { value: row } over HTTP to a stable stream", async () => {
+    const fake = fakeFetch({ method: "POST", url: ENDPOINT, reply: { json: ingestCommitted(1) } });
+    await insertRows(
+      pageViews,
+      stable,
+      [view(new Date("2026-12-02T11:59:00.000Z"))],
+      { token: "t", fetch: fake.fetch },
+      now,
+    );
+    expect(fake.requests[0]?.body).toEqual([{ value: encoded }]);
+  });
+
+  it("sends each row as { value: row } through a binding to a stable stream", async () => {
+    const sent: unknown[] = [];
+    const binding: StreamBinding = { send: async (records) => void sent.push(...records) };
+    await insertRows(
+      pageViews,
+      stable,
+      [view(new Date("2026-12-02T11:59:00.000Z"))],
+      { bindings: { pageViews: binding } },
+      now,
+    );
+    expect(sent).toEqual([{ value: encoded }]);
+  });
+
+  it("still validates every row before anything is sent to a stable stream", async () => {
+    const fake = fakeFetch();
+    await expect(
+      insertRows(pageViews, stable, [{ ...view(now), page: 5 } as never], { token: "t", fetch: fake.fetch }, now),
+    ).rejects.toMatchObject({ kind: "invalid_row" });
+    expect(fake.requests).toEqual([]);
+  });
+
   it("sends validated rows to the newest version's ingest endpoint, snake_case, timestamps as ISO strings", async () => {
     const fake = fakeFetch({ method: "POST", url: ENDPOINT, reply: { json: ingestCommitted(1) } });
     const result = await insertRows(

@@ -71,6 +71,41 @@ describe("createBasin", () => {
     db.selectFrom("sessionsDeduped");
   });
 
+  it("reads select * over a stable-stream version as the row, its ingest time as ingestTs and no marker", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: URL,
+      reply: {
+        json: rows(
+          [{ player_id: "p1", __ingest_ts: "2026-11-01T01:00:00.000000Z" }],
+          [
+            { name: "player_id", descriptor: { type: { name: "string" }, nullable: false } },
+            {
+              name: "__ingest_ts",
+              descriptor: { type: { name: "timestamp", time_unit: "microsecond", time_zone: null }, nullable: false },
+            },
+          ],
+        ),
+      },
+    });
+    const stable = createBasin({
+      tables: [gameEvents],
+      versions: {
+        format: 1,
+        tables: {
+          gameEvents: {
+            namespace: "analytics",
+            versions: [{ ...version("game_events__9c2d9999", gameEvents.fields), stream: "stable", cutoverAt: null }],
+          },
+        },
+      },
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "read-token", fetch: fake.fetch, sleep: async () => {} },
+    });
+    const found = await stable.db.selectFrom("gameEvents").selectAll().execute();
+    expect(found).toEqual([{ playerId: "p1", ingestTs: new Date("2026-11-01T01:00:00.000Z") }]);
+    expect((fake.requests[0]?.body as { query: string } | undefined)?.query).toContain(`"__basin_marker" is NULL`);
+  });
+
   it("runs a query with values inlined and no parameters, returning camelCase rows with dates", async () => {
     const fake = fakeFetch({
       method: "POST",
@@ -105,6 +140,7 @@ describe("createBasin", () => {
       name: "visits",
       namespace: "analytics",
       timeField: "occurredAt",
+      stream: "fixed",
       schema: z
         .object({
           id: z.string().describe("The visit."),
@@ -1046,5 +1082,101 @@ describe("a table with no rows yet", () => {
         .$systemJob("site-export")
         .execute(),
     ).toEqual([]);
+  });
+});
+
+describe("a stable-stream table just after a cutover", () => {
+  const T = new Date("2026-11-01T12:00:00.000Z");
+  const before = new Date("2026-11-01T11:00:00.000Z");
+  const after = new Date("2026-11-01T13:00:00.000Z");
+  const older = {
+    ...version(
+      "game_events__a3f1aaaa",
+      gameEvents.fields.filter((field) => field.name !== "mode"),
+    ),
+    stream: "stable" as const,
+    cutoverAt: null,
+  };
+  const newer = {
+    ...version("game_events__9c2d9999", gameEvents.fields),
+    stream: "stable" as const,
+    cutoverAt: T.toISOString(),
+  };
+  const row = (playerId: string, at: Date) => ({
+    player_id: playerId,
+    score: 1,
+    occurred_at: at,
+    __ingest_ts: at,
+    __basin_marker: null,
+  });
+
+  it("reads the rows the version before received from T on, while the new version's table is missing and while that is remembered", async () => {
+    const engine = sqliteBasin(
+      { format: 1, tables: { gameEvents: { namespace: "analytics", versions: [older] } } },
+      () => new DatabaseSync(":memory:"),
+    );
+    engine.land("game_events__a3f1aaaa", [row("p1", before), row("p2", after)]);
+    const b = createBasin({
+      tables: [gameEvents],
+      versions: { format: 1, tables: { gameEvents: { namespace: "analytics", versions: [older, newer] } } },
+      sql: engine.client,
+    });
+    const read = () =>
+      b.db
+        .selectFrom("gameEvents")
+        .select("playerId")
+        .where("occurredAt", ">=", from)
+        .where("occurredAt", "<", to)
+        .orderBy("playerId")
+        .execute();
+
+    expect(await read()).toEqual([{ playerId: "p1" }, { playerId: "p2" }]);
+    const learned = engine.queries.length;
+    expect(await read()).toEqual([{ playerId: "p1" }, { playerId: "p2" }]);
+    expect(engine.queries).toHaveLength(learned + 1);
+    expect(engine.queries.at(-1)).not.toContain("game_events__9c2d9999");
+    expect(engine.queries.at(-1)).toContain(`"__basin_marker" is NULL`);
+  });
+  it("reads backfilled rows older than T from the version after the cutover, once each, beside the overlap and never a marker", async () => {
+    const engine = sqliteBasin(
+      { format: 1, tables: { gameEvents: { namespace: "analytics", versions: [older, newer] } } },
+      () => new DatabaseSync(":memory:"),
+    );
+    const later = new Date("2026-11-01T15:00:00.000Z");
+    const past = new Date("2026-10-15T09:00:00.000Z");
+    const late = new Date("2026-11-01T11:30:00.000Z");
+    const backfilled = (playerId: string, at: Date) => ({ ...row(playerId, at), mode: null, __basin_backfill: true });
+    engine.land("game_events__a3f1aaaa", [row("p1", before), row("p2", after)]);
+    engine.land("game_events__9c2d9999", [
+      { ...row("p1", before), mode: null },
+      { ...row("", T), player_id: null, score: null, occurred_at: null, mode: null, __basin_marker: "m1" },
+      { ...row("p2", after), mode: null },
+      { ...row("p3", later), mode: null },
+      backfilled("b1", past),
+      backfilled("b2", late),
+    ]);
+    const b = createBasin({
+      tables: [gameEvents],
+      versions: { format: 1, tables: { gameEvents: { namespace: "analytics", versions: [older, newer] } } },
+      sql: engine.client,
+    });
+
+    const all = await b.db
+      .selectFrom("gameEvents")
+      .selectAll()
+      .where("occurredAt", ">=", new Date("2026-10-15T00:00:00.000Z"))
+      .where("occurredAt", "<", to)
+      .orderBy("playerId")
+      .execute();
+    expect(all.map((event) => event.playerId)).toEqual(["b1", "b2", "p1", "p2", "p3"]);
+    expect(all.every((event) => !("__basin_marker" in event) && !("__basin_backfill" in event))).toBe(true);
+
+    const pastDay = await b.db
+      .selectFrom("gameEvents")
+      .select("playerId")
+      .where("occurredAt", ">=", new Date("2026-10-15T00:00:00.000Z"))
+      .where("occurredAt", "<", new Date("2026-10-16T00:00:00.000Z"))
+      .execute();
+    expect(pastDay).toEqual([{ playerId: "b1" }]);
   });
 });

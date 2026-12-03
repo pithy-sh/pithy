@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { BasinError } from "../error";
 import { defineTable, type Table, type TableMaintenance } from "../table/define";
-import { GameEvent, gameEvents, interactions } from "../testing/exampleTables";
+import { GameEvent, gameEvents, Interaction, interactions } from "../testing/exampleTables";
 import { fakeAccount } from "../testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "../testing/probe";
 import type { VersionManifest } from "../versions/manifest";
@@ -19,7 +19,20 @@ const base = {
   now: () => new Date("2026-12-02T00:00:00.000Z"),
 };
 const V1 = GameEvent.omit({ mode: true });
-const gameEventsV1 = defineTable({ name: "gameEvents", namespace: "analytics", schema: V1, timeField: "occurredAt" });
+const gameEventsV1 = defineTable({
+  name: "gameEvents",
+  namespace: "analytics",
+  schema: V1,
+  timeField: "occurredAt",
+  stream: "fixed",
+});
+const gameEventsV2 = defineTable({
+  name: "gameEvents",
+  namespace: "analytics",
+  schema: GameEvent,
+  timeField: "occurredAt",
+  stream: "fixed",
+});
 
 function run(
   account: ReturnType<typeof fakeAccount>,
@@ -86,7 +99,7 @@ describe("sync", () => {
     const account = fakeAccount();
     const first = await run(account);
     account.land();
-    const second = await run(account, [gameEvents], first.versions);
+    const second = await run(account, [gameEventsV2], first.versions);
     const [v1, v2] = second.versions.tables.gameEvents?.versions ?? [];
     expect(second.versions.tables.gameEvents?.versions).toHaveLength(2);
     expect(v2?.tableName).not.toBe(v1?.tableName);
@@ -116,10 +129,10 @@ describe("sync", () => {
     const account = fakeAccount();
     const first = await run(account);
     account.land();
-    const kept = await run(account, [gameEvents], first.versions, { retire: false });
+    const kept = await run(account, [gameEventsV2], first.versions, { retire: false });
     expect(account.streams.size).toBe(2);
     expect(kept.versions.tables.gameEvents?.versions[0]?.streamId).not.toBeNull();
-    const later = await run(account, [gameEvents], kept.versions);
+    const later = await run(account, [gameEventsV2], kept.versions);
     expect(later.actions.map((action) => action.action)).toEqual(["retire-pipeline", "retire-sink", "retire-stream"]);
     expect(account.streams.size).toBe(1);
   });
@@ -136,12 +149,12 @@ describe("sync", () => {
       }
       return account.fetch(input, init);
     };
-    await expect(run(account, [gameEvents], first.versions, { fetch: flaky })).rejects.toMatchObject({
+    await expect(run(account, [gameEventsV2], first.versions, { fetch: flaky })).rejects.toMatchObject({
       kind: "network",
     });
     expect(account.pipelines.size).toBe(1);
     expect(account.sinks.size).toBe(2);
-    const resumed = await run(account, [gameEvents], first.versions);
+    const resumed = await run(account, [gameEventsV2], first.versions);
     expect(resumed.actions.map((action) => action.action)).toEqual([
       "mint-version",
       "retire-pipeline",
@@ -179,7 +192,7 @@ describe("sync", () => {
   it("drops a superseded version whose table never received a row, so no read names a table that is not there", async () => {
     const account = fakeAccount();
     const first = await run(account);
-    const second = await run(account, [gameEvents], first.versions);
+    const second = await run(account, [gameEventsV2], first.versions);
     expect(second.versions.tables.gameEvents?.versions).toHaveLength(1);
     expect(second.actions.map((action) => action.action)).toContain("drop-empty-version");
   });
@@ -188,7 +201,7 @@ describe("sync", () => {
     const account = fakeAccount();
     const first = await run(account);
     account.land();
-    const changed = await run(account, [gameEvents], first.versions, { retire: false });
+    const changed = await run(account, [gameEventsV2], first.versions, { retire: false });
     account.land();
     const before = account.writes().length;
     const reverted = await run(account, [gameEventsV1], changed.versions, { retire: false });
@@ -212,7 +225,7 @@ describe("sync", () => {
     const account = fakeAccount();
     const first = await run(account);
     account.land();
-    const changed = await run(account, [gameEvents], first.versions);
+    const changed = await run(account, [gameEventsV2], first.versions);
     account.land();
     const streams = account.streams.size;
     const error = await run(account, [gameEventsV1], changed.versions).catch((thrown: unknown) => thrown);
@@ -224,7 +237,7 @@ describe("sync", () => {
   it("mints a reverted schema afresh when its version was dropped for never receiving a row", async () => {
     const account = fakeAccount();
     const first = await run(account);
-    const changed = await run(account, [gameEvents], first.versions);
+    const changed = await run(account, [gameEventsV2], first.versions);
     account.land();
     const reverted = await run(account, [gameEventsV1], changed.versions);
     const tables = reverted.versions.tables.gameEvents?.versions.map((version) => version.tableName);
@@ -456,5 +469,275 @@ describe("maintenanceMatches", () => {
     ).toBe(true);
     expect(maintenanceMatches({ interval: "1h" }, desired)).toBe(false);
     expect(maintenanceMatches({ compaction: { state: "enabled", target_size_mb: "128" } }, desired)).toBe(false);
+  });
+});
+
+const StableV1 = GameEvent.omit({ mode: true });
+const stableV1 = defineTable({ name: "gameEvents", namespace: "analytics", schema: StableV1, timeField: "occurredAt" });
+const stableV2 = gameEvents;
+const interactionsOptions = {
+  name: "interactions",
+  namespace: "analytics",
+  schema: Interaction,
+  timeField: "occurredAt",
+  tenantField: "tenantId",
+} as const;
+
+/** A clock the cutover's waits advance, so a timeout runs in no time. */
+function clock() {
+  let at = Date.parse("2026-12-02T00:00:00.000Z");
+  return {
+    now: () => new Date(at),
+    sleep: async (ms: number) => {
+      at += ms;
+    },
+    elapsed: () => at - Date.parse("2026-12-02T00:00:00.000Z"),
+  };
+}
+
+function posted(account: ReturnType<typeof fakeAccount>, suffix: string) {
+  return account.requests
+    .filter((request) => request.method === "POST" && request.url.endsWith(suffix))
+    .map((request) => request.body as Record<string, unknown>);
+}
+
+describe("sync, for a stable-stream table", () => {
+  it("creates one schema-less stream, named without a hash, and a pipeline whose SQL it generates", async () => {
+    const account = fakeAccount();
+    const { versions, actions } = await run(account, [stableV1]);
+    const [v1] = versions.tables.gameEvents?.versions ?? [];
+    expect(v1).toMatchObject({
+      stream: "stable",
+      streamName: "shop_prod_analytics_game_events_stream",
+      cutoverAt: null,
+    });
+    expect(actions.map((action) => action.action)).toEqual([
+      "create-stream",
+      "create-sink",
+      "create-pipeline",
+      "mint-version",
+    ]);
+    const [stream] = posted(account, "/streams");
+    expect(stream).not.toHaveProperty("schema");
+    const [pipeline] = posted(account, "/pipelines");
+    expect(pipeline?.sql).toMatch(
+      /^INSERT INTO shop_prod_analytics_game_events__[0-9a-f]{8}_sink SELECT .* FROM shop_prod_analytics_game_events_stream WHERE /,
+    );
+    expect(pipeline?.sql).toContain("TRY_CAST(value->>'occurred_at' AS TIMESTAMP) AS occurred_at");
+    expect(posted(account, ".ingest.cloudflare.com")).toEqual([]);
+  });
+
+  it("keeps the stream id across a schema change, adding a pipeline and sink, and retires the old pair once the marker has landed in both", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [stableV1], undefined, time);
+    account.land();
+    account.pipelineCreatedAt = "2026-12-02T01:00:00.000Z";
+    const second = await run(account, [stableV2], first.versions, time);
+    const [v1, v2] = second.versions.tables.gameEvents?.versions ?? [];
+    expect(v2?.streamId).toBe(first.versions.tables.gameEvents?.versions[0]?.streamId);
+    expect(v2).toMatchObject({ stream: "stable", cutoverAt: "2026-12-02T01:00:00.000Z" });
+    expect(v1).toMatchObject({ streamId: null, sinkId: null, pipelineId: null });
+    expect(account.streams.size).toBe(1);
+    expect(account.sinks.size).toBe(1);
+    expect(account.pipelines.size).toBe(1);
+    expect(second.actions.map((action) => action.action)).toEqual([
+      "create-sink",
+      "create-pipeline",
+      "cutover",
+      "mint-version",
+      "retire-pipeline",
+      "retire-sink",
+    ]);
+    const [marker] = posted(account, ".ingest.cloudflare.com");
+    expect(marker).toEqual([{ value: { __basin_marker: expect.stringMatching(/^game_events__[0-9a-f]{8}:/) } }]);
+    const looked = account.requests
+      .filter((request) => request.url.includes("basin-sql"))
+      .map((request) => (request.body as { query: string }).query);
+    expect(looked.some((query) => query.includes(`"${v1?.tableName}"`))).toBe(true);
+    expect(looked.some((query) => query.includes(`"${v2?.tableName}"`))).toBe(true);
+  });
+
+  it("completes the cutover on a quiet table: the marker alone proves both pipelines", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [stableV1], undefined, time);
+    const second = await run(account, [stableV2], first.versions, time);
+    const [v1] = second.versions.tables.gameEvents?.versions ?? [];
+    expect(second.versions.tables.gameEvents?.versions).toHaveLength(2);
+    expect(account.tables.has(`analytics.${v1?.tableName}`)).toBe(true);
+    expect(time.elapsed()).toBe(0);
+  });
+
+  it("fails after the timeout when the marker never lands, naming the pipeline and its status, and keeps both pipelines", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [stableV1], undefined, time);
+    account.land();
+    const v2Table = (await run(fakeAccount(), [stableV2])).versions.tables.gameEvents?.versions[0]?.tableName;
+    account.stalled.add(`analytics.${v2Table}`);
+    const error = await run(account, [stableV2], first.versions, { ...time, cutoverTimeoutMs: 60_000 }).catch(
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(BasinError);
+    expect((error as BasinError).message).toMatch(
+      new RegExp(
+        `the cutover marker did not land in ${v2Table} within 60 seconds\\. Pipeline shop_prod_analytics_game_events__[0-9a-f]{8}_pipeline \\(running\\)\\. Both pipelines are kept running`,
+      ),
+    );
+    expect(time.elapsed()).toBe(60_000);
+    expect(account.pipelines.size).toBe(2);
+    expect(account.sinks.size).toBe(2);
+
+    account.stalled.clear();
+    const resumed = await run(account, [stableV2], first.versions, time);
+    expect(resumed.versions.tables.gameEvents?.versions).toHaveLength(2);
+    expect(account.pipelines.size).toBe(1);
+  });
+
+  it("keeps the old pipeline and sink with retire: false, after the cutover, and never retires the stream", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [stableV1], undefined, time);
+    const kept = await run(account, [stableV2], first.versions, { ...time, retire: false });
+    expect(account.pipelines.size).toBe(2);
+    expect(kept.actions.map((action) => action.action)).toContain("cutover");
+    const later = await run(account, [stableV2], kept.versions, time);
+    expect(later.actions.map((action) => action.action)).toEqual(["retire-pipeline", "retire-sink"]);
+    expect(account.streams.size).toBe(1);
+  });
+
+  it("refuses a version that adds a required field, naming it, before it creates anything", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [stableV1]);
+    const before = account.writes().length;
+    const stricter = defineTable({
+      name: "gameEvents",
+      namespace: "analytics",
+      schema: StableV1.extend({ region: z.string().describe("The region.") }),
+      timeField: "occurredAt",
+    });
+    await expect(run(account, [stricter], first.versions)).rejects.toThrow(
+      /gameEvents: this version adds the required field region\./,
+    );
+    expect(account.writes().length).toBe(before);
+  });
+
+  it("refuses a version that makes a field required, naming it", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [stableV2]);
+    const stricter = defineTable({
+      name: "gameEvents",
+      namespace: "analytics",
+      schema: GameEvent.extend({ mode: z.string().describe("The mode.") }),
+      timeField: "occurredAt",
+    });
+    await expect(run(account, [stricter], first.versions)).rejects.toThrow(/makes the field mode required/);
+  });
+
+  it("refuses a reverted schema, since reads split each version on its cutover", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [stableV1], undefined, time);
+    const changed = await run(account, [stableV2], first.versions, { ...time, retire: false });
+    await expect(run(account, [stableV1], changed.versions, time)).rejects.toThrow(
+      /matches an earlier version.*Change the schema to mint a new version/,
+    );
+  });
+
+  it("leaves an existing structured-stream version alone until its schema changes", async () => {
+    const account = fakeAccount();
+    const fixed = await run(account, [gameEventsV1]);
+    const again = await run(account, [stableV1], fixed.versions);
+    expect(again.actions).toEqual([]);
+    expect(again.versions).toEqual(fixed.versions);
+  });
+
+  it("moves an existing structured-stream table onto a stable stream at its next schema change", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const fixed = await run(account, [gameEventsV1], undefined, time);
+    account.land();
+    const moved = await run(account, [stableV2], fixed.versions, time);
+    const [v1, v2] = moved.versions.tables.gameEvents?.versions ?? [];
+    expect(v2).toMatchObject({
+      stream: "stable",
+      streamName: "shop_prod_analytics_game_events_stream",
+      cutoverAt: null,
+    });
+    expect(v2?.streamId).not.toBe(fixed.versions.tables.gameEvents?.versions[0]?.streamId);
+    expect(v1).toMatchObject({ streamId: null, pipelineId: null });
+    expect(moved.actions.map((action) => action.action)).toEqual([
+      "create-stream",
+      "create-sink",
+      "create-pipeline",
+      "cutover",
+      "mint-version",
+      "retire-pipeline",
+      "retire-sink",
+      "retire-stream",
+    ]);
+    const looked = account.requests
+      .filter((request) => request.url.includes("basin-sql"))
+      .map((request) => (request.body as { query: string }).query);
+    expect(looked).toHaveLength(1);
+    expect(looked[0]).toContain(`"${v2?.tableName}"`);
+  });
+
+  it("keeps today's stream per version with stream: fixed", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1]);
+    account.land();
+    const second = await run(account, [gameEventsV2], first.versions);
+    const [, v2] = second.versions.tables.gameEvents?.versions ?? [];
+    expect(v2?.stream).toBeUndefined();
+    expect(v2?.streamId).not.toBe(first.versions.tables.gameEvents?.versions[0]?.streamId);
+    expect(posted(account, ".ingest.cloudflare.com")).toEqual([]);
+  });
+
+  it("mints a version when a variant-only field is relaxed, regenerating the pipeline without that variant's guard", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const first = await run(account, [interactions], undefined, time);
+    account.land();
+    const relaxed = defineTable({
+      name: "interactions",
+      namespace: "analytics",
+      schema: z.discriminatedUnion("eventType", [
+        Interaction.options[0],
+        Interaction.options[1].extend({ element: z.string().nullable().describe("The element clicked.") }),
+        Interaction.options[2],
+      ]),
+      timeField: "occurredAt",
+      tenantField: "tenantId",
+    });
+    expect(relaxed.fields).toEqual(interactions.fields);
+    const second = await run(account, [relaxed], first.versions, time);
+    expect(second.actions.map((action) => action.action)).toContain("mint-version");
+    const [v1, v2] = second.versions.tables.interactions?.versions ?? [];
+    expect(v2?.tableName).not.toBe(v1?.tableName);
+    expect(v2?.variants?.required.click).not.toContain("element");
+    const sql = posted(account, "/pipelines").at(-1)?.sql;
+    expect(sql).toContain("(value->>'event_type' <> 'click' OR value->>'page' IS NOT NULL)");
+    expect(sql).not.toContain("value->>'element' IS NOT NULL");
+  });
+
+  it("leaves an existing structured-stream union version alone until its schema changes", async () => {
+    const account = fakeAccount();
+    const fixed = await run(account, [defineTable({ ...interactionsOptions, stream: "fixed" })]);
+    const again = await run(account, [interactions], fixed.versions);
+    expect(again.actions).toEqual([]);
+    expect(again.versions).toEqual(fixed.versions);
+  });
+
+  it("generates the union guards per variant and records them on the version", async () => {
+    const account = fakeAccount();
+    const { versions } = await run(account, [interactions]);
+    const [pipeline] = posted(account, "/pipelines");
+    expect(pipeline?.sql).toContain("value->>'event_type' IS NOT NULL");
+    expect(pipeline?.sql).toContain(
+      "(value->>'event_type' <> 'click' OR (value->>'element' IS NOT NULL AND value->>'page' IS NOT NULL))",
+    );
+    expect(versions.tables.interactions?.versions[0]?.variants?.required.click).toContain("element");
   });
 });

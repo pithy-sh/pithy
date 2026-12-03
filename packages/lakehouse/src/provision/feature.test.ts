@@ -3,6 +3,7 @@
 
 import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
+import { createCutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { defineTable } from "@pithy-sh/basin/src/table/define";
 import { pageViews, pageViewsDaily, sessions } from "@pithy-sh/basin/src/testing/exampleTables";
 import { fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
@@ -44,6 +45,7 @@ function harness() {
     },
     catalog: () => createCatalogClient({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: account.fetch }),
     pipelines: createPipelinesClient({ accountId: ACCOUNT, token: "operator", fetch: account.fetch }),
+    cutover: () => createCutoverProbe({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: account.fetch }),
     mintToken: async (name) => {
       tokens.set(name, `value-of-${name}`);
       return { id: `id-${name}`, value: `value-of-${name}` };

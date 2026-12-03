@@ -28,6 +28,8 @@ const v1 = z
 const v2 = v1.extend({ mode: z.string().nullable().describe("The mode.") }).describe("A game event.");
 const events = (schema: typeof v1) =>
   defineTable({ name: "gameEvents", namespace: "games", schema, timeField: "occurredAt" });
+const fixedEvents = (schema: typeof v1) =>
+  defineTable({ name: "gameEvents", namespace: "games", schema, timeField: "occurredAt", stream: "fixed" });
 
 describe("localVersions", () => {
   it("mints a derived table's version with no stream, sink or pipeline, named by its version hash", async () => {
@@ -81,16 +83,86 @@ describe("localVersions", () => {
   });
 
   it("moves a reverted schema's version to newest, listing its table once and keeping when it was minted", async () => {
-    const first = await localVersions([events(v1)], EMPTY_MANIFEST, options());
+    const first = await localVersions([fixedEvents(v1)], EMPTY_MANIFEST, options());
     const later = { ...options(async () => true), now: () => new Date("2026-12-02T00:00:00.000Z") };
-    const second = await localVersions([events(v2 as unknown as typeof v1)], first, later);
-    const reverted = await localVersions([events(v1)], second, later);
+    const second = await localVersions([fixedEvents(v2 as unknown as typeof v1)], first, later);
+    const reverted = await localVersions([fixedEvents(v1)], second, later);
     const [original] = first.tables.gameEvents?.versions ?? [];
     expect(reverted.tables.gameEvents?.versions.map((version) => version.tableName)).toEqual([
       second.tables.gameEvents?.versions[1]?.tableName,
       original?.tableName,
     ]);
     expect(reverted.tables.gameEvents?.versions[1]).toEqual(original);
+  });
+
+  it("keeps a stable-stream table's stream id across a schema change, recording no cutover time for its instant cutover", async () => {
+    const first = await localVersions([events(v1)], EMPTY_MANIFEST, options());
+    const second = await localVersions(
+      [events(v2 as unknown as typeof v1)],
+      first,
+      options(async () => true),
+    );
+    const [older, newer] = second.tables.gameEvents?.versions ?? [];
+    expect(newer?.streamId).toBe(first.tables.gameEvents?.versions[0]?.streamId);
+    expect(newer).toMatchObject({ stream: "stable", cutoverAt: null, streamName: "games_game_events_stream" });
+    expect(older).toMatchObject({ streamId: null, pipelineId: null });
+    expect(newer?.pipelineId).not.toBe(first.tables.gameEvents?.versions[0]?.pipelineId);
+  });
+
+  it("refuses, as sync does, a stable-stream version that adds a required field, and a reverted schema", async () => {
+    const first = await localVersions([events(v1)], EMPTY_MANIFEST, options());
+    const stricter = v1.extend({ region: z.string().describe("The region.") }).describe("A game event.");
+    await expect(localVersions([events(stricter as unknown as typeof v1)], first, options())).rejects.toThrow(
+      /adds the required field region/,
+    );
+    const second = await localVersions(
+      [events(v2 as unknown as typeof v1)],
+      first,
+      options(async () => true),
+    );
+    await expect(
+      localVersions(
+        [events(v1)],
+        second,
+        options(async () => true),
+      ),
+    ).rejects.toThrow(/matches an earlier version/);
+  });
+
+  it("keeps a structured stream for a version minted fixed, until its schema changes", async () => {
+    const fixed = await localVersions([fixedEvents(v1)], EMPTY_MANIFEST, options());
+    expect(await localVersions([events(v1)], fixed, options())).toEqual(fixed);
+    const moved = await localVersions(
+      [events(v2 as unknown as typeof v1)],
+      fixed,
+      options(async () => true),
+    );
+    expect(moved.tables.gameEvents?.versions[1]).toMatchObject({ stream: "stable" });
+  });
+
+  it("mints a version when a union's variant-only field is relaxed, and keeps a fixed union version until it changes", async () => {
+    const union = (element: z.ZodType, stream?: "fixed") =>
+      defineTable({
+        name: "events",
+        namespace: "games",
+        timeField: "occurredAt",
+        ...(stream === undefined ? {} : { stream }),
+        schema: z.discriminatedUnion("kind", [
+          z.object({ occurredAt: z.date().describe("When."), kind: z.literal("view").describe("A view.") }),
+          z.object({ occurredAt: z.date().describe("When."), kind: z.literal("click").describe("A click."), element }),
+        ]),
+      });
+    const strict = z.string().describe("The element.");
+    const first = await localVersions([union(strict)], EMPTY_MANIFEST, options());
+    const relaxed = await localVersions(
+      [union(z.string().nullable().describe("The element."))],
+      first,
+      options(async () => true),
+    );
+    expect(relaxed.tables.events?.versions).toHaveLength(2);
+    expect(relaxed.tables.events?.versions[1]?.variants?.required.click).not.toContain("element");
+    const fixed = await localVersions([union(strict, "fixed")], EMPTY_MANIFEST, options());
+    expect(await localVersions([union(strict)], fixed, options())).toEqual(fixed);
   });
 
   it("drops a superseded version whose table never received a row", async () => {
@@ -138,6 +210,7 @@ describe("liveStreams", () => {
       namespace: "analytics",
       tableName: version?.tableName,
       fields: version?.fields,
+      stable: { variants: undefined },
     });
     expect(streams.size).toBe(1);
   });

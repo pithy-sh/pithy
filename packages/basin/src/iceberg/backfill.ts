@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { BasinError } from "../error";
-import { INGEST_COLUMN } from "../table/naming";
+import { BACKFILL_COLUMN, INGEST_COLUMN, MARKER_COLUMN } from "../table/naming";
 import { type BackfillScope, epochDay, partitionDay } from "./filter";
 import { type IcebergTableMetadata, ingestDayField } from "./metadata";
 import { additions } from "./overwrite";
@@ -84,6 +84,11 @@ function readKeeps(held: Readonly<Record<string, unknown>>, given: Readonly<Reco
   return byOrder > 0 || (byOrder === 0 && compare(held[INGEST_COLUMN], given[INGEST_COLUMN]) > 0);
 }
 
+/** Whether a row is a stable-stream cutover's marker row, which no backfill ever replaces. */
+function isMarker(row: Readonly<Record<string, unknown>>): boolean {
+  return row[MARKER_COLUMN] !== null && row[MARKER_COLUMN] !== undefined;
+}
+
 /**
  * Stage one day of a backfill into a table a sink writes, partitioned `day(__ingest_ts)`: one snapshot that
  * adds the given rows with each one's `__ingest_ts` set to its own time, so it lands in that day's
@@ -95,6 +100,9 @@ function readKeeps(held: Readonly<Record<string, unknown>>, given: Readonly<Reco
  * the day; otherwise those copies stay and it is not written. Files of other days, the live sink's among them, are
  * never read. Without a key the rows are appended and nothing is read. Returns `undefined` when there is nothing to
  * write.
+ *
+ * On a stable-stream version, one carrying {@link MARKER_COLUMN}, every written row carries {@link BACKFILL_COLUMN}
+ * `true`, so a read takes it whatever its ingest time, and the cutover's marker row is never replaced.
  */
 export async function stageBackfill(options: BackfillStageOptions): Promise<StagedBackfill | undefined> {
   const { metadata, storage, scope } = options;
@@ -119,6 +127,15 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
       throw new BasinError("refused", `The table has no column ${column} to backfill by.`);
   }
 
+  // A stable-stream version carries the marker column, and beside it the column that says a backfill wrote a row.
+  const stable = schema.fields.some((field) => field.name === MARKER_COLUMN);
+  if (stable && !schema.fields.some((field) => field.name === BACKFILL_COLUMN)) {
+    throw new BasinError(
+      "refused",
+      `The table has ${MARKER_COLUMN} but no ${BACKFILL_COLUMN}, so a read past its cutover could not see backfilled rows. Sync the table to mint a version that has it.`,
+    );
+  }
+
   const given = options.records.map((record, index) => {
     const at = icebergValue(timeField?.type, record[scope.timeColumn], scope.timeColumn);
     if (!(at instanceof Date) || at.getTime() < scope.from.getTime() || at.getTime() >= scope.to.getTime()) {
@@ -127,7 +144,7 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
         `Row ${index} is outside the day ${scope.from.toISOString().slice(0, 10)} it is backfilled into. Nothing was written.`,
       );
     }
-    return icebergRecord(schema, record, at);
+    return icebergRecord(schema, stable ? { ...record, [BACKFILL_COLUMN]: true } : record, at);
   });
   if (given.length === 0) return undefined;
 
@@ -154,6 +171,7 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
       const held = new Map<string, Record<string, unknown>[]>();
       for (const { rows } of files) {
         for (const row of rows) {
+          if (isMarker(row)) continue;
           const id = keyOf(row, key);
           held.set(id, [...(held.get(id) ?? []), row]);
         }
@@ -164,7 +182,7 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
     }
     const keys = new Set(records.map((record) => keyOf(record, key)));
     for (const { entry, specId, rows } of files) {
-      const survivors = rows.filter((row) => !keys.has(keyOf(row, key)));
+      const survivors = rows.filter((row) => !keys.has(keyOf(row, key)) || isMarker(row));
       if (survivors.length === rows.length) continue;
       replacedRows += rows.length - survivors.length;
       victims.add(entry);

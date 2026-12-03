@@ -43,6 +43,14 @@ export interface FakeAccount extends FakeFetch {
   land(): void;
   /** Requests that changed something. */
   writes(): RecordedRequest[];
+  /** Every record sent to a stream's ingest endpoint, by stream id. */
+  readonly ingested: Map<string, unknown[]>;
+  /** Tables a marker row never lands in: their pipeline is silently failing. */
+  readonly stalled: Set<string>;
+  /** The creation time the next pipeline reports. */
+  pipelineCreatedAt: string;
+  /** The status every pipeline reports. */
+  pipelineStatus: string;
 }
 
 export function fakeAccount(): FakeAccount {
@@ -62,6 +70,10 @@ export function fakeAccount(): FakeAccount {
     namespaces: new Set(),
     maintenance: new Map(),
     catalogExpiry: false,
+    ingested: new Map(),
+    stalled: new Set(),
+    pipelineCreatedAt: "2026-12-02T00:35:55.697Z",
+    pipelineStatus: "running",
     land() {
       for (const sink of account.sinks.values()) account.tables.add(`${sink.namespace}.${sink.table}`);
     },
@@ -84,9 +96,13 @@ export function fakeAccount(): FakeAccount {
       method: "POST",
       url: `${API}/pipelines/v1/streams`,
       reply: (request) => {
-        const body = request.body as { name: string; schema: { fields: unknown[] } };
+        const body = request.body as { name: string; schema?: { fields: unknown[] } };
         const streamId = id();
-        const created = streamCreated(streamId, body.name, body.schema.fields);
+        const created = streamCreated(
+          streamId,
+          body.name,
+          body.schema?.fields ?? [{ name: "value", type: "json", required: true }],
+        );
         account.streams.set(streamId, { id: streamId, name: body.name, body: created });
         return { json: created };
       },
@@ -125,7 +141,11 @@ export function fakeAccount(): FakeAccount {
       reply: (request) => {
         const body = request.body as { name: string; sql: string };
         const pipelineId = id();
-        const created = pipelineCreated(pipelineId, body.name, body.sql);
+        const made = pipelineCreated(pipelineId, body.name, body.sql);
+        const created = {
+          ...made,
+          result: { ...made.result, created_at: account.pipelineCreatedAt, status: account.pipelineStatus },
+        };
         account.pipelines.set(pipelineId, { id: pipelineId, name: body.name, body: created });
         return { json: created };
       },
@@ -228,6 +248,57 @@ export function fakeAccount(): FakeAccount {
         const merged = { ...(account.maintenance.get(key) ?? {}), ...(request.body as Record<string, unknown>) };
         account.maintenance.set(key, merged);
         return { json: { result: { interval: "1h", ...merged }, success: true, errors: [], messages: [] } };
+      },
+    },
+    {
+      method: "POST",
+      url: /^https:\/\/[^/]+\.ingest\.cloudflare\.com$/,
+      reply: (request) => {
+        const streamId = /^https:\/\/([^.]+)\./.exec(request.url)?.[1] as string;
+        const records = request.body as unknown[];
+        account.ingested.set(streamId, [...(account.ingested.get(streamId) ?? []), ...records]);
+        return { json: { success: true, result: { committed: records.length } } };
+      },
+    },
+    {
+      method: "POST",
+      url: `https://api.sql.cloudflarestorage.com/api/v1/accounts/${ACCOUNT}/basin-sql/query/${BUCKET}`,
+      reply: (request) => {
+        const query = (request.body as { query: string }).query;
+        const match = /FROM "([^"]+)"\."([^"]+)" WHERE "__basin_marker" = '([^']+)'/.exec(query);
+        if (match === null)
+          return { status: 400, json: { success: false, errors: [{ code: 40004, message: "invalid query: fake" }] } };
+        const [, namespace, table, marker] = match as unknown as [string, string, string, string];
+        const key = `${namespace}.${table}`;
+        const sent = [...account.ingested.values()]
+          .flat()
+          .some((record) => (record as { value?: { __basin_marker?: string } }).value?.__basin_marker === marker);
+        const fed = [...account.sinks.values()].some((sink) => `${sink.namespace}.${sink.table}` === key);
+        const landed = sent && fed && !account.stalled.has(key);
+        if (landed) account.tables.add(key);
+        if (!account.tables.has(key))
+          return {
+            status: 404,
+            json: {
+              success: false,
+              result: null,
+              errors: [{ code: 40010, message: `iceberg table not found "${key}"` }],
+              messages: [],
+            },
+          };
+        return {
+          json: {
+            result: {
+              request_id: "fake",
+              schema: [{ name: "n", descriptor: { type: { name: "int64" }, nullable: false } }],
+              rows: [{ n: landed ? 1 : 0 }],
+              metrics: { r2_requests_count: 0, files_scanned: 0, bytes_scanned: 0, cache_hits: 0 },
+            },
+            success: true,
+            errors: [],
+            messages: [],
+          },
+        };
       },
     },
   );

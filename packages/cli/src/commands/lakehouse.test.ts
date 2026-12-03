@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
+import { createCutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { defineTable } from "@pithy-sh/basin/src/table/define";
 import { dailyPageRollup, manifest, pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing/exampleTables";
 import { type FakeAccount, fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
@@ -111,6 +112,8 @@ vi.mock("../project/kitResolve", async (importOriginal) => ({
         pipelines: createPipelinesClient({ accountId: ACCOUNT, token: "operator", fetch: state.account?.fetch }),
         catalog: () =>
           createCatalogClient({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: state.account?.fetch }),
+        cutover: () =>
+          createCutoverProbe({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: state.account?.fetch }),
       }),
     };
   },
@@ -263,6 +266,34 @@ describe("pithy lakehouse sync", () => {
     expect((JSON.parse(second.stdout) as typeof payload).lakehouses[0]?.actions).toEqual([]);
     expect(await readFile(join(dir, "lakehouse.lock.json"), "utf8")).toBe(lockBytes);
     expect(state.calls).toHaveLength(calls);
+  });
+
+  test("writes a stable-stream table's binding once: a later version leaves wrangler.jsonc unchanged", async () => {
+    const dir = await fixture();
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [telemetry] })])];
+    const first = await run("sync", { env: "prod", json: true, "keep-superseded": false }, dir);
+    expect(first.exitCode).toBeUndefined();
+    const wrangler = await readFile(join(dir, "wrangler.jsonc"), "utf8");
+    state.account?.land();
+
+    const wider = defineLakehouse({
+      name: "telemetry",
+      tables: [
+        defineTable({
+          name: "spans",
+          namespace: "telemetry",
+          schema: Span.extend({ route: z.string().nullable().describe("The route.") }),
+          timeField: "occurredAt",
+        }),
+      ],
+    });
+    state.workers = [worker("api", dir, [lakehouse({ lakehouses: [wider] })])];
+    const second = await run("sync", { env: "prod", json: true, "keep-superseded": false }, dir);
+    expect(second.exitCode).toBeUndefined();
+    const actions = (JSON.parse(second.stdout) as { lakehouses: { actions: { action: string }[] }[] }).lakehouses[0]
+      ?.actions;
+    expect(actions?.map((action) => action.action)).toContain("mint-version");
+    expect(await readFile(join(dir, "wrangler.jsonc"), "utf8")).toBe(wrangler);
   });
 
   test("a project composing no lakehouse is refused with the add command named", async () => {

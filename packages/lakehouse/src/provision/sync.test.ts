@@ -3,6 +3,7 @@
 
 import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
+import { createCutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { defineTable } from "@pithy-sh/basin/src/table/define";
 import { fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
@@ -74,6 +75,7 @@ function harness() {
     },
     catalog: () => createCatalogClient({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: account.fetch }),
     pipelines: createPipelinesClient({ accountId: ACCOUNT, token: "operator", fetch: account.fetch }),
+    cutover: () => createCutoverProbe({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch: account.fetch }),
     mintToken: async (name, permissions) => {
       minted.push(name);
       issued += 1;
@@ -159,6 +161,22 @@ describe("syncLakehouse", () => {
     expect(second.lock).toEqual(first.lock);
     expect(account.writes()).toHaveLength(writes);
     expect(minted).toHaveLength(1);
+  });
+
+  test("a schema change keeps a stable-stream table's stream, so the binding the report names does not change", async () => {
+    const { account, seams } = harness();
+    const first = await syncLakehouse({ ...base, definition: telemetry, seams });
+    account.land();
+    const changed = defineLakehouse({
+      name: "productTelemetry",
+      tables: [defineTable({ name: "spans", namespace: "telemetry", schema: SpanWithRoute, timeField: "occurredAt" })],
+    });
+    const second = await syncLakehouse({ ...base, lock: first.lock, definition: changed, seams });
+    expect(second.report.actions.map((action) => action.action)).toContain("cutover");
+    expect(second.report.tables[0]?.stream).toBe(first.report.tables[0]?.stream);
+    expect(second.report.tables[0]?.binding).toBe(first.report.tables[0]?.binding);
+    expect(second.report.tables[0]?.tableName).not.toBe(first.report.tables[0]?.tableName);
+    expect(account.streams.size).toBe(1);
   });
 
   test("a schema change mints a version, and retiring the old sink deletes the old sink's token", async () => {
@@ -528,5 +546,23 @@ describe("teardownLakehouse", () => {
 
     const again = await teardownLakehouse({ project: "shop", env: "prod", lakehouse: "productTelemetry", lock, seams });
     expect(again.report.deleted).toHaveLength(3);
+  });
+
+  test("deletes a stable stream two live versions share once, after both pipelines and sinks and their tokens", async () => {
+    const { account, seams, deletedTokens } = harness();
+    const first = await syncLakehouse({ ...base, definition: telemetry, seams });
+    const changed = defineLakehouse({
+      name: "productTelemetry",
+      tables: [defineTable({ name: "spans", namespace: "telemetry", schema: SpanWithRoute, timeField: "occurredAt" })],
+    });
+    const { lock } = await syncLakehouse({ ...base, lock: first.lock, definition: changed, seams, retire: false });
+    const sinks = [...account.sinks.values()].map((sink) => sink.name);
+    expect(sinks).toHaveLength(2);
+
+    const torn = await teardownLakehouse({ project: "shop", env: "prod", lakehouse: "productTelemetry", lock, seams });
+    expect(torn.report.deleted).toHaveLength(5);
+    expect(new Set(torn.report.deleted).size).toBe(5);
+    expect(account.streams.size + account.sinks.size + account.pipelines.size).toBe(0);
+    expect(deletedTokens).toEqual(expect.arrayContaining(sinks.map((sink) => sinkTokenName("shop", "prod", sink))));
   });
 });

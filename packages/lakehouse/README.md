@@ -69,7 +69,7 @@ app.post("/views", async (c) => {
 });
 ```
 
-`insert` validates every row against the table's Zod object first. One refused row refuses the batch with `lakehouse/invalid_row`, 400, and nothing is sent: a row the stream schema refuses is accepted at ingest and dropped later, silently, so this is the only place it can be caught. Valid rows go to the table's newest version through the Worker's stream binding, `LAKEHOUSE_ANALYTICS_PAGE_VIEWS`, which `pithy lakehouse sync` wrote into `wrangler.jsonc`. With no binding, they are posted over HTTP with the runtime token. A table whose Zod object changed after the last sync refuses every write with `lakehouse/not_synced`, and nothing is sent: its newest stream still takes the old schema, and Basin would drop the rows without refusing them. Sync, then deploy.
+`insert` validates every row against the table's Zod object first. One refused row refuses the batch with `lakehouse/invalid_row`, 400, and nothing is sent: a row the table's pipeline cannot read is accepted at ingest and later dropped, or stored with the bad value as `NULL`, silently, so this is the only place it can be caught. Valid rows go to the table's newest version through the Worker's stream binding, `LAKEHOUSE_ANALYTICS_PAGE_VIEWS`, which `pithy lakehouse sync` wrote into `wrangler.jsonc`. With no binding, they are posted over HTTP with the runtime token. A table whose Zod object changed after the last sync refuses every write with `lakehouse/not_synced`, and nothing is sent: its newest version still takes the old schema, and Basin would drop or null what does not fit without refusing it. Sync, then deploy.
 
 Accepted is not queryable. A row is visible to queries about two minutes after `insert` returns. `late` and `early` name the rows whose time sits far from now: they are stored, and reached only by a query on `ingestTs` or one with no time bound.
 
@@ -109,11 +109,13 @@ A query Basin would refuse is refused before it is sent, and a table with a `ten
 
 ## The versioning model
 
-A Basin stream's schema cannot change, and a sink cannot write to a table it did not create. So the Zod object's hash names the physical table: `page_views__3f1c2a9d`. Change the object and sync, and the table gets a new version: a new stream, sink, pipeline and Iceberg table. The superseded version's write path is retired; its table stays.
+A sink cannot write to a table it did not create, and a pipeline's schema is fixed. So the Zod object's hash names the physical table: `page_views__3f1c2a9d`. Change the object and sync, and the table gets a new version: a new sink, pipeline and Iceberg table. The superseded version's sink and pipeline are retired once the cutover is proven; its table stays.
+
+By default each table keeps one stream for life, so its stream binding never changes. `pithy lakehouse sync` writes the binding into `wrangler.jsonc` once, and a later version leaves the file as it was. A Worker still on the earlier shape keeps writing through the same binding, and its rows keep landing, so a schema change does not wait on a writer redeploy. A version that adds a required field, makes one required, or changes the type of one that stays required, is refused, naming the field: add it `.nullable()`, since rows from Workers on the earlier shape keep arriving. Sync until the cutover is done, then deploy the Workers that write the new shape. `@pithy-sh/basin`'s README has the cutover, the `{ value }` wire format and what the account's limits allow.
 
 Reads union every version, each projected to the current shape. A column an older version lacks reads as `NULL` there, and a predicate is applied inside every version's branch, so each one prunes. Nothing is backfilled, nothing is lost, and there is no downtime. The lockfile records every version per environment, so the Worker knows the union with no lookup: commit it, and redeploy after each sync that changes it.
 
-A Worker writes to the stream its binding names until it is redeployed. After a schema change, `pithy lakehouse sync --keep-superseded`, deploy, then `pithy lakehouse sync` again, and no row is sent to a stream already deleted. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the rest of the command.
+A table declared with `stream: "fixed"` gets a stream per version instead, and a table synced before stable streams keeps its stream until its schema next changes, which moves it onto a stable one. Either way the binding moves to the new stream, and a Worker writes to the old one until it is redeployed: `pithy lakehouse sync --keep-superseded`, deploy, then `pithy lakehouse sync` again, and no row is sent to a stream already deleted. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the rest of the command.
 
 ## Local development
 

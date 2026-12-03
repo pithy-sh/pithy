@@ -90,6 +90,19 @@ const SyncBody = z
                     fields: z.array(StreamFieldBody.describe("One column.")).describe("Its stream fields."),
                     derived: z.boolean().describe("Whether only materialize() writes it."),
                     timeColumn: z.string().min(1).describe("The column reads are bounded on."),
+                    stream: z
+                      .enum(["stable", "fixed"])
+                      .optional()
+                      .describe("How a new version's rows reach it. Absent is fixed."),
+                    variants: z
+                      .object({
+                        column: z.string().min(1).describe("The discriminator column."),
+                        required: z
+                          .record(z.string(), z.array(z.string()).describe("The columns that variant requires."))
+                          .describe("Each variant's required columns, by discriminator value."),
+                      })
+                      .optional()
+                      .describe("A union table's variants, as its pipeline guards them."),
                   })
                   .describe("One table's spec."),
               )
@@ -154,10 +167,22 @@ const DeleteRowsBody = z
 
 /**
  * A table spec as the emulator's sync reads it. The emulator reads a table's name, namespace, table name, fields,
- * whether it is derived and its time column, never its Zod object, which does not cross the wire.
+ * whether it is derived, its time column, its stream mode and its variants' required columns, never its Zod object,
+ * which does not cross the wire.
  */
 function syncedTable(spec: TableSpec): Table {
-  return spec as unknown as Table;
+  const { variants, ...rest } = spec;
+  return {
+    ...rest,
+    stream: spec.stream ?? "fixed",
+    discriminator:
+      variants === undefined
+        ? undefined
+        : {
+            column: variants.column,
+            variants: Object.entries(variants.required).map(([value, required]) => ({ value, required })),
+          },
+  } as unknown as Table;
 }
 
 class TooLarge extends Error {}

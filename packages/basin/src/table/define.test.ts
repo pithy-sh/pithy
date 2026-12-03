@@ -32,6 +32,92 @@ const Event = z.discriminatedUnion("eventType", [
   z.object({ ...Base, eventType: z.literal("file_download"), file: z.string(), bytes: z.int() }),
 ]);
 
+describe("defineTable stream", () => {
+  it("gives a stream table a stable stream by default, and keeps fixed when asked", () => {
+    const stable = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: PageView,
+      timeField: "occurredAt",
+    });
+    expect(stable.stream).toBe("stable");
+    const fixed = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: PageView,
+      timeField: "occurredAt",
+      stream: "fixed",
+    });
+    expect(fixed.stream).toBe("fixed");
+  });
+
+  it("records each variant's required columns, discriminator included", () => {
+    const table = defineTable({ name: "events", namespace: "analytics", schema: Event, timeField: "occurredAt" });
+    expect(table.discriminator?.variants.map((variant) => [variant.value, variant.required])).toEqual([
+      ["pageView", ["event_type", "occurred_at", "page", "page_type", "session_id", "tenant_id"]],
+      ["click", ["element", "event_type", "occurred_at", "page", "session_id", "tenant_id"]],
+      ["file_download", ["bytes", "event_type", "file", "occurred_at", "session_id", "tenant_id"]],
+    ]);
+  });
+
+  it("refuses, on a stable stream, a type the probe did not prove, naming the type and the fixed opt-out", () => {
+    const Tagged = z.object({ tags: z.array(z.string()), occurredAt: z.date() });
+    expect(() =>
+      defineTable({ name: "tagged", namespace: "analytics", schema: Tagged, timeField: "occurredAt" }),
+    ).toThrow(
+      'tagged.tags is a list of string, which a stable stream cannot carry. Declare the table with stream: "fixed" to give each version a typed stream of its own.',
+    );
+    const Nested = z.object({ ctx: z.object({ seenAt: z.array(z.date()) }), occurredAt: z.date() });
+    expect(() =>
+      defineTable({ name: "nested", namespace: "analytics", schema: Nested, timeField: "occurredAt" }),
+    ).toThrow(/nested\.ctx is a list of timestamp \(at seen_at\)/);
+    expect(
+      defineTable({ name: "tagged", namespace: "analytics", schema: Tagged, timeField: "occurredAt", stream: "fixed" })
+        .stream,
+    ).toBe("fixed");
+  });
+
+  it("carries numbers, booleans, timestamps, json and lists of numbers on a stable stream", () => {
+    const Wide = z.object({
+      count: z.int32(),
+      total: z.int(),
+      ratio: z.float32(),
+      score: z.number(),
+      ok: z.boolean(),
+      occurredAt: z.date(),
+      seen: z.date().nullable(),
+      raw: z.json(),
+      sizes: z.array(z.int()),
+      geo: z.object({ city: z.string(), lat: z.number() }),
+    });
+    expect(defineTable({ name: "wide", namespace: "analytics", schema: Wide, timeField: "occurredAt" }).stream).toBe(
+      "stable",
+    );
+  });
+
+  it("refuses an unknown stream mode, and a stream mode on a derived table", () => {
+    expect(() =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        stream: "shared" as "fixed",
+      }),
+    ).toThrow(/stream is "stable" or "fixed"/);
+    expect(() =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        derived: true,
+        stream: "stable",
+      }),
+    ).toThrow(/a derived table has no stream, so it takes no stream option/);
+  });
+});
+
 describe("defineTable", () => {
   it("maps an object to its stream schema, with the defaults for lateness and skew", () => {
     const table = defineTable({

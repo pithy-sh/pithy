@@ -105,7 +105,7 @@ beforeAll(async () => {
   const versions = await emulator.sync([events]);
   table = `analytics.${versions.tables.events?.versions[0]?.tableName}`;
   guarded = { [table]: { tenantColumn: "tenant_id", timeColumn: "occurred_at" } };
-  await emulator.stream("events").send(seeded);
+  await emulator.stream("events").send(seeded.map((value) => ({ value })));
 });
 
 afterAll(async () => {

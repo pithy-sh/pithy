@@ -3,7 +3,7 @@
 
 import { BasinError } from "../error";
 import type { SqlClient, SqlResult } from "../sql/client";
-import { INGEST_COLUMN } from "../table/naming";
+import { BACKFILL_COLUMN, INGEST_COLUMN, MARKER_COLUMN } from "../table/naming";
 import type { VersionManifest } from "../versions/manifest";
 
 /** The part of a SQLite connection the stand-in uses, such as `node:sqlite`'s `DatabaseSync`. */
@@ -91,7 +91,7 @@ function stored(value: unknown): unknown {
 
 /**
  * A Basin SQL stand-in on SQLite: each namespace an attached database, each version a table holding its
- * fields and `__ingest_ts`. It answers a missing table as Basin does, with a `not_found` naming it.
+ * fields and `__ingest_ts`, and the marker and backfill columns on a stable-stream version. It answers a missing table as Basin does, with a `not_found` naming it.
  */
 export function sqliteBasin(manifest: VersionManifest, open: () => SqliteDatabase): SqliteBasin {
   const db = open();
@@ -100,7 +100,11 @@ export function sqliteBasin(manifest: VersionManifest, open: () => SqliteDatabas
   const tables = new Map<string, { namespace: string; columns: string[] }>();
   for (const entry of Object.values(manifest.tables)) {
     for (const version of entry.versions) {
-      const columns = [...version.fields.map((field) => field.name), INGEST_COLUMN];
+      const columns = [
+        ...version.fields.map((field) => field.name),
+        INGEST_COLUMN,
+        ...(version.stream === "stable" ? [MARKER_COLUMN, BACKFILL_COLUMN] : []),
+      ];
       db.exec(`create table ${quote(entry.namespace)}.${quote(version.tableName)} (${columns.map(quote).join(", ")})`);
       tables.set(version.tableName, { namespace: entry.namespace, columns });
     }

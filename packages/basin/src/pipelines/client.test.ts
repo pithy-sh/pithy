@@ -46,6 +46,21 @@ describe("createPipelinesClient", () => {
     });
   });
 
+  it("creates a schema-less stream when given no fields: one json column its rows arrive in as { value }", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: `${BASE}/streams`,
+      reply: { json: streamCreated("3fe3", "app_events_stream", [{ name: "value", type: "json", required: true }]) },
+    });
+    await client(fake).createStream("app_events_stream");
+    expect(fake.requests[0]?.body).toEqual({
+      name: "app_events_stream",
+      format: { type: "json" },
+      http: { enabled: true, authentication: true },
+      worker_binding: { enabled: true },
+    });
+  });
+
   it("creates a basin_catalog sink with no partition spec, no partitioning and no sort order", async () => {
     const fake = fakeFetch({
       method: "POST",
@@ -105,6 +120,23 @@ describe("createPipelinesClient", () => {
     const pipeline = await client(fake).createPipeline("app_events_pipeline", "app_events_stream", "app_events_sink");
     expect(pipeline.status).toBe("running");
     expect(fake.requests[0]?.body).toEqual({ name: "app_events_pipeline", sql });
+  });
+
+  it("creates a pipeline from the SQL it is given, and reads its creation time", async () => {
+    const sql = "INSERT INTO app_events_sink SELECT value->>'id' AS id FROM app_events_stream";
+    const fake = fakeFetch({
+      method: "POST",
+      url: `${BASE}/pipelines`,
+      reply: { json: pipelineCreated("da21", "app_events_pipeline", sql) },
+    });
+    const pipeline = await client(fake).createPipeline(
+      "app_events_pipeline",
+      "app_events_stream",
+      "app_events_sink",
+      sql,
+    );
+    expect(fake.requests[0]?.body).toEqual({ name: "app_events_pipeline", sql });
+    expect(pipeline.created_at).toBe("2026-12-02T00:35:55.697Z");
   });
 
   it("refuses a name Pipelines SQL cannot carry unquoted", () => {
