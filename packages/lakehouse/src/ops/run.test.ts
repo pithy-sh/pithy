@@ -173,7 +173,7 @@ describe("runDelete", () => {
     );
     expect(erased.snapshotExpiration).toEqual({ maxSnapshotAge: "7d", minSnapshotsToKeep: 1 });
     expect(erased.bytes).toBe(
-      "The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them.",
+      "The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them.",
     );
 
     const keeping = defineLakehouse({

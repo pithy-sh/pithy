@@ -75,16 +75,17 @@ describe("tablesKeepingSnapshots", () => {
 describe("deletedBytesSentence", () => {
   test("names the age, in words, when the table expires snapshots", () => {
     expect(deletedBytesSentence(DEFAULT_SNAPSHOT_EXPIRATION)).toBe(
-      "The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them.",
+      "The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them.",
     );
     expect(deletedBytesSentence({ maxSnapshotAge: "1d", minSnapshotsToKeep: 1 })).toMatch(/within about 1 day,/);
     expect(deletedBytesSentence({ maxSnapshotAge: "12h", minSnapshotsToKeep: 1 })).toMatch(/within about 12 hours,/);
     expect(deletedBytesSentence({ maxSnapshotAge: "1m", minSnapshotsToKeep: 1 })).toMatch(/within about 1 minute,/);
+    expect(deletedBytesSentence({ maxSnapshotAge: "90s", minSnapshotsToKeep: 1 })).toMatch(/within about 90 seconds,/);
   });
 
   test("says the newest snapshots stay, whatever their age, when a table keeps more than one", () => {
     expect(deletedBytesSentence({ maxSnapshotAge: "7d", minSnapshotsToKeep: 5 })).toBe(
-      "The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them, except that the newest 5 snapshots are kept whatever their age, so a table that commits rarely keeps the bytes longer.",
+      "The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them, except that the newest 5 snapshots are kept whatever their age, so a table that commits rarely keeps the bytes longer.",
     );
   });
 

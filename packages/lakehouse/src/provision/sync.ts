@@ -159,10 +159,11 @@ export function featureLakehouseNames(
 }
 
 /**
- * How long a sink is retried while the token minted for it propagates: Basin checks a new sink's token against the
- * catalog, and for some seconds after the mint the catalog answers 403 for a token Cloudflare already verifies.
+ * How long a call carrying a freshly minted token is retried while the token propagates: for some seconds after the
+ * mint, Basin refuses a token Cloudflare already verifies. A sink's catalog check answers 403, and storing the
+ * catalog's maintenance credential answers 30004.
  */
-export const SINK_TOKEN_RETRY = { attempts: 13, intervalMs: 5_000 } as const;
+export const TOKEN_PROPAGATION_RETRY = { attempts: 13, intervalMs: 5_000 } as const;
 
 /** Basin refusing a sink because the catalog check behind it got a 403 for the sink's token. */
 function catalogRefusedSinkToken(error: unknown): boolean {
@@ -173,15 +174,36 @@ function catalogRefusedSinkToken(error: unknown): boolean {
   );
 }
 
+/** Basin refusing a maintenance credential it cannot validate yet: `400`, code `30004`. */
+function catalogRefusedCredential(error: unknown): boolean {
+  return isBasinError(error) && error.status === 400 && error.code === 30004;
+}
+
+/** Run `work`, retrying for {@link TOKEN_PROPAGATION_RETRY} while `refused` says its fresh token has not propagated. */
+async function oncePropagated<T>(
+  work: () => Promise<T>,
+  refused: (error: unknown) => boolean,
+  wait: (ms: number) => Promise<void>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await work();
+    } catch (error) {
+      if (attempt >= TOKEN_PROPAGATION_RETRY.attempts || !refused(error)) throw error;
+      await wait(TOKEN_PROPAGATION_RETRY.intervalMs);
+    }
+  }
+}
+
 const timer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * Basin Pipelines with two changes: each sink is created with a token of its own, minted for it and held only by the
  * sink, and a deleted sink deletes that token. A sink Basin refuses while its fresh token propagates is retried for
- * {@link SINK_TOKEN_RETRY} with the same token. The operator's credential is never handed to a sink: a session expires,
- * and a sink keeps the token it was made with. A sink's token is named for the sink, so a sink this run has not listed
- * is looked up by id before it is deleted: a sync that only retires, as the one after `--keep-superseded` does, lists
- * nothing else.
+ * {@link TOKEN_PROPAGATION_RETRY} with the same token. The operator's credential is never handed to a sink: a session
+ * expires, and a sink keeps the token it was made with. A sink's token is named for the sink, so a sink this run has
+ * not listed is looked up by id before it is deleted: a sync that only retires, as the one after `--keep-superseded`
+ * does, lists nothing else.
  */
 function sinkTokens(
   pipelines: PipelinesClient,
@@ -199,16 +221,13 @@ function sinkTokens(
     listSinks: async () => [...remember(await pipelines.listSinks())],
     createSink: async (sink) => {
       const catalogToken = (await mint(sink.name)).value;
-      for (let attempt = 1; ; attempt += 1) {
-        try {
-          const created = await pipelines.createSink({ ...sink, catalogToken });
-          remember([created]);
-          return created;
-        } catch (error) {
-          if (attempt >= SINK_TOKEN_RETRY.attempts || !catalogRefusedSinkToken(error)) throw error;
-          await wait(SINK_TOKEN_RETRY.intervalMs);
-        }
-      }
+      const created = await oncePropagated(
+        () => pipelines.createSink({ ...sink, catalogToken }),
+        catalogRefusedSinkToken,
+        wait,
+      );
+      remember([created]);
+      return created;
     },
     deleteSink: async (id) => {
       if (!names.has(id)) remember(await pipelines.listSinks());
@@ -285,7 +304,8 @@ function samePermissions(a: readonly string[], b: readonly string[]): boolean {
  * credential, the account holds a token of the name, and both match the record, nothing is minted. Otherwise the token
  * is deleted and minted afresh, so a failed store leaves a token the record does not name, and the next run replaces
  * it; a writer set that resolves to other groups since the mint, whether a key or its groups changed, gets a token with
- * the new groups, since a roll keeps the old ones.
+ * the new groups, since a roll keeps the old ones. A store Basin refuses while the fresh token propagates is retried
+ * for {@link TOKEN_PROPAGATION_RETRY}.
  */
 async function ensureMaintenanceToken(
   seams: LakehouseSyncSeams,
@@ -306,7 +326,7 @@ async function ensureMaintenanceToken(
   }
   if (held !== null) await seams.deleteToken(name);
   const minted = await seams.mintToken(name, LAKEHOUSE_WRITER_PERMISSIONS);
-  await catalog.storeCredential(minted.value);
+  await oncePropagated(() => catalog.storeCredential(minted.value), catalogRefusedCredential, seams.wait ?? timer);
   return { tokenId: minted.id, permissions: groups };
 }
 

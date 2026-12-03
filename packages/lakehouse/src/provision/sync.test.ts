@@ -26,9 +26,9 @@ import {
   lakehouseBucket,
   lakehousePrefix,
   maintenanceTokenName,
-  SINK_TOKEN_RETRY,
   sinkTokenName,
   syncLakehouse,
+  TOKEN_PROPAGATION_RETRY,
   teardownLakehouse,
 } from "./sync";
 
@@ -251,7 +251,7 @@ describe("syncLakehouse", () => {
     expect(minted).toHaveLength(2);
     expect(tokensSeen).toHaveLength(3);
     expect(new Set(tokensSeen).size).toBe(1);
-    expect(waits).toEqual([SINK_TOKEN_RETRY.intervalMs, SINK_TOKEN_RETRY.intervalMs]);
+    expect(waits).toEqual([TOKEN_PROPAGATION_RETRY.intervalMs, TOKEN_PROPAGATION_RETRY.intervalMs]);
   });
 
   test("a sink still refused once its token has had time to propagate fails the sync as an upstream failure", async () => {
@@ -276,8 +276,8 @@ describe("syncLakehouse", () => {
     }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(PithyError);
     expect((failure as PithyError).payload.code).toBe("core/upstream_failed");
-    expect(attempts).toBe(SINK_TOKEN_RETRY.attempts);
-    expect(waits).toHaveLength(SINK_TOKEN_RETRY.attempts - 1);
+    expect(attempts).toBe(TOKEN_PROPAGATION_RETRY.attempts);
+    expect(waits).toHaveLength(TOKEN_PROPAGATION_RETRY.attempts - 1);
   });
 
   test("any other sink refusal is not retried", async () => {
@@ -330,6 +330,72 @@ describe("syncLakehouse", () => {
     }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(PithyError);
     expect(attempts).toBe(1);
+  });
+
+  /**
+   * The harness's account, with `POST /r2-catalog/{bucket}/credential` answering `status` and `code` the first
+   * `refusals` times, as Cloudflare answers a token minted seconds before. Records the token each store sent.
+   */
+  function refusingCredential(refusals: number, status = 400, code = 30004) {
+    const { account, seams, minted } = harness();
+    const sent: string[] = [];
+    let left = refusals;
+    const fetch = async (url: string, init?: RequestInit): Promise<Response> => {
+      if (init?.method === "POST" && url.endsWith("/credential")) {
+        sent.push((JSON.parse(String(init.body)) as { token: string }).token);
+        if (left > 0) {
+          left -= 1;
+          const message = `The provided credential for warehouse=${ACCOUNT}_${BUCKET} is not valid`;
+          return Response.json({ success: false, errors: [{ code, message }], messages: [], result: null }, { status });
+        }
+      }
+      return account.fetch(url, init);
+    };
+    const catalog = () => createCatalogClient({ accountId: ACCOUNT, bucket: BUCKET, token: "operator", fetch });
+    return { seams: { ...seams, catalog }, minted, sent };
+  }
+
+  test("a maintenance credential refused while its fresh token propagates is stored once it has", async () => {
+    const { seams, minted, sent } = refusingCredential(2);
+    const waits: number[] = [];
+    const { lock } = await syncLakehouse({
+      ...base,
+      definition: telemetry,
+      seams: { ...seams, wait: async (ms) => void waits.push(ms) },
+    });
+    const name = maintenanceTokenName("shop", "prod", "productTelemetry");
+    expect(minted.filter((token) => token === name)).toHaveLength(1);
+    expect(sent).toHaveLength(3);
+    expect(new Set(sent).size).toBe(1);
+    expect(waits.slice(0, 2)).toEqual([TOKEN_PROPAGATION_RETRY.intervalMs, TOKEN_PROPAGATION_RETRY.intervalMs]);
+    expect(lockEntry(lock, "prod", "productTelemetry")?.maintenance).toBeDefined();
+  });
+
+  test("a maintenance credential still refused once its token has had time to propagate fails the sync", async () => {
+    const { seams, sent } = refusingCredential(Number.POSITIVE_INFINITY);
+    const waits: number[] = [];
+    const failure = await syncLakehouse({
+      ...base,
+      definition: telemetry,
+      seams: { ...seams, wait: async (ms) => void waits.push(ms) },
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PithyError);
+    expect((failure as PithyError).payload.code).toBe("core/upstream_failed");
+    expect(sent).toHaveLength(TOKEN_PROPAGATION_RETRY.attempts);
+    expect(waits).toHaveLength(TOKEN_PROPAGATION_RETRY.attempts - 1);
+  });
+
+  test("any other credential refusal is not retried", async () => {
+    const { seams, sent } = refusingCredential(1, 400, 10000);
+    const waits: number[] = [];
+    const failure = await syncLakehouse({
+      ...base,
+      definition: telemetry,
+      seams: { ...seams, wait: async (ms) => void waits.push(ms) },
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PithyError);
+    expect(sent).toHaveLength(1);
+    expect(waits).toEqual([]);
   });
 
   test("every catalog stores a maintenance token, which snapshot expiration runs with", async () => {

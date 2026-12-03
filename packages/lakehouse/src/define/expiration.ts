@@ -54,11 +54,17 @@ export function tablesKeepingSnapshots<T extends Pick<Table, "maintenance">>(tab
   return tables.filter((table) => snapshotExpirationOf(table) === null);
 }
 
-const UNITS = { m: "minute", h: "hour", d: "day" } as const;
+/**
+ * How often Basin Catalog schedules a table's maintenance, as the table's maintenance config reports it in `interval`.
+ * Basin sets it; the API takes no value for it. A run can start well after the table becomes eligible.
+ */
+export const BASIN_MAINTENANCE_INTERVAL = "1h";
+
+const UNITS = { s: "second", m: "minute", h: "hour", d: "day" } as const;
 
 /** An age such as `7d`, in words: `7 days`. */
 function ageInWords(age: string): string {
-  const match = /^(\d+)([mhd])$/.exec(age);
+  const match = /^(\d+)([smhd])$/.exec(age);
   if (match === null) return age;
   const count = Number(match[1]);
   const unit = UNITS[match[2] as keyof typeof UNITS];
@@ -81,7 +87,7 @@ export function deletedBytesSentence(expiration: SnapshotExpiration | null | und
   if (expiration === null) {
     return "The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.";
   }
-  const leave = `The bytes leave R2 within about ${ageInWords(expiration.maxSnapshotAge)}, once catalog maintenance expires the snapshots that still hold them`;
+  const leave = `The bytes leave R2 within about ${ageInWords(expiration.maxSnapshotAge)}, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a ${ageInWords(BASIN_MAINTENANCE_INTERVAL)} schedule and can start later, to expire the snapshots that still hold them`;
   if (expiration.minSnapshotsToKeep <= 1) return `${leave}.`;
   return `${leave}, except that the newest ${expiration.minSnapshotsToKeep} snapshots are kept whatever their age, so a table that commits rarely keeps the bytes longer.`;
 }

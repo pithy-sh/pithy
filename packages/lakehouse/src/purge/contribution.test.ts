@@ -234,7 +234,7 @@ describe("the run-log step", () => {
       queryRuns: DEFAULT_SNAPSHOT_EXPIRATION,
     });
     expect(runsPurgeSummary(analytics, weekly)).toBe(
-      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes leave R2 within about 7 days, once catalog maintenance expires the snapshots that still hold them.",
+      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them.",
     );
     const monthly = recorded(EMPTY_LOCKFILE, "prod", { queryRuns: { maxSnapshotAge: "30d", minSnapshotsToKeep: 1 } });
     expect(runsPurgeSummary(analytics, monthly)).toMatch(/The bytes leave R2 within about 30 days,/);
