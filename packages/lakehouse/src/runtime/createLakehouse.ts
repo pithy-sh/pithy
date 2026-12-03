@@ -24,6 +24,10 @@ export interface LakehouseTable<DB, N extends keyof DB & string, Input> {
   /**
    * Validate rows against the table's Zod object, then send them to its newest version: through the Worker's stream
    * binding when it has one, over HTTP with the runtime token otherwise. One refused row refuses the batch.
+   *
+   * Over HTTP, a batch larger than one request carries goes as several, and can partly land. When one of them fails,
+   * `partialInsertOf(error)` from `@pithy-sh/lakehouse/src/error/wrap` names the rows committed, the rows whose
+   * outcome is unknown and the rows never sent: insert the rows not sent again.
    */
   insert(rows: readonly Input[]): Promise<InsertResult<Input>>;
   /** `selectFrom` this table: every version unioned, every guard installed. Run it with `.execute()`. */

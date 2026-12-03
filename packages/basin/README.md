@@ -111,6 +111,27 @@ export default {
 
 Outside a Worker, pass `ingest: { token }` with a Basin Pipelines Send token instead, and `insert()` posts to the stream's HTTP endpoint.
 
+### A batch over one request
+
+A binding sends a batch in one call. Over HTTP, a batch larger than one request carries, `MAX_INGEST_BYTES` (4 MB, under Basin's 5 MB limit), goes as several requests in order, and Basin cannot make them atomic: a failure part-way through leaves the batch partly landed. The `BasinError` then carries `partial`, three sets of your own rows in input order, which together are the whole batch:
+
+- `committed`: in the requests Basin accepted. Stored: never send them again.
+- `unknown`: in the request that got no answer, such as a timeout, a lost reply, any 5xx or gateway page, or a reply that could not be read. They may or may not have landed, since a gateway can answer for a request that landed behind it.
+- `notSent`: in the request Basin refused with a 4xx, and in every one after it. Nothing of them was stored.
+
+Insert `notSent` again and each row lands once. Send `unknown` again only into a table with a `dedupe` or `latestWins` key, which reads a second copy as one, as in [example E](#e-a-retried-insert-counted-once). `retryable` is false on such an error, since sending the whole batch again writes the committed rows twice. A batch that fits one request throws that request's own error, with no `partial`.
+
+```ts
+import { BasinError } from "@pithy-sh/basin/src/error";
+
+try {
+  await basin.insert("pageViews", rows);
+} catch (error) {
+  if (!(error instanceof BasinError) || error.partial === undefined) throw error;
+  await basin.insert("pageViews", error.partial.notSent as typeof rows);
+}
+```
+
 ## The table model
 
 One Zod object is the table: the stream schema, the Iceberg table the sink creates, the insert validation and the Kysely types all come from it. Fields are camelCase and columns snake_case, with no flag. `ingestTs` is reserved: it reads the hidden `__ingest_ts` column every sink-created table carries.

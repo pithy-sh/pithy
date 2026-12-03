@@ -3,7 +3,7 @@
 
 import { z } from "zod";
 import { BasinError, classifyFailure } from "../error";
-import { type Fetch, parseJson, send, validate } from "../rest/http";
+import { type Fetch, parseJson, type RestOptions, send, validate } from "../rest/http";
 import type { Table } from "../table/define";
 import { encodeValue } from "../table/fields";
 import type { TableVersion } from "../versions/manifest";
@@ -81,24 +81,107 @@ export function wireRecord(newest: TableVersion, record: Record<string, unknown>
   return newest.stream === "stable" ? { value: record } : record;
 }
 
-function batches(records: readonly Record<string, unknown>[]): Record<string, unknown>[][] {
-  const out: Record<string, unknown>[][] = [];
-  let current: Record<string, unknown>[] = [];
+/** One HTTP ingest request: the records from `start` up to, not including, `end`. */
+interface RequestSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
+function requests(records: readonly Record<string, unknown>[]): RequestSpan[] {
+  const out: RequestSpan[] = [];
+  let start = 0;
   let size = 2;
-  for (const record of records) {
+  records.forEach((record, index) => {
     const bytes = new TextEncoder().encode(JSON.stringify(record)).byteLength + 1;
     if (bytes + 2 > MAX_INGEST_BYTES)
       throw new BasinError("invalid_row", `A row of ${bytes} bytes is larger than one ingest request carries.`);
-    if (size + bytes > MAX_INGEST_BYTES && current.length > 0) {
-      out.push(current);
-      current = [];
+    if (size + bytes > MAX_INGEST_BYTES && index > start) {
+      out.push({ start, end: index });
+      start = index;
       size = 2;
     }
-    current.push(record);
     size += bytes;
-  }
-  if (current.length > 0) out.push(current);
+  });
+  if (records.length > start) out.push({ start, end: records.length });
   return out;
+}
+
+/**
+ * How one ingest request ended. `refused` is a 4xx answer: nothing of the request was stored. `unknown` is no answer,
+ * any 5xx or edge page, or a reply that could not be read: a gateway can answer for a request that landed behind it.
+ */
+type Sent = { readonly committed: number } | { readonly failure: BasinError; readonly outcome: "refused" | "unknown" };
+
+async function sendRequest(
+  name: string,
+  endpoint: string,
+  batch: readonly Record<string, unknown>[],
+  rest: RestOptions,
+): Promise<Sent> {
+  let response: Response;
+  try {
+    response = await send(rest, { method: "POST", url: endpoint, body: batch });
+  } catch (error) {
+    return { failure: error as BasinError, outcome: "unknown" };
+  }
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (error) {
+    const failure = new BasinError(
+      "network",
+      `Ingest to ${name} answered HTTP ${response.status} and the reply was lost.`,
+      {
+        status: response.status,
+        cause: error,
+      },
+    );
+    return { failure, outcome: "unknown" };
+  }
+  if (!response.ok) {
+    const failure = new BasinError(
+      classifyFailure(response.status, ""),
+      `Ingest to ${name} failed with HTTP ${response.status}.`,
+      { status: response.status },
+    );
+    const refused = response.status >= 400 && response.status < 500;
+    return { failure, outcome: refused ? "refused" : "unknown" };
+  }
+  try {
+    const reply = validate(IngestReply, parseJson(text, response.status, "Ingest"), response.status, "Ingest");
+    return { committed: reply.result.committed };
+  } catch (error) {
+    return { failure: error as BasinError, outcome: "unknown" };
+  }
+}
+
+/** The error for request `at` of a split insert: the failure, carrying the rows committed, unknown and not sent. */
+function partialFailure<Row>(
+  failure: BasinError,
+  outcome: "refused" | "unknown",
+  rows: readonly Row[],
+  sent: readonly RequestSpan[],
+  at: number,
+): BasinError {
+  const request = sent[at] as RequestSpan;
+  const unknownEnd = outcome === "unknown" ? request.end : request.start;
+  const partial = {
+    committed: rows.slice(0, request.start),
+    unknown: rows.slice(request.start, unknownEnd),
+    notSent: rows.slice(unknownEnd),
+  };
+  return new BasinError(
+    failure.kind,
+    `${failure.message} It was request ${at + 1} of ${sent.length}: ${partial.committed.length} rows were committed, ${partial.unknown.length} are unknown and ${partial.notSent.length} were not sent. Send only the rows not sent again.`,
+    {
+      ...(failure.status === undefined ? {} : { status: failure.status }),
+      ...(failure.code === undefined ? {} : { code: failure.code }),
+      ...(failure.requestId === undefined ? {} : { requestId: failure.requestId }),
+      cause: failure,
+      retryable: false,
+      partial,
+    },
+  );
 }
 
 /**
@@ -106,6 +189,10 @@ function batches(records: readonly Record<string, unknown>[]): Record<string, un
  *
  * A row the stream schema refuses is accepted at ingest and dropped later, silently, so validating here is
  * the only place it can be caught: one refused row refuses the batch, before anything is sent.
+ *
+ * Over HTTP, a batch larger than one request carries is sent as several, in order, and Basin cannot make them
+ * atomic. When one of them fails, the error's `partial` names the rows committed, the rows whose request got
+ * no answer, and the rows never sent. A binding sends the batch in one call.
  */
 export async function insertRows<Row>(
   table: Table,
@@ -141,24 +228,17 @@ export async function insertRows<Row>(
   if (newest.endpoint === null) {
     throw new BasinError("refused", `${table.name}'s newest version has no stream. Run sync().`);
   }
+  const rest = { token: ingest.token, ...(ingest.fetch === undefined ? {} : { fetch: ingest.fetch }) };
+  const sent = requests(records);
   let committed = 0;
-  for (const batch of batches(records)) {
-    const response = await send(
-      { token: ingest.token, ...(ingest.fetch === undefined ? {} : { fetch: ingest.fetch }) },
-      { method: "POST", url: newest.endpoint, body: batch },
-    );
-    const text = await response.text();
-    if (!response.ok) {
-      throw new BasinError(
-        classifyFailure(response.status, ""),
-        `Ingest to ${table.name} failed with HTTP ${response.status}. ${committed} rows were committed before it.`,
-        {
-          status: response.status,
-        },
-      );
+  for (const [at, request] of sent.entries()) {
+    const outcome = await sendRequest(table.name, newest.endpoint, records.slice(request.start, request.end), rest);
+    if ("committed" in outcome) {
+      committed += outcome.committed;
+      continue;
     }
-    committed += validate(IngestReply, parseJson(text, response.status, "Ingest"), response.status, "Ingest").result
-      .committed;
+    if (sent.length === 1) throw outcome.failure;
+    throw partialFailure(outcome.failure, outcome.outcome, rows, sent, at);
   }
   return { committed, late, early };
 }

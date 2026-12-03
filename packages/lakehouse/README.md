@@ -71,6 +71,20 @@ app.post("/views", async (c) => {
 
 `insert` validates every row against the table's Zod object first. One refused row refuses the batch with `lakehouse/invalid_row`, 400, and nothing is sent: a row the table's pipeline cannot read is accepted at ingest and later dropped, or stored with the bad value as `NULL`, silently, so this is the only place it can be caught. Valid rows go to the table's newest version through the Worker's stream binding, `LAKEHOUSE_ANALYTICS_PAGE_VIEWS`, which `pithy lakehouse sync` wrote into `wrangler.jsonc`. With no binding, they are posted over HTTP with the runtime token. A table whose Zod object changed after the last sync refuses every write with `lakehouse/not_synced`, and nothing is sent: its newest version still takes the old schema, and Basin would drop or null what does not fit without refusing it. Sync, then deploy.
 
+A batch over HTTP larger than one request carries, 4 MB, goes as several requests in order, and Basin cannot make them atomic, so a failure part-way through leaves the batch partly landed. The error keeps the failed request's own code, `core/upstream_failed` for most and `lakehouse/not_synced` for a 404, and on any of them `partialInsertOf(error)` from `@pithy-sh/lakehouse/src/error/wrap` names three sets of your own rows, in input order: `committed`, stored, so never send them again; `unknown`, the request that got no answer, such as a timeout, a lost reply or any 5xx, which may or may not have landed; and `notSent`, the request Basin refused with a 4xx and every one after it. Insert `notSent` again and each row lands once. Send `unknown` again only into a table with a dedupe or latest-wins key, which reads a second copy as one. A batch that fits one request, and any batch through a stream binding, fails with an error `partialInsertOf` returns `undefined` for.
+
+```ts
+import { partialInsertOf } from "@pithy-sh/lakehouse/src/error/wrap";
+
+try {
+  await c.var.lakehouse.analytics.pageViews.insert(rows);
+} catch (error) {
+  const partial = partialInsertOf<PageView>(error);
+  if (partial === undefined) throw error;
+  await c.var.lakehouse.analytics.pageViews.insert(partial.notSent);
+}
+```
+
 Accepted is not queryable. A row is visible to queries about two minutes after `insert` returns. `late` and `early` name the rows whose time sits far from now: they are stored, and reached only by a query on `ingestTs` or one with no time bound.
 
 History does not go through `insert`: every row would land in today's ingest day, where a read of a past window never looks. `pithy lakehouse backfill <table> --file <rows.ndjson> --env <env>` writes each row into its own day, one Basin Catalog commit per day, and a rerun into a table with a latest-wins or dedupe key leaves one copy. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the command.
@@ -103,9 +117,9 @@ A query Basin would refuse is refused before it is sent, and a table with a `ten
 |---|---|---|
 | `lakehouse/invalid_row` | 400 | A row its Zod object refuses. Nothing was sent |
 | `lakehouse/query_refused` | 500 | A query the guard or Basin refuses, one whose result passed the byte guard, or one that reads only tables with no rows yet in a shape answered without Basin cannot evaluate |
-| `lakehouse/not_synced` | 503 | An environment or table `pithy lakehouse sync` has not reached, or a write to a table whose Zod object changed after the last sync. Nothing was sent |
+| `lakehouse/not_synced` | 503 | An environment or table `pithy lakehouse sync` has not reached, or a write to a table whose Zod object changed after the last sync. Nothing was sent, unless `partialInsertOf(error)` names rows committed by an insert split over several HTTP requests |
 | `lakehouse/invalid_config` | 500 | A lockfile that does not parse, two lakehouses with one name, or two tables whose stream bindings share one name. With saved queries on: `queries` names a lakehouse the Worker does not declare or one without `queryRuns`, `organization` is not composed, or its role catalog does not declare `authorPower` |
-| `core/upstream_failed` | 502 | Basin failed, or refused the token: rotate `runtime` once lakehouse is composed |
+| `core/upstream_failed` | 502 | Basin failed, or refused the token: rotate `runtime` once lakehouse is composed. On an insert split over several HTTP requests, `partialInsertOf(error)` names the rows committed, unknown and not sent |
 
 ## The versioning model
 

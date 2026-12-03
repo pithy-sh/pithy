@@ -72,5 +72,19 @@ describe("BasinError", () => {
       requestId: "r",
     });
     expect(error.cause).toBe(cause);
+    expect(error.partial).toBeUndefined();
+  });
+
+  it("carries where a split insert stood when one of its requests failed", () => {
+    const partial = { committed: [{ id: 1 }], unknown: [{ id: 2 }], notSent: [{ id: 3 }] };
+    expect(new BasinError("network", "lost", { partial }).partial).toBe(partial);
+  });
+
+  it("keeps the rows of a split insert out of its own enumerable fields, which a log line copies", () => {
+    const partial = { committed: [{ email: "a@example.com" }], unknown: [], notSent: [{ email: "b@example.com" }] };
+    const error = new BasinError("edge", "failed", { status: 502, partial });
+    expect(Object.keys(error)).not.toContain("partial");
+    expect(JSON.stringify(Object.entries(error))).not.toContain("example.com");
+    expect(error.partial).toBe(partial);
   });
 });
