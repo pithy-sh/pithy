@@ -13,6 +13,7 @@ import {
   type KyselyPlugin,
   type OperationNode,
   OperatorNode,
+  OrNode,
   ParensNode,
   type PluginTransformQueryArgs,
   type PluginTransformResultArgs,
@@ -33,13 +34,19 @@ import {
 import type { StreamField } from "../pipelines/client";
 import type { Column, Table, Variant } from "../table/define";
 import { sameType, sqlTypeOf } from "../table/fields";
-import { INGEST_COLUMN, toSnakeCase } from "../table/naming";
+import { BACKFILL_COLUMN, INGEST_COLUMN, MARKER_COLUMN, toSnakeCase } from "../table/naming";
 import { emptyTable } from "./empty";
 
 /** One physical version a read can reach. */
 export interface ReadVersion {
   readonly tableName: string;
   readonly fields: readonly StreamField[];
+  /** Whether the version's table carries the cutover marker column, whose rows every read leaves out. */
+  readonly marker?: boolean;
+  /** The cutover it took over at: its rows ingested before it are read from the version before. */
+  readonly from?: Date;
+  /** The cutover the next version took over at: its rows ingested from it on are read from that one. */
+  readonly until?: Date;
 }
 
 /** How a latest-wins or deduped read keeps one row per key. */
@@ -361,6 +368,48 @@ function discriminatorTerm(reference: Reference): Node[] {
   ];
 }
 
+/**
+ * What one version's branch reads of its own table and no other's: never a cutover marker row, and on a stable
+ * stream only the rows ingested in its own window, from the cutover it took over at to the one the next version did.
+ * Every version on one stream received every row in the overlap, so each row is read from exactly one of them.
+ *
+ * A row a backfill wrote is in one version alone, at its own time, which may fall outside that version's window, so
+ * on a stable version each window bound also passes a row whose backfill column is `true`.
+ */
+function versionTerms(reference: Reference, version: ReadVersion): Node[] {
+  const ingest = qualified(reference.alias, INGEST_COLUMN);
+  const windowed = (term: Node): Node =>
+    version.marker === true
+      ? ParensNode.create(
+          OrNode.create(
+            term,
+            BinaryOperationNode.create(
+              qualified(reference.alias, BACKFILL_COLUMN),
+              OperatorNode.create("="),
+              ValueNode.createImmediate(true),
+            ),
+          ),
+        )
+      : term;
+  return [
+    ...(version.marker === true
+      ? [
+          BinaryOperationNode.create(
+            qualified(reference.alias, MARKER_COLUMN),
+            OperatorNode.create("is"),
+            ValueNode.createImmediate(null),
+          ),
+        ]
+      : []),
+    ...(version.from === undefined
+      ? []
+      : [windowed(BinaryOperationNode.create(ingest, OperatorNode.create(">="), ValueNode.create(version.from)))]),
+    ...(version.until === undefined
+      ? []
+      : [windowed(BinaryOperationNode.create(ingest, OperatorNode.create("<"), ValueNode.create(version.until)))]),
+  ];
+}
+
 /** One version's projection to the current shape: a column as it is, cast when its type changed, `NULL` when absent. */
 function projection(reference: Reference, version: ReadVersion): SelectionNode[] {
   const selections = reference.target.columns.map((column) => {
@@ -419,12 +468,26 @@ function hasCurrentShape(reference: Reference, version: ReadVersion): boolean {
 /**
  * The versions a read unions, oldest first: each table once, at its newest place in the manifest, and
  * none whose table is known to be missing. Empty when every version's table is.
+ *
+ * A stable stream's cutover splits only the versions read: each keeps the bound below the next version
+ * read, and its own bound from its cutover only when a version before it is read. A version whose table
+ * is missing holds no rows, so the version before it reads past that version's cutover, and the rows
+ * ingested from it on, which the earlier version also received, are not dropped.
  */
 function readable(target: ReadTarget, isMissing: ((tableName: string) => boolean) | undefined): ReadVersion[] {
   const unique = target.versions.filter(
     (version, index) => !target.versions.slice(index + 1).some((later) => later.tableName === version.tableName),
   );
-  return unique.filter((version) => isMissing?.(version.tableName) !== true);
+  const present = unique.filter((version) => isMissing?.(version.tableName) !== true);
+  return present.map((version, index) => {
+    const { from, until: _until, ...rest } = version;
+    const next = present[index + 1]?.from;
+    return {
+      ...rest,
+      ...(from === undefined || index === 0 ? {} : { from }),
+      ...(next === undefined ? {} : { until: next }),
+    };
+  });
 }
 
 /**
@@ -479,7 +542,12 @@ function replacement(
     );
 
   const only = versions.length === 1 ? (versions[0] as ReadVersion) : undefined;
-  if (only !== undefined && hasCurrentShape(reference, only) && (!placement.contained || added.length === 0))
+  if (
+    only !== undefined &&
+    hasCurrentShape(reference, only) &&
+    versionTerms(reference, only).length === 0 &&
+    (!placement.contained || added.length === 0)
+  )
     return { item: physical(only), added: placement.contained ? [] : added, unioned: false };
 
   const inside = [...added, ...placement.moved.map((term) => renameIngest(term, reference))];
@@ -488,7 +556,10 @@ function replacement(
       SelectQueryNode.createFrom([physical(version)]),
       projection(reference, version),
     );
-    const where = conjunction(inside.map((term) => termFor(term, reference, version)));
+    const where = conjunction([
+      ...inside.map((term) => termFor(term, reference, version)),
+      ...versionTerms(reference, version),
+    ]);
     return where === undefined ? branch : { ...branch, where: WhereNode.create(where) };
   });
   const [first, ...rest] = branches as [SelectQueryNode, ...SelectQueryNode[]];
@@ -554,7 +625,10 @@ function windowed(
       ]),
       projection(reference, version),
     );
-    const where = conjunction(inside.map((term) => termFor(term, reference, version)));
+    const where = conjunction([
+      ...inside.map((term) => termFor(term, reference, version)),
+      ...versionTerms(reference, version),
+    ]);
     return where === undefined ? branch : { ...branch, where: WhereNode.create(where) };
   });
   const [first, ...rest] = branches as [SelectQueryNode, ...SelectQueryNode[]];

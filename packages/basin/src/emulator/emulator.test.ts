@@ -156,11 +156,13 @@ describe("startBasinEmulator", () => {
     const one = defineTable({ name: "gameEvents", namespace: "games", schema: V1, timeField: "occurredAt" });
     const at = new Date("2026-12-01T10:00:00.000Z");
     await emulator.sync([one]);
-    await emulator.stream("gameEvents").send([{ player_id: "p1", occurred_at: at.toISOString() }]);
+    await emulator.stream("gameEvents").send([{ value: { player_id: "p1", occurred_at: at.toISOString() } }]);
     const two = defineTable({ name: "gameEvents", namespace: "games", schema: V2, timeField: "occurredAt" });
     const versions = await emulator.sync([two]);
     expect(versions.tables.gameEvents?.versions).toHaveLength(2);
-    await emulator.stream("gameEvents").send([{ player_id: "p1", mode: "ranked", occurred_at: at.toISOString() }]);
+    await emulator
+      .stream("gameEvents")
+      .send([{ value: { player_id: "p1", mode: "ranked", occurred_at: at.toISOString() } }]);
     const basin = createBasin({ tables: [two], versions, sql: emulator.sql });
     const rows = await basin.db
       .selectFrom("gameEvents")
@@ -272,6 +274,86 @@ describe("startBasinEmulator", () => {
     });
     expect((await basin.insert("pageViews", [row("/a")])).committed).toBe(1);
     expect(() => emulator.stream("nothing")).toThrow(BasinError);
+  });
+
+  it("follows the stable-stream model: one stream for life, { value } on the wire, a bare row dropped, marker rows never read", async () => {
+    const emulator = await start({ path: root, now: clock });
+    const first = await emulator.sync([pageViews]);
+    const stream = first.tables.pageViews?.versions[0];
+    expect(stream?.stream).toBe("stable");
+    const basin = createBasin({
+      tables: [pageViews],
+      versions: first,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+    });
+    await basin.insert("pageViews", [row("/a")]);
+    const raw = async (records: unknown[]) =>
+      fetch(stream?.endpoint as string, {
+        method: "POST",
+        headers: { authorization: `Bearer ${emulator.token}`, "content-type": "application/json" },
+        body: JSON.stringify(records),
+      });
+    expect(
+      (
+        await raw([
+          {
+            tenant_id: "acme",
+            session_id: "s2",
+            page: "/bare",
+            page_type: "x",
+            occurred_at: "2026-12-01T10:00:00.000Z",
+          },
+        ])
+      ).status,
+    ).toBe(200);
+    expect((await raw([{ value: { __basin_marker: "m-1" } }])).status).toBe(200);
+
+    const Wider = pageViews.schema.extend({ campaign: z.string().nullable().describe("The campaign.") });
+    const wider = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: Wider,
+      timeField: "occurredAt",
+      tenantField: "tenantId",
+    });
+    const second = await emulator.sync([wider]);
+    const [older, newer] = second.tables.pageViews?.versions ?? [];
+    expect(newer?.streamId).toBe(stream?.streamId);
+    expect(newer?.endpoint).toBe(stream?.endpoint);
+    expect(older?.pipelineId).toBeNull();
+    const after = createBasin({
+      tables: [wider],
+      versions: second,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+    });
+    await after.insert("pageViews", [{ ...row("/b"), campaign: "launch" }]);
+
+    const rows = await after.db
+      .selectFrom("pageViews")
+      .selectAll()
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .orderBy("page")
+      .execute();
+    expect(rows.map((found) => [found.page, found.campaign])).toEqual([
+      ["/a", null],
+      ["/b", "launch"],
+    ]);
+    expect(rows.every((found) => !Object.keys(found).some((key) => key.toLowerCase().includes("marker")))).toBe(true);
+    const table = older?.tableName as string;
+    const physical = await emulator
+      .kysely<Record<string, { page: string | null; __basin_marker: string | null }>>()
+      .selectFrom(`analytics.${table}`)
+      .select(["page", "__basin_marker"])
+      .orderBy("page")
+      .execute();
+    expect(physical).toEqual([
+      { page: "/a", __basin_marker: null },
+      { page: null, __basin_marker: "m-1" },
+    ]);
   });
 
   it("gives the local Kysely leg over the same tables", async () => {

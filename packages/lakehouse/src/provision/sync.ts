@@ -3,6 +3,7 @@
 
 import type { CatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import type { PipelinesClient, Sink } from "@pithy-sh/basin/src/pipelines/client";
+import type { CutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { sync as basinSync, type SyncAction, type SyncOptions, type SyncResult } from "@pithy-sh/basin/src/sync/sync";
 import { type PermissionKey, resolvePermissionKeys } from "@pithy-sh/cloudflare/src/tokens/permissions";
 import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
@@ -32,6 +33,11 @@ export interface LakehouseSyncSeams {
   readonly sync?: (options: SyncOptions) => Promise<SyncResult>;
   /** Wait this many milliseconds before a retry. A timer by default; a test passes one that returns at once. */
   readonly wait?: (ms: number) => Promise<void>;
+  /**
+   * What sends a stable-stream table's cutover marker and sees it land in each version's table, on one bucket. By
+   * default, HTTP ingest and Basin SQL with the operator's credential.
+   */
+  cutover?(bucket: string): CutoverProbe;
 }
 
 /** How one lakehouse is synced in one environment. */
@@ -294,6 +300,7 @@ export async function syncLakehouse(
       token: options.token,
       prefix,
       ...(options.retire === undefined ? {} : { retire: options.retire }),
+      ...(seams.cutover === undefined ? {} : { cutover: seams.cutover(bucket) }),
       pipelines,
       catalog,
     });
@@ -322,6 +329,11 @@ export async function syncLakehouse(
       report: { lakehouse: definition.name, bucket, bucketCreated, catalogEnabled, actions: result.actions, tables },
     };
   }, "sync");
+}
+
+/** A version's sink name, `<prefix>_<namespace>_<table>__<hash>_sink`, as `@pithy-sh/basin`'s `sync()` names it. */
+function sinkName(prefix: string, namespace: string, version: { readonly tableName: string }): string {
+  return `${prefix.replace(/_+$/, "")}_${namespace}_${version.tableName}_sink`;
 }
 
 /** What tearing one lakehouse down in one environment removed. */
@@ -365,13 +377,15 @@ export async function teardownLakehouse(options: {
         if (version.sinkId !== null) {
           await gone(() => seams.pipelines.deleteSink(version.sinkId as string));
           deleted.push(version.sinkId);
-          if (version.streamName !== null)
-            await seams.deleteToken(names.sinkToken(version.streamName.replace(/_stream$/, "_sink")));
+          if (entry !== undefined)
+            await seams.deleteToken(names.sinkToken(sinkName(entry.prefix, table.namespace, version)));
         }
-        if (version.streamId !== null) {
-          await gone(() => seams.pipelines.deleteStream(version.streamId as string));
-          deleted.push(version.streamId);
-        }
+      }
+      // A stable-stream table's versions share one stream, deleted once, after every pipeline reading it.
+      for (const streamId of new Set(table.versions.map((version) => version.streamId))) {
+        if (streamId === null) continue;
+        await gone(() => seams.pipelines.deleteStream(streamId));
+        deleted.push(streamId);
       }
     }
     await seams.deleteToken(names.maintenanceToken);

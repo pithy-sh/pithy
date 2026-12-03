@@ -75,12 +75,14 @@ const eventsV1 = defineTable({
   namespace: NAMESPACE,
   schema: Event,
   timeField: "occurredAt",
+  stream: "fixed",
 });
 const eventsV2 = defineTable({
   name: "pithyGlobalBasinProbeEvents",
   namespace: NAMESPACE,
   schema: Event.extend({ mode: z.string().nullable().describe("Added in the second version.") }),
   timeField: "occurredAt",
+  stream: "fixed",
   maintenance: { compaction: { targetSizeMb: 64 } },
 });
 
@@ -409,6 +411,7 @@ describe.skipIf(!live)("live Basin", () => {
       namespace: NAMESPACE,
       schema: eventsV2.schema,
       timeField: "occurredAt",
+      stream: "fixed",
       latestWins: { key: "id", orderBy: "occurredAt" },
     });
     const deduped = defineTable({
@@ -416,6 +419,7 @@ describe.skipIf(!live)("live Basin", () => {
       namespace: NAMESPACE,
       schema: eventsV2.schema,
       timeField: "occurredAt",
+      stream: "fixed",
       dedupe: { key: "id" },
     });
     const writer = basinFor([eventsV2], versions);

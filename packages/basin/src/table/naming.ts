@@ -30,6 +30,20 @@ export function toCamelCase(name: string): string {
 /** The hidden column every sink-created table carries: when the stream took the row. */
 export const INGEST_COLUMN = "__ingest_ts";
 
+/**
+ * The reserved hidden field a stable-stream table's cutover marker row carries, and the column its pipeline writes
+ * it to. No field can take it: a field is camelCase, so its column never starts with an underscore. Every read
+ * filters out the rows that carry it.
+ */
+export const MARKER_COLUMN = "__basin_marker";
+
+/**
+ * The reserved hidden column a stable-stream version carries beside {@link MARKER_COLUMN}: `true` on every row a
+ * backfill wrote, `NULL` on every row its pipeline wrote. A backfilled row is in that version alone, so a read takes
+ * it whatever its ingest time, where a pipeline's row is read only inside its version's window.
+ */
+export const BACKFILL_COLUMN = "__basin_backfill";
+
 /** The name the typed surface gives {@link INGEST_COLUMN}, which `CamelCasePlugin` cannot map back. */
 export const INGEST_FIELD = "ingestTs";
 

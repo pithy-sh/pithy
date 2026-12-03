@@ -14,16 +14,21 @@ import { tokenize } from "kysely-basin/src/guard/tokens";
 import { BasinError } from "../error";
 import { type BackfillScope, epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
+import type { StableVariants } from "../pipelines/stableSql";
 import { DAY } from "../table/define";
+import { BACKFILL_COLUMN, MARKER_COLUMN } from "../table/naming";
 import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, sqlLiteral, timestampLiteral } from "./columns";
 import { explainedQuery, explainJson } from "./explain";
 import { engineFailure, QueryRefused } from "./failure";
+import { stableLiterals } from "./stable";
 
 /** A version's table: where its rows go, and the stream schema they are held to. */
 export interface StoredTable {
   readonly namespace: string;
   readonly table: string;
   readonly fields: readonly StreamField[];
+  /** Set when a stable stream feeds it: each record is `{ "value": row }`, read as its generated pipeline reads it. */
+  readonly stable?: { readonly variants?: StableVariants | undefined };
 }
 
 /** One result column, as DuckDB typed it. */
@@ -164,16 +169,21 @@ export class BasinStore {
   async append(target: StoredTable, records: readonly unknown[], ingestedAt: Date): Promise<StoreAppend> {
     const ingest = timestampLiteral(ingestedAt.getTime()) as string;
     const rows: string[] = [];
+    const stable = target.stable;
     for (const record of records) {
-      const literals = rowLiterals(target.fields, record);
+      const literals =
+        stable === undefined
+          ? rowLiterals(target.fields, record)
+          : stableLiterals(target.fields, stable.variants, record);
       if (literals !== undefined) rows.push(`(${[ingest, ...literals].join(", ")})`);
     }
     const dropped = records.length - rows.length;
     if (rows.length === 0) return { appended: 0, dropped };
-    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name)].map(quoteIdentifier).join(", ");
+    const names = [INGEST_COLUMN, ...target.fields.map((field) => field.name), ...(stable ? [MARKER_COLUMN] : [])];
+    const columns = names.map(quoteIdentifier).join(", ");
     const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
     await this.#write(async (connection) => {
-      for (const statement of createTableSql(target.namespace, target.table, target.fields))
+      for (const statement of createTableSql(target.namespace, target.table, target.fields, stable !== undefined))
         await connection.run(statement);
       await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
     });
@@ -207,10 +217,18 @@ export class BasinStore {
     });
   }
 
-  /** Create a version's table with no rows, as `sync()` creates a derived table through Basin Catalog. */
+  /**
+   * Create a version's table with no rows, as `sync()` creates a derived table through Basin Catalog, or as a sink
+   * that had landed rows would have made a live version's.
+   */
   async createTable(target: StoredTable): Promise<void> {
     await this.#write(async (connection) => {
-      for (const statement of createTableSql(target.namespace, target.table, target.fields))
+      for (const statement of createTableSql(
+        target.namespace,
+        target.table,
+        target.fields,
+        target.stable !== undefined,
+      ))
         await connection.run(statement);
     });
   }
@@ -270,7 +288,8 @@ export class BasinStore {
    * `__ingest_ts` is its own time, and with a key, the rows of that day carrying a written key go first. With
    * an order, a record a read would not keep over a copy of its key already in the day is not written, and that
    * copy stays. A record outside the day, or one the schema refuses, fails the whole write. A table its sink has
-   * not made yet is Basin's 404.
+   * not made yet is Basin's 404. On a stable-stream version each written row carries the backfill column `true`, and
+   * the marker row, whose key columns are `NULL`, never matches a written key.
    */
   async backfillDay(
     target: StoredTable,
@@ -287,6 +306,7 @@ export class BasinStore {
     if (scope.order !== undefined && orderField === undefined) {
       throw new BasinError("refused", `${target.namespace}.${target.table} has no column ${scope.order} to order by.`);
     }
+    const stable = target.stable !== undefined;
     const ingestAt: number[] = [];
     const rows = records.map((record, index) => {
       const at = Date.parse(String(record[scope.timeColumn]));
@@ -298,7 +318,7 @@ export class BasinStore {
         );
       }
       ingestAt.push(at);
-      return `(${[timestampLiteral(at) as string, ...literals].join(", ")})`;
+      return `(${[timestampLiteral(at) as string, ...literals, ...(stable ? ["TRUE"] : [])].join(", ")})`;
     });
     const key = scope.key;
     const matches =
@@ -320,7 +340,9 @@ export class BasinStore {
               .join(" AND "),
           );
     const into = `${quoteIdentifier(target.namespace)}.${quoteIdentifier(target.table)}`;
-    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name)].map(quoteIdentifier).join(", ");
+    const columns = [INGEST_COLUMN, ...target.fields.map((field) => field.name), ...(stable ? [BACKFILL_COLUMN] : [])]
+      .map(quoteIdentifier)
+      .join(", ");
     const ingest = quoteIdentifier(INGEST_COLUMN);
     const inDay = `${ingest} >= ${timestampLiteral(scope.from.getTime())} AND ${ingest} < ${timestampLiteral(scope.to.getTime())}`;
     const order = orderField === undefined ? undefined : quoteIdentifier(orderField.name);

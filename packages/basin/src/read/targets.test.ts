@@ -8,6 +8,34 @@ import { conversions, interactions, manifest, pageViews, sessions, version } fro
 import { readTargets } from "./targets";
 
 describe("readTargets", () => {
+  it("gives each stable version its marker and the cutover window it reads, from its own T to the next version's", () => {
+    const stable = (tableName: string, cutoverAt: string | null) => ({
+      ...version(tableName, pageViews.fields),
+      stream: "stable" as const,
+      cutoverAt,
+    });
+    const versions = readTargets([pageViews], {
+      format: 1,
+      tables: {
+        pageViews: {
+          namespace: "analytics",
+          versions: [
+            version("page_views__00000001", pageViews.fields, false),
+            stable("page_views__00000002", null),
+            stable("page_views__00000003", "2026-12-02T01:00:00.000Z"),
+            stable("page_views__00000004", "2026-12-03T01:00:00.000Z"),
+          ],
+        },
+      },
+    }).get("page_views")?.versions;
+    expect(versions?.map(({ marker, from, until }) => ({ marker, from, until }))).toEqual([
+      { marker: false, from: undefined, until: undefined },
+      { marker: true, from: undefined, until: new Date("2026-12-02T01:00:00.000Z") },
+      { marker: true, from: new Date("2026-12-02T01:00:00.000Z"), until: new Date("2026-12-03T01:00:00.000Z") },
+      { marker: true, from: new Date("2026-12-03T01:00:00.000Z"), until: undefined },
+    ]);
+  });
+
   it("reads an ordinary table and each variant with no window", () => {
     const targets = readTargets([pageViews, interactions], manifest);
     expect([...targets.keys()]).toEqual([

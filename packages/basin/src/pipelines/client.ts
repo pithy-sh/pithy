@@ -93,6 +93,7 @@ export const Pipeline = z
     name: z.string().describe("The pipeline's name."),
     sql: z.string().optional().describe("The pipeline's INSERT INTO sink SELECT * FROM stream."),
     status: z.string().optional().describe("running, or failed when the sink cannot write."),
+    created_at: z.string().optional().describe("When the pipeline was created, ISO-8601."),
   })
   .describe("A Basin Pipelines pipeline.");
 export type Pipeline = z.infer<typeof Pipeline>;
@@ -127,7 +128,8 @@ const ResultInfo = z.looseObject({ page: z.number(), per_page: z.number(), total
 /** A Basin Pipelines client: streams, `basin-catalog` sinks and the pipelines that join them. */
 export interface PipelinesClient {
   listStreams(): Promise<Stream[]>;
-  createStream(name: string, fields: readonly StreamField[]): Promise<Stream>;
+  /** Create a stream typed to `fields`, or, given none, a schema-less one whose rows arrive as `{ "value": row }`. */
+  createStream(name: string, fields?: readonly StreamField[]): Promise<Stream>;
   /** Delete a stream by id. One that is already gone counts as deleted, so a cut-short run can finish. */
   deleteStream(id: string): Promise<void>;
   listSinks(): Promise<Sink[]>;
@@ -135,7 +137,8 @@ export interface PipelinesClient {
   /** Delete a sink by id. One that is already gone counts as deleted, so a cut-short run can finish. */
   deleteSink(id: string): Promise<void>;
   listPipelines(): Promise<Pipeline[]>;
-  createPipeline(name: string, stream: string, sink: string): Promise<Pipeline>;
+  /** Create a pipeline from `stream` into `sink`: every row as it is, or through `sql` when given. */
+  createPipeline(name: string, stream: string, sink: string, sql?: string): Promise<Pipeline>;
   /** Delete a pipeline by id. One that is already gone counts as deleted, so a cut-short run can finish. */
   deletePipeline(id: string): Promise<void>;
 }
@@ -210,7 +213,7 @@ export function createPipelinesClient(options: PipelinesClientOptions): Pipeline
             format: { type: "json" },
             http: { enabled: true, authentication: true },
             worker_binding: { enabled: true },
-            schema: { fields },
+            ...(fields === undefined ? {} : { schema: { fields } }),
           },
         },
         Stream,
@@ -250,10 +253,14 @@ export function createPipelinesClient(options: PipelinesClientOptions): Pipeline
     },
     deleteSink: (id) => remove("sinks", id, "Delete sink"),
     listPipelines: () => list("pipelines", Pipeline, "List pipelines"),
-    createPipeline: (name, stream, sink) =>
+    createPipeline: (name, stream, sink, sql) =>
       callCloudflare(
         options,
-        { method: "POST", url: `${base}/pipelines`, body: { name: checkName(name), sql: pipelineSql(stream, sink) } },
+        {
+          method: "POST",
+          url: `${base}/pipelines`,
+          body: { name: checkName(name), sql: sql ?? pipelineSql(stream, sink) },
+        },
         Pipeline,
         `Create pipeline ${name}`,
       ),

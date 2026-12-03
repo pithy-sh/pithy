@@ -8,14 +8,17 @@ import type { Table } from "../table/define";
 import { encodeValue } from "../table/fields";
 import type { TableVersion } from "../versions/manifest";
 
-/** A Worker's stream binding, `{ "binding": "STREAM", "stream": "<STREAM_ID>" }` in wrangler. */
+/**
+ * A Worker's stream binding, `{ "binding": "STREAM", "stream": "<STREAM_ID>" }` in wrangler. On a stable-stream table
+ * it names the table's one stream, which every version keeps.
+ */
 export interface StreamBinding {
   send(records: readonly Record<string, unknown>[]): Promise<void>;
 }
 
 /** Where `insert()` sends rows: a Worker's stream bindings by table name, or HTTP ingest with a token. */
 export interface IngestOptions {
-  /** A stream binding per table name. Each must point at the newest version's stream. */
+  /** A stream binding per table name, each pointing at the newest version's stream: a stable table's one stream. */
   readonly bindings?: Readonly<Record<string, StreamBinding>>;
   /** A token with Basin Pipelines Send, for HTTP ingest. */
   readonly token?: string;
@@ -70,6 +73,14 @@ export function encodeRow(table: Table, row: Record<string, unknown>): Record<st
   );
 }
 
+/**
+ * One encoded row as the newest version's stream takes it: wrapped as `{ value: row }` on a stable stream, whose one
+ * column is `value`, and as it is on a version's own typed stream. A stable stream accepts a bare row and drops it.
+ */
+export function wireRecord(newest: TableVersion, record: Record<string, unknown>): Record<string, unknown> {
+  return newest.stream === "stable" ? { value: record } : record;
+}
+
 function batches(records: readonly Record<string, unknown>[]): Record<string, unknown>[][] {
   const out: Record<string, unknown>[][] = [];
   let current: Record<string, unknown>[] = [];
@@ -114,7 +125,7 @@ export async function insertRows<Row>(
     else if (lead > table.clockSkew) early.push(rows[index] as Row);
   });
   if (parsed.length === 0) return { committed: 0, late, early };
-  const records = parsed.map((row) => encodeRow(table, row));
+  const records = parsed.map((row) => wireRecord(newest, encodeRow(table, row)));
 
   const binding = ingest.bindings?.[table.name];
   if (binding !== undefined) {

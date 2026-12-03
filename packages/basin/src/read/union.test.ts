@@ -817,3 +817,200 @@ describe("windowBounds", () => {
     expect(windowBounds([against(bare)], reference, "started_at")).toEqual([]);
   });
 });
+
+describe("a stable-stream table", () => {
+  const T = "2026-11-01T12:00:00.000Z";
+  const stable = (tableName: string, fields: Table["fields"], cutoverAt: string | null) => ({
+    ...version(tableName, fields),
+    stream: "stable" as const,
+    cutoverAt,
+  });
+  const split: VersionManifest = {
+    format: 1,
+    tables: {
+      ...manifest.tables,
+      gameEvents: {
+        namespace: "analytics",
+        versions: [
+          stable(
+            "game_events__a3f1aaaa",
+            gameEvents.fields.filter((field) => field.name !== "mode"),
+            null,
+          ),
+          stable("game_events__9c2d9999", gameEvents.fields, T),
+        ],
+      },
+      pageViews: { namespace: "analytics", versions: [stable("page_views__11111111", pageViews.fields, null)] },
+    },
+  };
+  const query = (target = "gameEvents") =>
+    db([pageViews, interactions, gameEvents], split)
+      .selectFrom(target)
+      .selectAll()
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .compile().sql;
+
+  it("reads the version before the cutover below T and the one after from T on, each branch keeping its pruning bound", () => {
+    const text = query();
+    const [older, newer] = text.split(" union all ");
+    expect(older).toContain(`"game_events"."__ingest_ts" < TIMESTAMP '${T}'`);
+    expect(older).not.toContain(`"game_events"."__ingest_ts" >= TIMESTAMP '${T}'`);
+    expect(newer).toContain(`"game_events"."__ingest_ts" >= TIMESTAMP '${T}'`);
+    expect(newer).not.toContain(`"game_events"."__ingest_ts" < TIMESTAMP '${T}'`);
+    for (const branch of [older, newer]) {
+      expect(branch).toContain(`"game_events"."__ingest_ts" >= TIMESTAMP '2026-10-31T23:55:00.000Z'`);
+      expect(branch).toContain(`"game_events"."__ingest_ts" < TIMESTAMP '2026-11-02T01:00:00.000Z'`);
+    }
+  });
+
+  it("passes a backfilled row through each branch's window bound, never projecting the backfill column", () => {
+    const [older, newer] = query().split(" union all ");
+    expect(older).toContain(
+      `("game_events"."__ingest_ts" < TIMESTAMP '${T}' or "game_events"."__basin_backfill" = TRUE)`,
+    );
+    expect(newer).toContain(
+      `("game_events"."__ingest_ts" >= TIMESTAMP '${T}' or "game_events"."__basin_backfill" = TRUE)`,
+    );
+    expect(count(query(), `"game_events"."__basin_backfill"`)).toBe(2);
+    expect(query("pageViews")).not.toContain("__basin_backfill");
+  });
+
+  it("leaves marker rows out of every branch, and never projects the marker column", () => {
+    const text = query();
+    expect(count(text, `"game_events"."__basin_marker" is NULL`)).toBe(2);
+    expect(count(text, `"game_events"."__basin_marker"`)).toBe(2);
+  });
+
+  it("reads a single stable version through a branch, so select * cannot return the marker column", () => {
+    const text = query("pageViews");
+    expect(text).toContain(`"page_views"."__basin_marker" is NULL`);
+    expect(text).toMatch(
+      /from \(select "page_views"\."occurred_at", .* from "analytics"\."page_views__11111111" as "page_views" where /,
+    );
+  });
+
+  it("splits a latest-wins or deduped read's branches on T and leaves out marker rows there too", () => {
+    const withConversions: VersionManifest = {
+      ...split,
+      tables: {
+        ...split.tables,
+        conversions: {
+          namespace: "analytics",
+          versions: [
+            stable("conversions__c0000001", conversions.fields, null),
+            stable("conversions__c0000002", conversions.fields, T),
+          ],
+        },
+      },
+    };
+    const text = db([conversions], withConversions)
+      .selectFrom("conversionsDeduped")
+      .selectAll()
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .compile().sql;
+    const [older, newer] = text.split(" union all ");
+    expect(older).toContain(`"conversions_deduped"."__ingest_ts" < TIMESTAMP '${T}'`);
+    expect(newer).toContain(`"conversions_deduped"."__ingest_ts" >= TIMESTAMP '${T}'`);
+    expect(count(text, `"conversions_deduped"."__basin_marker" is NULL`)).toBe(2);
+    expect(newer).toContain(
+      `("conversions_deduped"."__ingest_ts" >= TIMESTAMP '${T}' or "conversions_deduped"."__basin_backfill" = TRUE)`,
+    );
+    expect(text.indexOf("qualify")).toBeGreaterThan(text.lastIndexOf("__basin_marker"));
+    expect(text.indexOf("qualify")).toBeGreaterThan(text.lastIndexOf("__basin_backfill"));
+  });
+
+  it("reads the version before the cutover whole while the one after has no table yet, so no row from T on is dropped", () => {
+    const text = db([pageViews, interactions, gameEvents], split, ["game_events__9c2d9999"])
+      .selectFrom("gameEvents")
+      .selectAll()
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .compile().sql;
+    expect(text).not.toContain("game_events__9c2d9999");
+    expect(text).not.toContain(T);
+    expect(text).not.toContain(" union all ");
+    expect(text).toContain(`from "analytics"."game_events__a3f1aaaa" as "game_events" where `);
+    expect(count(text, `"game_events"."__basin_marker" is NULL`)).toBe(1);
+    expect(text).toContain(`"game_events"."__ingest_ts" >= TIMESTAMP '2026-10-31T23:55:00.000Z'`);
+  });
+
+  it("reads the version after the cutover from before T while the one before has no table", () => {
+    const text = db([pageViews, interactions, gameEvents], split, ["game_events__a3f1aaaa"])
+      .selectFrom("gameEvents")
+      .selectAll()
+      .compile().sql;
+    expect(text).not.toContain("game_events__a3f1aaaa");
+    expect(text).not.toContain(T);
+    expect(count(text, `"game_events"."__basin_marker" is NULL`)).toBe(1);
+  });
+
+  it("splits the versions either side of a missing one on the later cutover", () => {
+    const T2 = "2026-11-01T18:00:00.000Z";
+    const three: VersionManifest = {
+      ...split,
+      tables: {
+        ...split.tables,
+        gameEvents: {
+          namespace: "analytics",
+          versions: [
+            ...(split.tables.gameEvents?.versions ?? []),
+            stable("game_events__7e7e7777", gameEvents.fields, T2),
+          ],
+        },
+      },
+    };
+    const text = db([gameEvents], three, ["game_events__9c2d9999"]).selectFrom("gameEvents").selectAll().compile().sql;
+    const [older, newer, extra] = text.split(" union all ");
+    expect(extra).toBeUndefined();
+    expect(older).toContain("game_events__a3f1aaaa");
+    expect(older).toContain(`"game_events"."__ingest_ts" < TIMESTAMP '${T2}'`);
+    expect(older).not.toContain(T);
+    expect(newer).toContain("game_events__7e7e7777");
+    expect(newer).toContain(`"game_events"."__ingest_ts" >= TIMESTAMP '${T2}'`);
+    expect(count(text, `"game_events"."__basin_marker" is NULL`)).toBe(2);
+  });
+
+  it("reads a stable table none of whose versions has a table as empty, naming no version and no marker", () => {
+    const text = db([gameEvents], split, ["game_events__a3f1aaaa", "game_events__9c2d9999"])
+      .selectFrom("gameEvents")
+      .selectAll()
+      .where("occurredAt", ">=", from)
+      .compile().sql;
+    expect(text).not.toContain("game_events__");
+    expect(text).not.toContain("__basin_marker");
+    expect(text).not.toContain(T);
+  });
+
+  it("takes no split for a version that moved from a structured stream: the streams never overlapped", () => {
+    const moved: VersionManifest = {
+      ...split,
+      tables: {
+        ...split.tables,
+        gameEvents: {
+          namespace: "analytics",
+          versions: [
+            version(
+              "game_events__a3f1aaaa",
+              gameEvents.fields.filter((field) => field.name !== "mode"),
+              false,
+            ),
+            stable("game_events__9c2d9999", gameEvents.fields, null),
+          ],
+        },
+      },
+    };
+    const text = db([gameEvents], moved)
+      .selectFrom("gameEvents")
+      .selectAll()
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .compile().sql;
+    expect(text).not.toContain(T);
+    const [older, newer] = text.split(" union all ");
+    expect(older).not.toContain("__basin_marker");
+    expect(newer).toContain(`"game_events"."__basin_marker" is NULL`);
+  });
+});

@@ -3,8 +3,10 @@
 
 import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
+import type { StableVariants } from "../pipelines/stableSql";
+import { assertShape } from "../sync/shape";
 import type { Table } from "../table/define";
-import { type TableVersion, type VersionManifest, versionHash, versionTableName } from "../versions/manifest";
+import { manifestHash, type TableVersion, type VersionManifest, versionTableName } from "../versions/manifest";
 
 /** How {@link localVersions} is called. */
 export interface LocalVersionOptions {
@@ -24,6 +26,8 @@ export interface LocalStream {
   readonly namespace: string;
   readonly tableName: string;
   readonly fields: readonly StreamField[];
+  /** Set when the stream is the table's stable stream: records arrive as `{ "value": row }`. */
+  readonly stable?: { readonly variants?: StableVariants | undefined };
 }
 
 async function localId(kind: string, bucket: string, namespace: string, table: string): Promise<string> {
@@ -49,7 +53,10 @@ function retired(version: TableVersion): TableVersion {
  *
  * Versions follow `sync()`'s rules: a schema's hash names its table, a change mints a new version and
  * retires the one it supersedes, keeping that table for reads, a superseded version whose table never
- * received a row is dropped, and a reverted schema moves its version to newest. A live version's stream,
+ * received a row is dropped, and a reverted schema moves its version to newest. A stable-stream table keeps one
+ * stream id for life, derived from the bucket and the logical table. Its cutover is instant: the superseded version
+ * stops taking rows the moment the new one starts, so no row lands in both and the version records no cutover time
+ * for reads to split on. Its shape rules hold as on Basin, and a reverted schema is refused as on Basin. A live version's stream,
  * sink and pipeline ids are derived from the bucket and the table, so the same tables give the same
  * manifest every time. A derived table's version has no stream, sink or pipeline, as on Basin.
  */
@@ -73,13 +80,34 @@ export async function localVersions(
         `${table.name} moved from namespace ${entry.namespace} to ${table.namespace}. A table cannot move.`,
       );
     }
-    const hash = await versionHash(table);
+    const hash = await manifestHash(table, entry?.versions.at(-1));
     const tableName = versionTableName(table.tableName, hash);
     const id = (kind: string) => localId(kind, options.bucket, table.namespace, tableName);
-    const streamId = await id("stream");
     const earlier = entry?.versions.find((version) => version.schemaHash === hash);
-    const base = `${table.namespace}_${tableName}`;
+    const newest = entry?.versions.at(-1);
+    const current = newest?.schemaHash === hash ? newest : undefined;
     const createdAt = earlier?.createdAt ?? options.now().toISOString();
+    const stable = !table.derived && (earlier === undefined ? table.stream === "stable" : earlier.stream === "stable");
+    if (stable && earlier !== undefined && current === undefined) {
+      throw new BasinError(
+        "refused",
+        `${table.name}'s schema matches an earlier version, ${tableName}. Reads split a stable-stream table's versions on each cutover, so a version cannot take writes again. Change the schema to mint a new version.`,
+      );
+    }
+    if (stable && current === undefined && newest !== undefined) assertShape(newest, table);
+    const streamId = stable
+      ? await localId("stream", options.bucket, table.namespace, table.tableName)
+      : await id("stream");
+    const base = `${table.namespace}_${stable ? table.tableName : tableName}`;
+    const variants =
+      table.discriminator === undefined
+        ? undefined
+        : {
+            column: table.discriminator.column,
+            required: Object.fromEntries(
+              table.discriminator.variants.map((variant) => [variant.value, [...variant.required]]),
+            ),
+          };
     const live: TableVersion = table.derived
       ? {
           schemaHash: hash,
@@ -102,6 +130,9 @@ export async function localVersions(
           sinkId: await id("sink"),
           pipelineId: await id("pipeline"),
           createdAt,
+          ...(stable
+            ? { stream: "stable" as const, cutoverAt: null, ...(variants === undefined ? {} : { variants }) }
+            : {}),
         };
     const older = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
     const kept: TableVersion[] = [];
@@ -143,6 +174,7 @@ export function liveStreams(manifest: VersionManifest): Map<string, LocalStream>
         namespace: entry.namespace,
         tableName: version.tableName,
         fields: version.fields,
+        ...(version.stream === "stable" ? { stable: { variants: version.variants } } : {}),
       });
     }
   }

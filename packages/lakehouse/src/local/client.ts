@@ -30,6 +30,10 @@ export interface TableSpec {
   readonly fields: readonly StreamField[];
   readonly derived: boolean;
   readonly timeColumn: string;
+  /** How a new version's rows reach it: one stable stream for life, or a typed stream per version. */
+  readonly stream?: "stable" | "fixed";
+  /** A union table's discriminator column and each variant's required columns, which its pipeline guards. */
+  readonly variants?: { readonly column: string; readonly required: Readonly<Record<string, readonly string[]>> };
 }
 
 /** One lakehouse as a sync takes it: its name, and each table's spec. */
@@ -60,6 +64,17 @@ export function tableSpec(table: Table): TableSpec {
     fields: table.fields,
     derived: table.derived,
     timeColumn: table.timeColumn,
+    stream: table.stream,
+    ...(table.discriminator === undefined
+      ? {}
+      : {
+          variants: {
+            column: table.discriminator.column,
+            required: Object.fromEntries(
+              table.discriminator.variants.map((variant) => [variant.value, [...variant.required]]),
+            ),
+          },
+        }),
   };
 }
 

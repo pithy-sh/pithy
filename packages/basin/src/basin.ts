@@ -7,8 +7,11 @@ import {
   Kysely,
   type KyselyPlugin,
   type PluginTransformQueryArgs,
+  type PluginTransformResultArgs,
   type QueryId,
+  type QueryResult,
   type RootOperationNode,
+  type UnknownRow,
 } from "kysely";
 import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
 import type { z } from "zod";
@@ -31,6 +34,7 @@ import { VersionUnionPlugin } from "./read/union";
 import { createSqlClient, type SqlClient, type SqlClientOptions, type SqlResult } from "./sql/client";
 import type { DedupedTables, RowOf, Table, TableSchema, VariantTables } from "./table/define";
 import { sameType } from "./table/fields";
+import { INGEST_COLUMN, INGEST_FIELD, toSnakeCase } from "./table/naming";
 import type { VersionManifest } from "./versions/manifest";
 import { type IngestOptions, type InsertResult, insertRows } from "./write/insert";
 
@@ -133,6 +137,21 @@ export interface Basin<T extends readonly Table[]> {
 class CamelCaseResults extends CamelCasePlugin {
   override transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
     return args.node;
+  }
+
+  /**
+   * `select *` over a version branch returns the ingest column as `__ingest_ts`, which is the row's `ingestTs`. An
+   * earlier case mapping may already have spelled it `_IngestTs`.
+   */
+  override async transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {
+    const spellings = [INGEST_COLUMN, this.camelCase(INGEST_COLUMN)];
+    const rows = args.result.rows.map((row) => {
+      const found = spellings.find((key) => key in row);
+      if (found === undefined) return row;
+      const { [found]: ingest, ...rest } = row;
+      return { ...rest, [toSnakeCase(INGEST_FIELD)]: ingest };
+    });
+    return super.transformResult({ ...args, result: { ...args.result, rows } });
   }
 }
 

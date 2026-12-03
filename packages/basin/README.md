@@ -46,7 +46,7 @@ export const pageViews = defineTable({
 });
 ```
 
-Sync it from your deploy, with a token holding Basin Pipelines Edit and Basin Catalog Edit, on a bucket with Basin Catalog enabled:
+Sync it from your deploy, with a token holding Basin Pipelines Edit and Send, Basin Catalog Edit and Basin SQL Read, on a bucket with Basin Catalog enabled. A schema change sends a marker row through the stream and reads it back, which is what Send and SQL Read are for:
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… \
@@ -55,11 +55,11 @@ CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… \
 
 Set `BASIN_CATALOG_TOKEN` as well when the sinks should write the catalog with a token other than `CLOUDFLARE_API_TOKEN`.
 
-`basin sync` is a small bin over `sync()`. It writes `basin.versions.json`, the version manifest. Commit it, or store it wherever suits: the runtime reads it, so it knows every table it reads with no lookup. Point the Worker's stream binding at the newest version's `streamId` in that file:
+`basin sync` is a small bin over `sync()`. It writes `basin.versions.json`, the version manifest. Commit it, or store it wherever suits: the runtime reads it, so it knows every table it reads with no lookup. Point the Worker's stream binding at the table's `streamId` in that file. A table keeps [one stream for life](#one-stream-for-life), so you set it once:
 
 ```jsonc
 // wrangler.jsonc
-{ "pipelines": [{ "binding": "PAGE_VIEWS", "stream": "<streamId from basin.versions.json>" }] }
+{ "pipelines": [{ "binding": "PAGE_VIEWS", "stream": "<the table's streamId from basin.versions.json>" }] }
 ```
 
 Then write and query:
@@ -128,6 +128,8 @@ One Zod object is the table: the stream schema, the Iceberg table the sink creat
 | `z.array(x)` | `list` of x |
 | `z.object({…})` | `struct` |
 
+On a [stable stream](#one-stream-for-life), the default, a `list` holds numbers or booleans. A list of strings, timestamps, `json`, lists or structs comes through the generated pipeline with each element still JSON-encoded, and `binary` has no JSON form, so `defineTable` refuses either, naming the field, its type and the `stream: "fixed"` opt-out, inside a struct too. Structs may nest, holding anything else in the table above.
+
 Every field is present on every row. `.nullable()` is the only nullable form: `.optional()` and `.nullish()` are refused, naming the field, because a stream field is `required` or not and has no third state. A `z.date()` is a `timestamp`, never an epoch number, so it compares and orders as a timestamp in Basin SQL.
 
 A `z.discriminatedUnion` is one physical table holding every variant's fields, each nullable outside its own variant. Queries see the base table for cross-variant reads, and one virtual table per variant, named `<variant><Table>`, which adds the discriminator predicate itself and types only that variant's columns. `insert()` validates each row against its own variant.
@@ -162,13 +164,13 @@ A bound on its time field prunes its files by itself, so its reads take no `__in
 
 ## Versions
 
-A stream's schema cannot change and a sink cannot write to an existing table, so the schema's hash names the physical table: `page_views__a3f19c2d`. `sync()`:
+A sink cannot write to an existing table and a pipeline's SQL cannot change, so the schema's hash names the physical table: `page_views__a3f19c2d`. `sync()`:
 
 - creates what is missing, finding streams, sinks and pipelines by name first, and counts a delete of one already gone as done, so a run cut short is finished by the next;
-- mints a new stream, `basin-catalog` sink, pipeline and hashed table when the schema changes, and appends it to the manifest;
-- retires the superseded version's stream, sink and pipeline once the new one is live, keeping its table, which reads still reach. An account holds 20 of each. Pass `retire: false` (`--keep-superseded`) while writers still send to the old stream, and sync again once they have moved: rows sent to a deleted stream are lost;
+- mints a new `basin-catalog` sink, pipeline and hashed table when the schema changes, behind the table's one stream, and appends it to the manifest. A `stream: "fixed"` table gets a new stream too;
+- retires the superseded version's sink and pipeline once [the cutover](#the-cutover) is proven, keeping its table, which reads still reach. A `stream: "fixed"` table retires its stream too, once the new one is live: pass `retire: false` (`--keep-superseded`) while writers still send to the old stream, and sync again once they have moved, since rows sent to a deleted stream are lost. On a stable stream, `retire: false` keeps the old sink and pipeline running after the cutover;
 - drops a superseded version whose table never received a row;
-- moves a version to newest when the schema changes back to it, so the manifest lists each table once. A stream table's version takes back its write path when it was kept with `retire: false`, and is refused when it was retired with rows, since no sink can write its table again: change the schema to mint a new version;
+- moves a version to newest when the schema changes back to it, so the manifest lists each table once. A `stream: "fixed"` table's version takes back its write path when it was kept with `retire: false`, and is refused when it was retired with rows, since no sink can write its table again: change the schema to mint a new version. A stable-stream table refuses any schema changed back, since reads split its versions on each cutover;
 - applies each table's maintenance. A change to maintenance alone updates settings and mints no version. Table snapshot expiration needs it on for the whole catalog first;
 - does nothing against an unchanged schema;
 - creates a [derived table](#derived-tables) through Basin Catalog, with no stream, sink or pipeline, and creates it again when a run was cut short before the catalog had it.
@@ -177,7 +179,7 @@ A `basin-catalog` sink always partitions `day(__ingest_ts)` and accepts no parti
 
 ## Reads
 
-`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then. A table none of whose versions has a table yet reads as an empty one, with every current column at its type: a read returns no rows, a count returns 0, a join behaves as against a table with no rows and an `EXISTS` on it is false. Basin is asked for each version, answers that it is not there, and is not asked again for a minute; queries already in flight when it answers are run again without it. A query that reads nothing else is answered with no request, its `requestId` empty, since Basin refuses a query that names no table. The guards refuse on it what they refuse on a table with rows. A filter, a grouping or a selected column over no rows is never evaluated, so any expression is answered there. The local answer evaluates values only where a row exists: the one row an aggregate with no `GROUP BY` returns, its `HAVING`, a select with no `FROM`, a `LIMIT` or `OFFSET`, and a row a common table expression makes. There it refuses, as a `query` error naming the shape, what it cannot evaluate: raw SQL other than one aggregate call such as `count(*)` or a literal, a function other than an aggregate, `coalesce`, `ifnull`, `nvl`, `nullif`, `abs`, `ceil`, `floor` and `round`, a window function, and a division with a remainder or by zero. It also refuses a join that keeps a row of its other side, such as a left join from a common table expression, and a filter, a grouping, an aggregate or a computed column over such a row. A query that also reads a table with rows goes to Basin, which answers all of these. A manifest that lists one table twice still reads it once. A latest-wins or deduped read pushes less, as [Latest wins and dedupe keys](#latest-wins-and-dedupe-keys) says.
+`createBasin()` gives a Kysely surface over `kysely-basin`. A table with one version is read in place, unless a stable stream writes it: that version is read through a branch of its own, so its marker rows are left out and `select *` never sees the marker column. A table with more is a `UNION ALL` of one branch per version, each projected to the current shape: a column a version lacks is `NULL` cast to its type, or a bare `NULL` for a `list` or a `struct`, and a column whose type changed is cast to its current one. Every predicate that reads only that table is emitted inside each branch, never as an outer `WHERE` around the union, so every branch prunes, and it reads each version's columns the same way: a filter on a column an older version lacks compares `NULL` there. A table on the side of a join that can come back `NULL`, or one a right or full join keeps whole, takes only its discriminator and its ingest bound inside. Its other `WHERE` terms stay outside, where they still drop the rows they should. A version `sync()` just minted has no table until its first rows land, and reads leave it out until then. A table none of whose versions has a table yet reads as an empty one, with every current column at its type: a read returns no rows, a count returns 0, a join behaves as against a table with no rows and an `EXISTS` on it is false. Basin is asked for each version, answers that it is not there, and is not asked again for a minute; queries already in flight when it answers are run again without it. A query that reads nothing else is answered with no request, its `requestId` empty, since Basin refuses a query that names no table. The guards refuse on it what they refuse on a table with rows. A filter, a grouping or a selected column over no rows is never evaluated, so any expression is answered there. The local answer evaluates values only where a row exists: the one row an aggregate with no `GROUP BY` returns, its `HAVING`, a select with no `FROM`, a `LIMIT` or `OFFSET`, and a row a common table expression makes. There it refuses, as a `query` error naming the shape, what it cannot evaluate: raw SQL other than one aggregate call such as `count(*)` or a literal, a function other than an aggregate, `coalesce`, `ifnull`, `nvl`, `nullif`, `abs`, `ceil`, `floor` and `round`, a window function, and a division with a remainder or by zero. It also refuses a join that keeps a row of its other side, such as a left join from a common table expression, and a filter, a grouping, an aggregate or a computed column over such a row. A query that also reads a table with rows goes to Basin, which answers all of these. A manifest that lists one table twice still reads it once. A latest-wins or deduped read pushes less, as [Latest wins and dedupe keys](#latest-wins-and-dedupe-keys) says.
 
 Rows come back in the shape the Zod object holds: a `timestamp` is a `Date`, inside a list or a struct too, a struct's keys are camelCase, and a `json` value Basin returns as a string is parsed, its keys as written.
 
@@ -203,6 +205,51 @@ Both compile to `QUALIFY row_number() OVER (PARTITION BY <key> ORDER BY … DESC
 So a branch takes only what cannot drop a key's newest copy. `fixedPerKey` names a non-nullable `z.date()` field every copy of a key holds the same value in, such as a session's start. A bound on it that reads no other column goes into each branch widened by `maxLateness` on both sides, with the `__ingest_ts` bound the widened bound implies. Every other filter, the variant's discriminator included, stays outside the `QUALIFY`, so it filters the newest rows. A filter that matches only a key's older copy returns nothing for that key. A table that declares no `fixedPerKey` pushes no bound into any branch, and its reads scan every version.
 
 Latest-wins and dedupe reads are window reads. Basin SQL may refuse a window function under its query budget with HTTP 400, so bound them on `fixedPerKey`.
+
+## One stream for life
+
+A stream table gets one schema-less stream, `<prefix>_<namespace>_<table>_stream`, created once. Each version gets its own pipeline and `basin-catalog` sink behind it. A schema change adds a pipeline and sink and retires only the old pair once the cutover is done. The stream, and every Worker's binding to it, never changes. `stream: "fixed"` on `defineTable` keeps a stream per version instead.
+
+### The wire format
+
+A schema-less stream has one column, `value json required`. Every row is sent as `{ "value": row }`: `insert()` wraps each one, over a binding and over HTTP. A bare row is accepted, `200 committed`, and then dropped without a word, so send through `insert()`, or wrap rows yourself.
+
+```jsonc
+// POST https://<streamId>.ingest.cloudflare.com
+[{ "value": { "tenant_id": "acme", "page": "/pricing", "occurred_at": "2026-12-02T10:00:00.000Z" } }]
+```
+
+`insert()`'s Zod check is the real gate. Each version's pipeline SQL is generated from its fields and is the backstop: a string is read with `value->>'f'`, every other scalar with `TRY_CAST(value->>'f' AS <type>)`, a `json` with `value->'f'`, a list with `TRY_CAST(extract_json(…) AS <type>[])` and a struct with `named_struct`. Every column of the table is nullable. A value that does not fit its type becomes `NULL` instead of failing the pipeline, which a plain `CAST` would do for every row after it. Each required field is guarded `IS NOT NULL`, so a row missing one is dropped. In a union, a variant's required field is guarded only for its own variant, and the discriminator always:
+
+```sql
+WHERE value->>'__basin_marker' IS NOT NULL
+   OR (value->>'event_type' IS NOT NULL AND (value->>'event_type' <> 'click' OR value->>'element' IS NOT NULL) AND …)
+```
+
+A `json` value that is `null` or missing is stored as the text `null`, which reads back as `null`.
+
+### The cutover
+
+Once the new pipeline and sink exist, `sync()` records T, the new pipeline's creation time, and sends one marker row through the stream, carrying the reserved hidden field `__basin_marker`. Both pipelines get every row, so the marker lands in both tables. The old pipeline and sink are retired only once it has. A quiet table completes the cutover on the marker alone, and a pipeline that fails without a word cannot slip through. A marker that has not landed in ten minutes, `cutoverTimeoutMs`, fails the sync, naming the pipeline and its status, and keeps both pipelines running: fix the pipeline and sync again.
+
+The manifest records the stream id and each version's cutover T. A read takes the old version for `__ingest_ts < T` and the new one for `__ingest_ts >= T`, so the overlap, when both tables hold the same rows, reads each row once. A version whose table Basin reports missing splits nothing: the version before it reads past its T, so a row a version holds is never hidden by a split it cannot see, and a table with no version left reads as empty. The ingest-day pruning bound stays inside every version branch. Every read leaves marker rows out.
+
+A [backfill](#k-backfilling-history) is the one exception to the split. It writes its rows into the newest version alone, each at its own time, which is usually before that version's T. Each stable version's table carries a second hidden column, `__basin_backfill`, which the pipeline always writes `NULL` and a backfill writes `true`, and each side of the split also passes a row that carries it: the newest version reads `(__ingest_ts >= T OR __basin_backfill = TRUE)`. A backfilled row is in one version only, so it is still read once. Neither hidden column is ever projected, so `select *` returns neither.
+
+### The shape rules, and the deploy order
+
+Writers on the old shape keep sending through the overlap and while the new writer deploy rolls out, and the new pipeline drops a row missing a required field. So on a stable stream, `sync()` refuses a version that adds a required field, makes an existing one required, or changes the type of one that stays required, naming the field: add it `.nullable()`. Removing a field, or relaxing one, is allowed. In a union, the same rules hold within each variant that already existed, so `sync()` refuses making a field required in one, naming the field and the variant. Relaxing a field in a variant, or adding a variant with required fields of its own, mints a new version, since each variant's guard is part of the pipeline.
+
+1. Change the Zod object and sync, until the cutover is done.
+2. Then deploy the writers on the new shape. Their binding has not changed.
+
+### Tables made before
+
+A table whose newest version has a typed stream of its own keeps it until its schema next changes. That change moves it onto a stable stream: the new version's pipeline waits for its marker, and the old version's stream, sink and pipeline retire as a `fixed` table's do. Its binding moves once, to the stable stream, so deploy its writers after that sync, or sync with `retire: false` first. `stream: "fixed"` keeps today's stream per version for good.
+
+### What an account holds
+
+An account holds 20 streams, 20 sinks and 20 pipelines. A stable stream ends stream churn, but sinks and pipelines still scale with tables times environments, and a cutover holds two of each for its table until it is done. Five tables in three environments take 15 streams, 15 sinks and 15 pipelines, and leave room for five cutovers at once. A feature environment with a lakehouse takes one of each per table more. Past that, the limit is yours to ask Cloudflare to raise.
 
 ## Examples
 
@@ -381,7 +428,7 @@ const [{ signups }] = await basin.db
 
 ### F. Schema evolution
 
-Add a nullable `mode` to a table and sync. The second version gets its own stream, sink and table, and the first keeps its table:
+Add a nullable `mode` to a table and sync. The second version gets its own sink, pipeline and table behind the same stream, and the first keeps its table:
 
 ```ts
 const GameEvent = z.object({
@@ -410,7 +457,7 @@ select "player_id", "score", "mode" from (
 ) as "game_events"
 ```
 
-Rows from the first version read `mode` as `null`. Nothing is backfilled, and nothing is lost.
+Rows from the first version read `mode` as `null`. Nothing is backfilled, and nothing is lost. On a stable stream each branch also carries its side of the cutover, `__ingest_ts < T` in the first and `__ingest_ts >= T` in the second, and `__basin_marker is NULL`. Each side of the cutover also passes `__basin_backfill = TRUE`, the rows a [backfill](#k-backfilling-history) wrote.
 
 ### G. Aggregate, then hydrate
 
@@ -683,7 +730,7 @@ const day = await basin.db
 - **One commit per day.** Rows are grouped by the UTC day of their time field, oldest first, and each day is one copy-on-write commit that asserts the snapshot it was built on. A live sink committing to the same table makes the commit refuse with 409, and the day is staged again on the new snapshot, as a [delete](#how-a-delete-runs) is, so no row is lost or doubled. Only that day's files are read, and a backfill day is a partition the sink also writes into when it holds live rows, as it does during a cutover with dual writes.
 - **A rerun leaves one copy.** On a table with a `latestWins` or `dedupe` key, a day's commit replaces that day's rows carrying a written key, so plain reads see one copy as well as keyed ones. Two rows of one batch with the same key keep one, as a read would, even when they fall on two days: the highest `orderBy`, or the last given. A table with neither key is refused unless you pass `append: true`, which accepts every row again on a rerun.
 - **A newer copy wins.** On a `latestWins` table, a backfilled row replaces the copies of its key already in its day only when a read would keep it over each of them: a higher `orderBy`, or an equal one and a later `__ingest_ts`. Otherwise those copies stay, the row is not written, and it counts in `rowsSuperseded` and that day's `supersededRows`. A live row is never replaced by an older one.
-- **It writes the newest version.** Rows are shaped by the table's current Zod object and go to its newest version, so the read union serves them like any other. A manifest whose newest version predates the Zod object is refused: sync first. A newest version whose table the sink has not made yet is refused too, since a sink cannot write a table something else created: insert through the live path, wait for the first rows to land, then backfill.
+- **It writes the newest version.** Rows are shaped by the table's current Zod object and go to its newest version, so the read union serves them like any other. On a stable-stream table that version reads only rows ingested from its [cutover](#the-cutover) on, so each backfilled row carries `__basin_backfill = true` and is read whatever its day, and the cutover's marker row is never replaced. A manifest whose newest version predates the Zod object is refused: sync first. A newest version whose table the sink has not made yet is refused too, since a sink cannot write a table something else created: insert through the live path, wait for the first rows to land, then backfill.
 - **A dry run writes nothing.** `{ dryRun: true }` reports the rows per day and the version they would go to, and needs no writer.
 - **A failure says what landed.** Days commit one at a time, so a failure partway names the days already committed. On a keyed table rerun the whole batch; on an append, rerun only the days that did not land. `BasinError.retryable` is true for an edge failure, no answer, and a table that moved under every attempt.
 - **JSON in.** `rowFromJson(table, value)` from `src/backfill/backfill` turns the ISO timestamps of a row read from JSON, such as a line of an NDJSON export, into the `Date`s the Zod object takes.
@@ -753,15 +800,16 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 
 ### What it does
 
-- `sync(tables)` versions tables as `sync()` does on Basin: the schema hash names the table, a change mints a version and the old one keeps its table, an old version that never received a row is dropped, and a schema changed back moves its version to newest. Reads union every version. It restores a version that was retired with rows, where `sync()` on Basin refuses one, since no sink can write its table again.
+- `sync(tables)` versions tables as `sync()` does on Basin: the schema hash names the table, a change mints a version and the old one keeps its table, an old version that never received a row is dropped, and a `stream: "fixed"` table's schema changed back moves its version to newest. Reads union every version. It restores a `stream: "fixed"` version that was retired with rows, where `sync()` on Basin refuses one, since no sink can write its table again.
 - `sync(tables)` creates each table's namespace. A version's table appears with its first rows, as a sink creates it, with the hidden `__ingest_ts` column. Until then a query on it answers Basin's 404 `iceberg table not found`, and the client leaves that version out, or reads a table with no version left as empty, as it does on Basin.
 - Rows are queryable the moment they are committed. On Basin, at the 60-second roll `sync()` sets by default, that took 95 to 130 seconds when measured.
-- A row the stream schema refuses is accepted and dropped, as Basin drops it. `insert()` validates first, so this reaches only raw ingest.
+- A row a `stream: "fixed"` table's stream schema refuses is accepted and dropped, as Basin drops it. `insert()` validates first, so this reaches only raw ingest.
 - Tables carry the same `namespace.table_name` as on Basin.
 - The SQL route runs `kysely-basin`'s syntax guard on every query and runs one read-only statement, refusing the rest with Basin's status, code and `invalid SQL:` or `invalid query:` prefix. `TABLESAMPLE`, which Basin accepts and ignores, is refused here as the guard refuses it. `NOT IN (subquery)` runs against a column some synced table requires, as `createBasin` declares those columns non-nullable.
 - It reads its own tables and nothing else: a file path in `FROM`, quoted either way, is refused, as Basin reads tables only.
 - Every request must carry the emulator's bearer token, and it listens on `127.0.0.1` only.
 - `stream(table)` is a stand-in for a Worker's stream binding, for tests that run in Node: pass it as `ingest: { bindings: { pageViews: emulator.stream("pageViews") } }`.
+- A stable-stream table keeps one stream id for life here too. Its ingest route and binding take `{ "value": row }` and read it as the generated pipeline does: a bare row dropped, a bad value `NULL`, a row missing a required field dropped, a variant's required fields guarded for that variant, and a marker row kept, which reads leave out. The shape rules hold, and a schema changed back is refused, as on Basin. The cutover is instant, the old version stopping as the new one starts, so no row lands in both and no cutover time is recorded.
 - `deleter` makes each deletion example D makes on Basin: pass it as `createDeletes({ deleter: emulator.deleter })`. Rows go at once.
 - `sync(tables)` creates a derived table at once, with no stream, as Basin Catalog does, and `writer` replaces a window of it in one transaction: pass it as `createBasin({ writer: emulator.writer })` and `materialize()` runs as example I runs on Basin.
 - `backfill()` through the same `writer` stores each row's `__ingest_ts` as its own time and replaces a keyed day in one transaction, keeping a latest-wins copy a read prefers, as example K runs on Basin. Like Basin, it refuses a version whose table no row has created yet.
@@ -775,7 +823,8 @@ Each is plain `fetch`, injectable for tests, with every response parsed by Zod. 
 
 - `createSqlClient()` (`src/sql/client`): Basin SQL. It sends `{ warehouse, query }` and nothing else. Every result carries `bytesScanned` and `durationMs`, which `createBasin({ onQuery })` reports per query. Error `80001`, a 5xx and a request with no answer are retried with doubling backoff. `concurrency` (default 8) holds a dashboard's parallel queries to a set number. `cache`, when given, is consulted with the compiled SQL, values inlined, so a window wholly in the past can be served from it. Basin has no response cap and no cursor, so every query is bounded by the byte guard, `maxResponseBytes` (default 16 MB): add a `LIMIT` to stay under it.
 - `createCatalogClient()` (`src/catalog/client`): Basin Catalog's settings and maintenance, and its Iceberg REST namespaces and tables. A table loaded to write and a commit keep a 64-bit snapshot id exact.
-- `createPipelinesClient()` (`src/pipelines/client`): streams, `basin-catalog` sinks and pipelines.
+- `createPipelinesClient()` (`src/pipelines/client`): streams, typed or schema-less, `basin-catalog` sinks and pipelines. `stablePipelineSql()` (`src/pipelines/stableSql`) generates a stable-stream version's pipeline SQL.
+- `createCutoverProbe()` (`src/sync/cutover`): what `sync()` sends a cutover's marker row through, over HTTP ingest, and looks for it with, over Basin SQL. Pass your own as `cutover`.
 - `createCatalogWriter()` (`src/materialize/catalog`): the writer `materialize()` and `backfill()` commit through.
 
 The Iceberg write path is `src/iceberg/`, on icebird, pinned to an exact version since its writes are marked experimental. `commitWithRetry()` (`src/iceberg/commit`) loads a table, has a `stage` function write its Parquet and manifests against the current snapshot, and commits through Basin Catalog asserting that snapshot, staging again on the fresh one when the table moved. `createR2Storage()` (`src/iceberg/storage`) reads and writes the table's files with the vended credentials. `stageRowDelete()` (`src/iceberg/rowDelete`) is the stage a delete runs, `stageOverwrite()` (`src/iceberg/overwrite`) the one `materialize()` runs and `stageBackfill()` (`src/iceberg/backfill`) the one each day of a backfill runs, all copy-on-write over one snapshot builder (`src/iceberg/stage`).
@@ -807,6 +856,8 @@ A query `kysely-basin` refuses before sending throws its `BasinSqlError`.
 ## Tests against a real account
 
 `bun run test:integration` runs the live suite when `BASIN_LIVE_ACCOUNT_ID` and `BASIN_LIVE_TOKEN` are set, and skips it otherwise. The token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read, and Basin Pipelines Edit and Send. The suite makes a bucket, syncs, inserts, reads across two versions, reads a key with a copy in each version through a latest-wins and a deduped read, reads a synced table with no rows yet as empty, retires the old write path, runs a row delete and a partition drop on the sink-fed table and checks the pipeline still writes after them, then deletes everything it made.
+
+`src/stable.integration.test.ts` needs the same token plus Workers Scripts Edit, since it deploys a throwaway Worker. It syncs a union table holding every field type a stable stream carries, inserts rows and reads them back typed, sends a bad value, a row missing a required field, a click without its variant's field and a bare row, and checks the pipeline keeps writing. It deploys a Worker with a stream binding to a stable table's stream and writes through it with `insert()`: the wrapped row lands and a bare row is dropped. Then it cuts a second table over to a new version while a writer keeps sending, checks the stream id held, and reads every row exactly once, with no marker row. It deletes the Worker with everything else it made.
 
 `src/materialize/materialize.integration.test.ts` needs only R2 Storage Edit, Basin Catalog Edit and Basin SQL Read. It syncs two derived tables, writes three days of rows into one through Basin Catalog, materializes their daily rollup into the other, runs one window twice and reads one row per grain, checks Basin SQL reads the catalog-created table and that a one-day query reads one day's file of three, then deletes the bucket.
 

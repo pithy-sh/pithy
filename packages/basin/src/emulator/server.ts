@@ -134,7 +134,12 @@ async function ingest(routes: EmulatorRoutes, response: ServerResponse, stream: 
     return;
   }
   await routes.store.append(
-    { namespace: stream.namespace, table: stream.tableName, fields: stream.fields },
+    {
+      namespace: stream.namespace,
+      table: stream.tableName,
+      fields: stream.fields,
+      ...(stream.stable === undefined ? {} : { stable: stream.stable }),
+    },
     body.data,
     routes.now(),
   );

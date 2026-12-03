@@ -203,6 +203,87 @@ describe("backfill on the local Basin", () => {
     ]);
   });
 
+  it("on a stable table after a cutover, serves rows backfilled older than the cutover from the newest version, in plain and deduped reads", async () => {
+    let clock = new Date("2026-12-02T09:00:00.000Z");
+    const emulator = await startBasinEmulator({ ephemeral: true, now: () => clock });
+    running = emulator;
+    const older = defineTable({
+      name: "conversions",
+      namespace: "analytics",
+      schema: Conversion.omit({ revenue: true }),
+      timeField: "occurredAt",
+      tenantField: "tenantId",
+      dedupe: { key: "eventId", fixedPerKey: "occurredAt" },
+    });
+    const first = await emulator.sync([older]);
+    await createBasin({
+      tables: [older],
+      versions: first,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+    }).insert("conversions", [
+      { eventId: "old", tenantId: "acme", sessionId: "s0", goal: "signup", occurredAt: clock },
+    ]);
+    const synced = await emulator.sync([conversions]);
+    const cutover = new Date("2026-12-02T10:00:00.000Z");
+    clock = NOW;
+    const entry = synced.tables.conversions;
+    if (entry === undefined) throw new Error("conversions was not synced");
+    expect(entry.versions.map((version) => version.stream)).toEqual(["stable", "stable"]);
+    // The emulator cuts over at once; a cutover time is what Basin records once the marker has landed in both tables.
+    const versions = {
+      ...synced,
+      tables: {
+        ...synced.tables,
+        conversions: {
+          ...entry,
+          versions: entry.versions.map((version, index) =>
+            index === 1 ? { ...version, cutoverAt: cutover.toISOString() } : version,
+          ),
+        },
+      },
+    };
+    const basin = createBasin({
+      tables: [conversions],
+      versions,
+      sql: emulator.sql,
+      ingest: { token: emulator.token },
+      writer: emulator.writer,
+      now: () => NOW,
+    });
+    await basin.insert("conversions", [conversion("live", NOW)]);
+    await basin.backfill("conversions", [
+      { ...conversion("e1", at(1, 9)), revenue: 12.5 },
+      conversion("e2", at(3, 12)),
+    ]);
+    await basin.backfill("conversions", [{ ...conversion("e1", at(1, 9)), revenue: 12.5 }]);
+
+    for (const table of ["conversions", "conversionsDeduped"] as const) {
+      const read = await basin.db
+        .selectFrom(table)
+        .select(["eventId", "revenue"])
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", at(1, 0))
+        .where("occurredAt", "<", new Date(NOW.getTime() + 60_000))
+        .orderBy("eventId")
+        .execute();
+      expect(read).toEqual([
+        { eventId: "e1", revenue: 12.5 },
+        { eventId: "e2", revenue: null },
+        { eventId: "live", revenue: null },
+        { eventId: "old", revenue: null },
+      ]);
+    }
+    const pastDay = await basin.db
+      .selectFrom("conversions")
+      .select("eventId")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", at(3, 0))
+      .where("occurredAt", "<", at(4, 0))
+      .execute();
+    expect(pastDay).toEqual([{ eventId: "e2" }]);
+  });
+
   it("refuses a version whose table the sink has not made yet", async () => {
     const emulator = await started();
     const versions = await emulator.sync([conversions]);

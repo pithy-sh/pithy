@@ -55,7 +55,13 @@ describe("derivedTableSpec", () => {
   });
 
   it("refuses a table a sink writes", () => {
-    const stream = defineTable({ name: "rollup", namespace: "analytics", schema: Row, timeField: "day" });
+    const stream = defineTable({
+      name: "rollup",
+      namespace: "analytics",
+      schema: Row,
+      timeField: "day",
+      stream: "fixed",
+    });
     expect(() => derivedTableSpec(stream)).toThrow(/rollup is not derived/);
   });
 });

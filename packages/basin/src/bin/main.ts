@@ -32,9 +32,10 @@ Creates what is missing for every table the module exports, mints a version on a
   --bucket           The bucket holding Basin Catalog.
   --prefix           Starts every stream, sink and pipeline name, such as shop_prod.
   --keep-superseded  Keep a superseded version's stream, sink and pipeline. Sync again once writers have moved.
+                     A stable-stream table's stream is never retired; this keeps the old pipeline and sink.
   --json             One JSON line on stdout.
 
-Environment: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pipelines Edit and Catalog Edit), and BASIN_CATALOG_TOKEN for the sinks when it differs.`;
+Environment: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pipelines Edit and Send, Catalog Edit, SQL Read), and BASIN_CATALOG_TOKEN for the sinks when it differs.`;
 
 const VERBS: Record<SyncAction["action"], string> = {
   "create-stream": "Created stream",
@@ -49,6 +50,7 @@ const VERBS: Record<SyncAction["action"], string> = {
   "drop-empty-version": "Dropped empty version",
   "set-maintenance": "Set maintenance on",
   "maintenance-waits-for-table": "Maintenance waits for the first rows of",
+  cutover: "Cut over to",
 };
 
 function isTable(value: unknown): value is Table {

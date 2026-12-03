@@ -299,6 +299,7 @@ describe("rowFromJson", () => {
         })
         .describe("A row."),
       timeField: "occurredAt",
+      stream: "fixed",
     });
     const row = rowFromJson(Nested, {
       occurredAt: "2026-11-01T09:00:00.000Z",

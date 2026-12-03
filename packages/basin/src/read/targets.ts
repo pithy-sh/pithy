@@ -58,10 +58,16 @@ export function readTargets(tables: readonly Table[], manifest: VersionManifest)
         `${table.name} is in namespace ${table.namespace}, but the manifest has ${entry.namespace}. Run sync().`,
       );
     }
-    const versions: ReadVersion[] = entry.versions.map((version) => ({
-      tableName: version.tableName,
-      fields: version.fields,
-    }));
+    const versions: ReadVersion[] = entry.versions.map((version, index) => {
+      const next = entry.versions[index + 1];
+      return {
+        tableName: version.tableName,
+        fields: version.fields,
+        marker: version.stream === "stable",
+        ...(typeof version.cutoverAt === "string" ? { from: new Date(version.cutoverAt) } : {}),
+        ...(typeof next?.cutoverAt === "string" ? { until: new Date(next.cutoverAt) } : {}),
+      };
+    });
     const window = latestWindow(table);
     const dedupe = table.dedupe;
     const addWithTwin = (target: ReadTarget) => {

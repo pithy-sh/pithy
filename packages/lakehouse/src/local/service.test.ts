@@ -176,6 +176,82 @@ describe("startLocalLakehouses", () => {
     expect(reports[0]?.tables).toEqual([{ table: "pageViews", tableName: expect.any(String), minted: true }]);
   });
 
+  test("keeps a stable-stream table's stream id locally across a schema change, as on Basin", async () => {
+    const { service } = await started();
+    const manifest = async () =>
+      (await (
+        await fetch(`${service.origin}/versions/lakehouse-analytics`, {
+          headers: { authorization: `Bearer ${service.token}` },
+        })
+      ).json()) as { tables: Record<string, { versions: { streamId: string | null; stream?: string }[] }> };
+    const before = (await manifest()).tables.pageViews?.versions.at(-1);
+    expect(before?.stream).toBe("stable");
+    const Wider = pageViews.schema.extend({ campaign: z.string().nullable().describe("The campaign.") });
+    const wider = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: Wider,
+      timeField: "occurredAt",
+      tenantField: "tenantId",
+    });
+    await service.sync([defineLakehouse({ name: "analytics", tables: [wider] })]);
+    const after = (await manifest()).tables.pageViews?.versions.at(-1);
+    expect(after?.streamId).toBe(before?.streamId);
+    const Stricter = pageViews.schema.extend({ campaign: z.string().describe("The campaign.") });
+    const stricter = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: Stricter,
+      timeField: "occurredAt",
+      tenantField: "tenantId",
+    });
+    await expect(service.sync([defineLakehouse({ name: "analytics", tables: [stricter] })])).rejects.toThrow(
+      /makes the field campaign required/,
+    );
+  });
+
+  test("carries a union table's variants to the local Basin, which records them and holds each variant to its own", async () => {
+    const { service } = await started();
+    const clicks = (element: z.ZodType) =>
+      defineTable({
+        name: "interactions",
+        namespace: "analytics",
+        timeField: "occurredAt",
+        schema: z.discriminatedUnion("eventType", [
+          z.object({
+            occurredAt: z.date().describe("When."),
+            eventType: z.literal("pageView").describe("A page view."),
+            page: z.string().describe("The path."),
+          }),
+          z.object({
+            occurredAt: z.date().describe("When."),
+            eventType: z.literal("click").describe("A click."),
+            element,
+          }),
+        ]),
+      });
+    const loose = clicks(z.string().nullable().describe("The element clicked."));
+    await service.sync([defineLakehouse({ name: "events", tables: [loose] })]);
+    const response = await fetch(`${service.origin}/versions/lakehouse-events`, {
+      headers: { authorization: `Bearer ${service.token}` },
+    });
+    const manifest = (await response.json()) as {
+      tables: Record<string, { versions: { variants?: { column: string; required: Record<string, string[]> } }[] }>;
+    };
+    expect(manifest.tables.interactions?.versions.at(-1)?.variants).toEqual({
+      column: "event_type",
+      required: {
+        pageView: expect.arrayContaining(["event_type", "page"]),
+        click: expect.not.arrayContaining(["element"]),
+      },
+    });
+    const strict = clicks(z.string().describe("The element clicked."));
+    expect(strict.fields).toEqual(loose.fields);
+    await expect(service.sync([defineLakehouse({ name: "events", tables: [strict] })])).rejects.toThrow(
+      /makes the field element required in the click variant/,
+    );
+  });
+
   test("runs another process's materialization and delete against the files it holds open", async () => {
     const { service } = await started();
     const sent: unknown[][] = [];

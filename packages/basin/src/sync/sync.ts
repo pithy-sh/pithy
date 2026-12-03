@@ -17,16 +17,27 @@ import {
   type Sink,
   type Stream,
 } from "../pipelines/client";
+import { stablePipelineSql } from "../pipelines/stableSql";
 import type { Fetch } from "../rest/http";
 import type { Table, TableMaintenance } from "../table/define";
+import { MARKER_COLUMN } from "../table/naming";
 import {
   EMPTY_MANIFEST,
   HASH_LENGTH,
+  manifestHash,
   type TableVersion,
   type VersionManifest,
   versionHash,
   versionTableName,
 } from "../versions/manifest";
+import {
+  awaitMarker,
+  type CutoverProbe,
+  createCutoverProbe,
+  DEFAULT_CUTOVER_INTERVAL,
+  DEFAULT_CUTOVER_TIMEOUT,
+} from "./cutover";
+import { assertShape } from "./shape";
 
 /** One thing `sync()` did, or would have to do. */
 export interface SyncAction {
@@ -43,7 +54,8 @@ export interface SyncAction {
     | "retire-stream"
     | "drop-empty-version"
     | "set-maintenance"
-    | "maintenance-waits-for-table";
+    | "maintenance-waits-for-table"
+    | "cutover";
   /** The resource or table it acted on. */
   readonly name: string;
 }
@@ -62,7 +74,10 @@ export interface SyncOptions {
   readonly accountId: string;
   /** The bucket holding the catalog. Basin Catalog must be enabled on it. */
   readonly bucket: string;
-  /** A token with Basin Pipelines Edit and Basin Catalog Edit. */
+  /**
+   * A token with Basin Pipelines Edit and Basin Catalog Edit. A stable-stream table's cutover also sends its marker
+   * row with it and reads it back, so it needs Basin Pipelines Send and Basin SQL Read too.
+   */
   readonly token: string;
   /** The token each sink writes the catalog with. Defaults to `token`. */
   readonly catalogToken?: string;
@@ -74,7 +89,8 @@ export interface SyncOptions {
   /**
    * Whether a superseded version's stream, pipeline and sink are deleted once the new one is live.
    * Default true. An account holds 20 of each. Pass false while writers still send to the old stream,
-   * then sync again once they have moved: rows sent to a deleted stream are lost.
+   * then sync again once they have moved: rows sent to a deleted stream are lost. A stable stream is never
+   * deleted: false keeps the superseded pipeline and sink, after the cutover.
    */
   readonly retire?: boolean;
   readonly rollingPolicy?: RollingPolicy;
@@ -83,6 +99,14 @@ export interface SyncOptions {
   readonly pipelines?: PipelinesClient;
   readonly catalog?: CatalogClient;
   readonly now?: () => Date;
+  /** Sends a stable-stream cutover's marker row and sees it land. Default: HTTP ingest and Basin SQL, with `token`. */
+  readonly cutover?: CutoverProbe;
+  /** How long a cutover waits for its marker row before the sync fails, in ms. Default ten minutes. */
+  readonly cutoverTimeoutMs?: number;
+  /** How often a cutover looks for its marker row, in ms. Default fifteen seconds. */
+  readonly cutoverIntervalMs?: number;
+  /** Waits between looks. Tests pass one that advances their clock. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 const PREFIX = /^[a-z][a-z0-9_]*$/;
@@ -98,6 +122,28 @@ export function resourceNames(
   const base = `${prefix.replace(/_+$/, "")}_${table.namespace}_${table.tableName}__${hash.slice(0, HASH_LENGTH)}`;
   return { stream: `${base}_stream`, sink: `${base}_sink`, pipeline: `${base}_pipeline` };
 }
+
+/**
+ * The one stream a stable-stream table keeps for life: `<prefix>_<namespace>_<table>_stream`, with no version hash, so
+ * every version finds the same stream and a Worker's binding to it never changes.
+ */
+export function stableStreamName(prefix: string, table: Table): string {
+  if (!PREFIX.test(prefix))
+    throw new BasinError("refused", `The prefix "${prefix}" must be lowercase letters, digits and underscores.`);
+  return `${prefix.replace(/_+$/, "")}_${table.namespace}_${table.tableName}_stream`;
+}
+
+/** A union table's variants as its pipeline guards them, recorded on the version so a later one is held to them. */
+function variantsOf(table: Table): TableVersion["variants"] {
+  const discriminator = table.discriminator;
+  if (discriminator === undefined) return undefined;
+  return {
+    column: discriminator.column,
+    required: Object.fromEntries(discriminator.variants.map((variant) => [variant.value, [...variant.required]])),
+  };
+}
+
+const timer = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The table maintenance the API takes, from what a table declares. */
 export function maintenanceConfig(maintenance: TableMaintenance): MaintenanceConfig {
@@ -159,6 +205,15 @@ interface Remote {
  * never lists one table twice. A stream table's restored version takes back its write path when it was
  * never retired, and is refused when it was retired with rows, since no sink writes an existing table.
  *
+ * A stable-stream table, the default, keeps one schema-less stream for life, `<prefix>_<namespace>_<table>_stream`.
+ * Each version gets its own sink and a pipeline whose SQL is generated from its fields, both behind that stream. On a
+ * schema change it refuses a version that adds a required field or makes one required, since writers on the earlier
+ * shape keep sending through the stream. Once the new pipeline and sink exist it sends one marker row through the
+ * stream, and retires the old pair only once the marker has landed in both tables, recording the new pipeline's
+ * creation time as the version's cutover, which reads split the two versions on. A marker that has not landed within
+ * `cutoverTimeoutMs` fails the sync, naming the pipeline and its status, with both pipelines kept. A table whose newest
+ * version has a typed stream of its own keeps it until its schema next changes, which moves it onto a stable stream.
+ *
  * A derived table gets no stream, sink or pipeline. Its version's table is created at once through Basin
  * Catalog, partitioned `day(<time column>)`, and its manifest entry has no write path to name: only
  * `materialize()` writes it.
@@ -190,6 +245,115 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     return remote;
   };
 
+  let probe: CutoverProbe | undefined;
+  const cutoverProbe = () => {
+    probe ??=
+      options.cutover ??
+      createCutoverProbe({ accountId: options.accountId, bucket: options.bucket, token: options.token, ...fetch });
+    return probe;
+  };
+
+  /**
+   * Give a stable-stream table's version its write path: the table's one schema-less stream, found or created, and a
+   * sink and pipeline of its own behind it, the pipeline's SQL generated from the version's fields. When an earlier
+   * version is still live, a marker row is sent through the stream and the version is returned only once the marker
+   * has landed in both tables, so retiring the earlier one cannot lose a row. On the same stream, the version records
+   * the new pipeline's creation time as its cutover.
+   */
+  const mintStable = async (input: {
+    readonly table: Table;
+    readonly tableName: string;
+    readonly resource: { sink: string; pipeline: string };
+    readonly previous: TableVersion | undefined;
+    readonly createdAt: string;
+  }): Promise<TableVersion> => {
+    const { table, tableName, resource, previous } = input;
+    if (previous !== undefined) assertShape(previous, table);
+    const found = await loadRemote();
+    let sink = found.sinks.find((candidate) => candidate.name === resource.sink);
+    if (sink === undefined && (await catalog.tableExists(table.namespace, tableName))) {
+      throw new BasinError(
+        "refused",
+        `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
+      );
+    }
+    const streamName = stableStreamName(options.prefix, table);
+    let stream = found.streams.find((candidate) => candidate.name === streamName);
+    if (stream === undefined) {
+      stream = await pipelines.createStream(streamName);
+      found.streams.push(stream);
+      actions.push({ table: table.name, action: "create-stream", name: streamName });
+    }
+    if (sink === undefined) {
+      sink = await pipelines.createSink({
+        name: resource.sink,
+        bucket: options.bucket,
+        namespace: table.namespace,
+        table: tableName,
+        catalogToken: options.catalogToken ?? options.token,
+        ...(options.rollingPolicy === undefined ? {} : { rollingPolicy: options.rollingPolicy }),
+      });
+      found.sinks.push(sink);
+      actions.push({ table: table.name, action: "create-sink", name: resource.sink });
+    }
+    const variants = variantsOf(table);
+    let pipeline = found.pipelines.find((candidate) => candidate.name === resource.pipeline);
+    if (pipeline === undefined) {
+      const sql = stablePipelineSql({ stream: streamName, sink: resource.sink, fields: table.fields, variants });
+      pipeline = await pipelines.createPipeline(resource.pipeline, streamName, resource.sink, sql);
+      found.pipelines.push(pipeline);
+      actions.push({ table: table.name, action: "create-pipeline", name: resource.pipeline });
+    }
+    const endpoint = stream.endpoint ?? `https://${stream.id}.ingest.cloudflare.com`;
+    const sharesStream =
+      previous?.stream === "stable" && previous.streamId === stream.id && previous.pipelineId !== null;
+    let cutoverAt: string | null = null;
+    if (previous !== undefined && previous.pipelineId !== null) {
+      const marker = `${tableName}:${crypto.randomUUID()}`;
+      await cutoverProbe().send(endpoint, { [MARKER_COLUMN]: marker });
+      const timeoutMs = options.cutoverTimeoutMs ?? DEFAULT_CUTOVER_TIMEOUT;
+      const left = await awaitMarker({
+        probe: cutoverProbe(),
+        namespace: table.namespace,
+        tables: sharesStream ? [previous.tableName, tableName] : [tableName],
+        marker,
+        timeoutMs,
+        intervalMs: options.cutoverIntervalMs ?? DEFAULT_CUTOVER_INTERVAL,
+        sleep: options.sleep ?? timer,
+        now: () => now().getTime(),
+      });
+      if (left.length > 0) {
+        const listed = await pipelines.listPipelines();
+        const status = (id: string | null) => listed.find((candidate) => candidate.id === id)?.status ?? "missing";
+        const named = left.map((missing) =>
+          missing === tableName
+            ? `${resource.pipeline} (${status(pipeline.id)})`
+            : `${resourceNames(options.prefix, table, previous.schemaHash).pipeline} (${status(previous.pipelineId)})`,
+        );
+        throw new BasinError(
+          "refused",
+          `${table.name}: the cutover marker did not land in ${left.join(" or ")} within ${Math.round(timeoutMs / 1000)} seconds. Pipeline ${named.join(", pipeline ")}. Both pipelines are kept running. Fix the pipeline, then sync again.`,
+        );
+      }
+      if (sharesStream) cutoverAt = pipeline.created_at ?? now().toISOString();
+      actions.push({ table: table.name, action: "cutover", name: tableName });
+    }
+    return {
+      schemaHash: await versionHash(table),
+      tableName,
+      fields: [...table.fields],
+      streamName: stream.name,
+      streamId: stream.id,
+      endpoint,
+      sinkId: sink.id,
+      pipelineId: pipeline.id,
+      createdAt: input.createdAt,
+      stream: "stable",
+      cutoverAt,
+      ...(variants === undefined ? {} : { variants }),
+    };
+  };
+
   let catalogExpiry: boolean | undefined;
   const catalogExpiryEnabled = async () => {
     catalogExpiry ??= (await catalog.get()).maintenance_config?.snapshot_expiration?.state === "enabled";
@@ -197,10 +361,10 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
   };
 
   for (const table of options.tables) {
-    const hash = await versionHash(table);
+    const entry = manifest.tables[table.name];
+    const hash = await manifestHash(table, entry?.versions.at(-1));
     const tableName = versionTableName(table.tableName, hash);
     const resource = resourceNames(options.prefix, table, hash);
-    const entry = manifest.tables[table.name];
     if (entry !== undefined && entry.namespace !== table.namespace) {
       throw new BasinError(
         "refused",
@@ -237,6 +401,25 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
           name: tableName,
         });
       }
+    } else if ((current ?? earlier)?.stream === "stable" && current === undefined) {
+      throw new BasinError(
+        "refused",
+        `${table.name}'s schema matches an earlier version, ${tableName}. Reads split a stable-stream table's versions on each cutover, so a version cannot take writes again. Change the schema to mint a new version.`,
+      );
+    } else if (
+      (current === undefined ? earlier === undefined && table.stream === "stable" : current.stream === "stable") &&
+      (current === undefined || current.sinkId === null || current.pipelineId === null)
+    ) {
+      const live = await mintStable({
+        table,
+        tableName,
+        resource,
+        previous: current === undefined ? entry?.versions.at(-1) : undefined,
+        createdAt: current?.createdAt ?? now().toISOString(),
+      });
+      const kept = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
+      manifest.tables[table.name] = { namespace: table.namespace, versions: [...kept, live] };
+      if (current === undefined) actions.push({ table: table.name, action: "mint-version", name: tableName });
     } else if (
       current === undefined ||
       current.streamId === null ||
@@ -303,6 +486,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     }
 
     const versions = manifest.tables[table.name]?.versions ?? [];
+    const newestStream = versions.find((version) => version.schemaHash === hash)?.streamId ?? null;
     if (options.retire !== false) {
       const kept: TableVersion[] = [];
       for (const version of versions) {
@@ -318,7 +502,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
           await pipelines.deleteSink(version.sinkId);
           actions.push({ table: table.name, action: "retire-sink", name: version.tableName });
         }
-        if (version.streamId !== null) {
+        if (version.streamId !== null && version.streamId !== newestStream) {
           await pipelines.deleteStream(version.streamId);
           actions.push({ table: table.name, action: "retire-stream", name: version.tableName });
         }

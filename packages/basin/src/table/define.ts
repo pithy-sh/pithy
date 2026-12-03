@@ -4,6 +4,7 @@
 import type { z } from "zod";
 import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
+import { stableTypeProblem } from "../pipelines/stableSql";
 import { mapField, sameType, shapeOf, streamFields } from "./fields";
 import { columnFor, toCamelCase, toSnakeCase } from "./naming";
 
@@ -118,7 +119,16 @@ export interface TableOptions<Name extends string, S extends TableSchema> {
    * creates it through Basin Catalog, partitioned `day(<timeField>)`.
    */
   readonly derived?: boolean;
+  /**
+   * How rows reach the table. `"stable"`, the default, gives it one schema-less stream for life: every version gets
+   * its own pipeline and sink behind it, so a Worker's stream binding never changes. `"fixed"` gives each version a
+   * stream of its own, typed to that version, so a schema change moves the binding to the new stream.
+   */
+  readonly stream?: StreamMode;
 }
+
+/** How a table's rows reach it: one schema-less stream for life, or a typed stream per version. */
+export type StreamMode = "stable" | "fixed";
 
 /** A latest-wins table's window, by column. */
 export interface LatestWins {
@@ -150,6 +160,8 @@ export interface Variant {
   readonly tableName: string;
   /** The columns this variant holds, discriminator included. */
   readonly columns: readonly string[];
+  /** The columns this variant requires, discriminator included. */
+  readonly required: readonly string[];
   readonly schema: z.ZodObject;
 }
 
@@ -179,6 +191,8 @@ export interface Table<
   readonly dedupe: Dedupe | undefined;
   /** Written only by `materialize()`, and partitioned by the day of its time column rather than its ingest day. */
   readonly derived: boolean;
+  /** How a new version's rows reach it. A version keeps the mode it was minted with until the schema next changes. */
+  readonly stream: StreamMode;
   /** The discriminator column and variants of a union table. */
   readonly discriminator:
     | { readonly field: string; readonly column: string; readonly variants: readonly Variant[] }
@@ -287,6 +301,8 @@ function checkDerived(name: string, options: TableOptions<string, TableSchema>):
     if (options[option] !== undefined)
       throw new BasinError("invalid_table", `${name}: a derived table has no stream, so it takes no ${option}.`);
   }
+  if (options.stream !== undefined)
+    throw new BasinError("invalid_table", `${name}: a derived table has no stream, so it takes no stream option.`);
   for (const option of ["latestWins", "dedupe"] as const) {
     if (options[option] !== undefined)
       throw new BasinError(
@@ -394,6 +410,7 @@ export function defineTable<
         name: virtual,
         tableName: toSnakeCase(virtual),
         columns: (variantFields[index] ?? []).map((field) => field.name),
+        required: (variantFields[index] ?? []).filter((field) => field.required).map((field) => field.name),
         schema: option,
       };
     });
@@ -436,6 +453,10 @@ export function defineTable<
   const derived = options.derived === true;
   if (derived) checkDerived(name, options as TableOptions<string, TableSchema>);
   const windows = windowOptions(name, options as Parameters<typeof windowOptions>[1], shapes);
+  const stream = derived ? "fixed" : (options.stream ?? "stable");
+  if (stream !== "stable" && stream !== "fixed")
+    throw new BasinError("invalid_table", `${name}: stream is "stable" or "fixed", not "${String(stream)}".`);
+  if (!derived && stream === "stable") checkStable(name, fields);
 
   return {
     kind: "basin-table",
@@ -453,6 +474,20 @@ export function defineTable<
     latestWins: windows.latestWins,
     dedupe: windows.dedupe,
     derived,
+    stream,
     discriminator,
   };
+}
+
+/** Refuse a field a stable stream's generated pipeline cannot carry, naming its type and the opt-out. */
+function checkStable(name: string, fields: readonly StreamField[]): void {
+  for (const field of fields) {
+    const problem = stableTypeProblem(field);
+    if (problem !== undefined) {
+      throw new BasinError(
+        "invalid_table",
+        `${name}.${toCamelCase(field.name)} is ${problem}, which a stable stream cannot carry. Declare the table with stream: "fixed" to give each version a typed stream of its own.`,
+      );
+    }
+  }
 }

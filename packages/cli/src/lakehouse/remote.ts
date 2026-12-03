@@ -94,6 +94,7 @@ export async function syncSeams(
     },
     catalog: basin.catalog,
     pipelines: basin.pipelines,
+    cutover: basin.cutover,
     tokenId: async (name: string) => (await clients.accountTokens().findTokenByName(name))?.id ?? null,
     mintToken: async (name: string, permissions: readonly PermissionKey[]) => {
       const minted = await clients

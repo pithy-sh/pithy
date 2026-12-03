@@ -265,6 +265,73 @@ describe("stageBackfill", () => {
     expect(await views()).toEqual(["s1:11", "s2:4"]);
   });
 
+  it("on a stable-stream version, marks every row it writes as backfilled, and never replaces the cutover marker row", async () => {
+    const STABLE = "conversions__c0de0003";
+    basin.createTable(NS, STABLE, [
+      { name: "event_id", type: "string" },
+      { name: "goal", type: "string" },
+      { name: "occurred_at", type: "timestamp" },
+      { name: "tenant_id", type: "string" },
+      { name: "__basin_marker", type: "string" },
+      { name: "__basin_backfill", type: "boolean" },
+    ]);
+    await basin.append(NS, STABLE, [
+      { ...landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)), __basin_marker: null, __basin_backfill: null },
+      {
+        __ingest_ts: at(NOV_1, 12),
+        event_id: null,
+        goal: null,
+        occurred_at: null,
+        tenant_id: null,
+        __basin_marker: "conversions__c0de0003:m",
+        __basin_backfill: null,
+      },
+    ]);
+    const write = async (records: readonly Record<string, unknown>[], scope = day(NOV_1)) => {
+      const staged = await stageBackfill({
+        metadata: basin.metadata(NS, STABLE),
+        storage: basin.storage,
+        scope,
+        records,
+        now: () => TODAY,
+      });
+      if (staged !== undefined) expect(await basin.commit(NS, STABLE, staged.staged)).toBe(true);
+      return staged;
+    };
+    const first = await write([record("acme", "e1", at(NOV_1, 9), "purchase"), record("acme", "e2", at(NOV_1, 10))]);
+    expect(first?.counts).toMatchObject({ replacedRows: 1, writtenRows: 2 });
+    const nullKey = await write([{ ...record("acme", "e3", at(NOV_1, 11)), tenant_id: null, event_id: null }]);
+    expect(nullKey?.counts).toMatchObject({ replacedRows: 0, writtenRows: 1 });
+    const rows = (await basin.rows(NS, STABLE)).map((row) => [row.event_id, row.__basin_marker, row.__basin_backfill]);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        ["e1", null, true],
+        ["e2", null, true],
+        [null, null, true],
+        [null, "conversions__c0de0003:m", null],
+      ]),
+    );
+    expect(rows).toHaveLength(4);
+  });
+
+  it("refuses a stable-stream version that has no backfill column, since a read after its cutover could not see the rows", async () => {
+    basin.createTable(NS, "conversions__c0de0004", [
+      { name: "event_id", type: "string" },
+      { name: "goal", type: "string" },
+      { name: "occurred_at", type: "timestamp" },
+      { name: "tenant_id", type: "string" },
+      { name: "__basin_marker", type: "string" },
+    ]);
+    await expect(
+      stageBackfill({
+        metadata: basin.metadata(NS, "conversions__c0de0004"),
+        storage: basin.storage,
+        scope: day(NOV_1),
+        records: [record("acme", "e1", at(NOV_1, 9))],
+      }),
+    ).rejects.toThrow(/__basin_marker but no __basin_backfill/);
+  });
+
   it("stages nothing for no rows", async () => {
     expect(await backfill(day(NOV_1), [])).toBeUndefined();
   });
