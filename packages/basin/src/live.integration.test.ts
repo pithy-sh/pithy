@@ -9,7 +9,7 @@ import { createBasin } from "./basin";
 import { type CatalogClient, createCatalogClient, partitioningProblem } from "./catalog/client";
 import { createCatalogDeleter } from "./delete/catalog";
 import { createDeletes } from "./delete/deletes";
-import { BasinError } from "./error";
+import type { BasinError } from "./error";
 import { createPipelinesClient, type PipelinesClient } from "./pipelines/client";
 import { createSqlClient, type SqlClient } from "./sql/client";
 import { sync } from "./sync/sync";
@@ -91,6 +91,20 @@ const days = defineTable({
   name: "pithyGlobalBasinProbeDays",
   namespace: NAMESPACE,
   schema: Day,
+  timeField: "occurredAt",
+});
+
+const Idle = z
+  .object({
+    id: z.string().describe("The row."),
+    score: z.int().nullable().describe("A score."),
+    occurredAt: z.date().describe("When."),
+  })
+  .describe("A table that never receives a row.");
+const idle = defineTable({
+  name: "pithyGlobalBasinProbeIdle",
+  namespace: NAMESPACE,
+  schema: Idle,
   timeField: "occurredAt",
 });
 
@@ -221,16 +235,11 @@ describe.skipIf(!live)("live Basin", () => {
     sent.v1 = 20;
 
     const count = await until("v1 rows to be queryable", async () => {
-      try {
-        const [row] = await basin.db
-          .selectFrom("pithyGlobalBasinProbeEvents")
-          .select((eb) => eb.fn.countAll<number>().as("rows"))
-          .execute();
-        return Number(row?.rows) === sent.v1 ? sent.v1 : undefined;
-      } catch (error) {
-        if (error instanceof BasinError && error.kind === "not_found") return undefined;
-        throw error;
-      }
+      const [row] = await basin.db
+        .selectFrom("pithyGlobalBasinProbeEvents")
+        .select((eb) => eb.fn.countAll<number>().as("rows"))
+        .execute();
+      return Number(row?.rows) === sent.v1 ? sent.v1 : undefined;
     });
     expect(count).toBe(20);
 
@@ -258,6 +267,56 @@ describe.skipIf(!live)("live Basin", () => {
       .where("ingestTs", ">=", new Date(now - HOUR))
       .execute();
     expect(byIngest.map((row) => row.id)).toEqual(expect.arrayContaining(["v1-late", "v1-early"]));
+  });
+
+  it("reads a synced table with no rows yet as empty: a join of it is empty, a count of it 0, an EXISTS on it false", async () => {
+    const synced = await sync({
+      tables: [idle],
+      accountId: ACCOUNT as string,
+      bucket: BUCKET,
+      token: TOKEN as string,
+      prefix: PREFIX,
+    });
+    const idleTable = synced.versions.tables.pithyGlobalBasinProbeIdle?.versions[0]?.tableName as string;
+    const sentSql: string[] = [];
+    const basin = createBasin({
+      tables: [eventsV1, idle],
+      versions: { format: 1, tables: { ...versions.tables, ...synced.versions.tables } },
+      sql: {
+        query: (text, options) => {
+          sentSql.push(text);
+          return sqlClient.query(text, options);
+        },
+      },
+    });
+    const joined = await basin.db
+      .selectFrom("pithyGlobalBasinProbeEvents as events")
+      .innerJoin("pithyGlobalBasinProbeIdle as idle", "idle.id", "events.id")
+      .select(["events.id", "idle.score"])
+      .execute();
+    expect(joined).toEqual([]);
+    expect(sentSql.filter((text) => text.includes(idleTable))).toHaveLength(1);
+    expect(sentSql.at(-1)).toContain("where false");
+
+    const counted = await basin.execute(
+      basin.db.selectFrom("pithyGlobalBasinProbeIdle").select((eb) => eb.fn.countAll<number>().as("n")),
+    );
+    expect(counted.rows).toEqual([{ n: 0 }]);
+    expect(counted.requestId).toBe("");
+
+    const withoutIdle = await basin.db
+      .selectFrom("pithyGlobalBasinProbeEvents as events")
+      .select((eb) => eb.fn.countAll<number>().as("n"))
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb.selectFrom("pithyGlobalBasinProbeIdle as idle").select("idle.id").whereRef("idle.id", "=", "events.id"),
+          ),
+        ),
+      )
+      .execute();
+    expect(Number(withoutIdle[0]?.n)).toBe(sent.v1);
+    expect(sentSql.filter((text) => text.includes(idleTable))).toHaveLength(1);
   });
 
   it("classifies Basin's own failures on prefix and status", async () => {

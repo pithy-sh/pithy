@@ -58,6 +58,9 @@ describe("defineLakehouse", () => {
     expect(codeOf(() => defineLakehouse({ name: "telemetry", tables: [table("execute")] }))).toBe(
       "lakehouse/invalid_config",
     );
+    expect(codeOf(() => defineLakehouse({ name: "telemetry", tables: [table("compile")] }))).toBe(
+      "lakehouse/invalid_config",
+    );
   });
 });
 

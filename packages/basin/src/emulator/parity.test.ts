@@ -9,9 +9,14 @@ import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSynta
 import { bool, DATE_TRUNC_UNITS, dateTrunc, inList } from "kysely-basin/src/portability";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { createBasin } from "../basin";
 import { parseSystemJobs, SystemJobs } from "../read/systemJob";
 import { createSqlClient } from "../sql/client";
 import { defineTable } from "../table/define";
+import { gameEvents, pageViews } from "../testing/exampleTables";
+import { fakeFetch } from "../testing/fakeFetch";
+import { ACCOUNT, BUCKET, sqlFailures } from "../testing/probe";
+import type { VersionManifest } from "../versions/manifest";
 import { type BasinEmulator, startBasinEmulator } from "./emulator";
 
 interface EventRow {
@@ -318,5 +323,128 @@ describe("both legs apply the same system-job rule", () => {
     for (const db of [basinJobLeg(), localJobLeg()]) {
       await expect(window(db).select("kind").$systemJob("everything").execute()).rejects.toBeInstanceOf(BasinSqlError);
     }
+  });
+});
+
+describe("a table with no rows yet reads the same on the emulator and on Basin", () => {
+  const clock = () => new Date("2026-12-01T10:05:00.000Z");
+  const day = new Date("2026-12-01T00:00:00.000Z");
+  const next = new Date("2026-12-02T00:00:00.000Z");
+  let local: BasinEmulator;
+  let versions: VersionManifest;
+  let games: string;
+
+  beforeAll(async () => {
+    local = await startBasinEmulator({ ephemeral: true, now: clock });
+    versions = await local.sync([pageViews, gameEvents]);
+    games = versions.tables.gameEvents?.versions[0]?.tableName as string;
+    const seeding = createBasin({ tables: [pageViews], versions, sql: local.sql, ingest: { token: local.token } });
+    await seeding.insert("pageViews", [
+      {
+        tenantId: "acme",
+        sessionId: "s1",
+        page: "/pricing",
+        pageType: "pricing",
+        referrerHost: null,
+        utmSource: null,
+        occurredAt: new Date("2026-12-01T10:00:00.000Z"),
+      },
+    ]);
+  });
+
+  afterAll(async () => {
+    await local.close();
+  });
+
+  /** Basin: its recorded 404 for the table with no rows, and the emulator's answer for anything else. */
+  function basinLeg() {
+    const raw = createSqlClient(local.sql);
+    const fake = fakeFetch({
+      method: "POST",
+      url: /basin-sql\/query/,
+      reply: async (request) => {
+        const text = (request.body as { query: string }).query;
+        if (text.includes(games)) {
+          const body = sqlFailures.tableMissing.body;
+          const message = `iceberg table not found "analytics.${games}"`;
+          return {
+            status: 404,
+            json: { ...body, errors: [{ code: 40010, message }], messages: [`[40010] ${message}`] },
+          };
+        }
+        const read = await raw.query(text);
+        return {
+          json: {
+            result: { request_id: read.requestId, schema: read.columns, rows: read.rows, metrics: read.metrics },
+            success: true,
+            errors: [],
+            messages: [],
+          },
+        };
+      },
+    });
+    const basin = createBasin({
+      tables: [pageViews, gameEvents],
+      versions,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "t", fetch: fake.fetch, sleep: async () => {} },
+    });
+    return { basin, sent: () => fake.requests.map((request) => (request.body as { query: string }).query) };
+  }
+
+  /** The emulator, answering every query itself. */
+  function emulatorLeg() {
+    const raw = createSqlClient(local.sql);
+    const sent: string[] = [];
+    const basin = createBasin({
+      tables: [pageViews, gameEvents],
+      versions,
+      sql: {
+        query: (text, options) => {
+          sent.push(text);
+          return raw.query(text, options);
+        },
+      },
+    });
+    return { basin, sent: () => sent };
+  }
+
+  async function run(basin: ReturnType<typeof basinLeg>["basin"]) {
+    const views = basin.db
+      .selectFrom("pageViews")
+      .where("pageViews.tenantId", "=", "acme")
+      .where("pageViews.occurredAt", ">=", day)
+      .where("pageViews.occurredAt", "<", next);
+    return [
+      await views
+        .innerJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+        .select(["pageViews.page", "gameEvents.score"])
+        .execute(),
+      await basin.db
+        .selectFrom("gameEvents")
+        .select((eb) => eb.fn.countAll<number>().as("n"))
+        .execute(),
+      await views
+        .select("page")
+        .where((eb) =>
+          eb.exists(
+            eb.selectFrom("gameEvents").select("playerId").whereRef("gameEvents.playerId", "=", "pageViews.sessionId"),
+          ),
+        )
+        .execute(),
+      await views
+        .leftJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+        .select(["page", "score"])
+        .execute(),
+    ];
+  }
+
+  it("answers a join, a count and an EXISTS alike, sending the same SQL", async () => {
+    const onBasin = basinLeg();
+    const onEmulator = emulatorLeg();
+    const basinRows = await run(onBasin.basin);
+    expect(basinRows).toEqual([[], [{ n: 0 }], [], [{ page: "/pricing", score: null }]]);
+    expect(await run(onEmulator.basin)).toEqual(basinRows);
+    expect(onEmulator.sent()).toEqual(onBasin.sent());
+    expect(onBasin.sent().filter((text) => text.includes(games))).toHaveLength(1);
   });
 });

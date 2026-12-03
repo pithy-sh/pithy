@@ -893,6 +893,7 @@ Everything else that fails the exit — credentials, the project name, a stamp, 
 | `testBindings.missing` | `pithy add <capability> --worker <worker>` for the first Worker composing it; a re-run writes the missing test bindings, fills a missing rate-limiter `namespace_id` in, and wires nothing else |
 | `rootImports.unresolved` | `null` — the `line` goes in the root `package.json`'s `devDependencies`, then an install at the root |
 | `expoReact.mismatched` | `null` — the `command` is Expo's install, run in the app's directory |
+| `localLakehouse.missing` | `null` — the `command` is the project's package manager adding `@duckdb/node-api` and `kysely-duckdb` as dev dependencies, run at the project root |
 | `duplicateCapabilities.duplicates` | `null` — the entry comes out of the root `package.json`'s `dependencies` |
 | `varStanzas.vars` | As in `failures` above for a var the Worker declares, whose entry also gates; `null` for an undeclared var, which reports only and whose `line` goes in that stanza's `vars` by hand |
 | `devVars.empty` | `pithy seed --env dev` |

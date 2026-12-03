@@ -664,6 +664,115 @@ describe("a deduped read", () => {
   });
 });
 
+describe("a table with no version present", () => {
+  const all = [
+    "page_views__11111111",
+    "interactions__22222222",
+    "game_events__a3f1aaaa",
+    "game_events__9c2d9999",
+    "sessions__5e550001",
+    "sessions__5e550002",
+    "conversions__c0de0001",
+    "conversions__c0de0002",
+  ];
+  const empty = (tables: readonly Table[] = [pageViews, interactions, gameEvents], missing = all) =>
+    db(tables, manifest, missing);
+
+  it("reads as an empty table carrying each current column at its type, and __ingest_ts", () => {
+    const text = empty()
+      .selectFrom("gameEvents")
+      .select("playerId")
+      .where("occurredAt", ">=", from)
+      .where("occurredAt", "<", to)
+      .compile().sql;
+    expect(text).toBe(
+      `select "player_id" from (select cast(null as string) as "mode", cast(null as timestamp) as "occurred_at", cast(null as string) as "player_id", cast(null as bigint) as "score", cast(null as timestamp) as "__ingest_ts" where false) as "game_events"`,
+    );
+  });
+
+  it("projects only a variant's columns, and drops its discriminator with every term moved into it", () => {
+    const text = empty()
+      .selectFrom("clickInteractions")
+      .select("element")
+      .where("tenantId", "=", "acme")
+      .where("occurredAt", ">=", from)
+      .compile().sql;
+    expect(text).toMatch(/^select "element" from \(select .* where false\) as "click_interactions"$/);
+    expect(text).toContain(`cast(null as string) as "element"`);
+    expect(text).not.toContain(`as "file"`);
+    expect(text).not.toContain("interactions__22222222");
+    expect(text).not.toContain("'click'");
+  });
+
+  it("leaves the other side of a join physical, keeping the join and its ON", () => {
+    const text = db([pageViews, gameEvents], manifest, ["game_events__a3f1aaaa", "game_events__9c2d9999"])
+      .selectFrom("pageViews")
+      .innerJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+      .select(["pageViews.page", "gameEvents.score"])
+      .where("pageViews.tenantId", "=", "acme")
+      .compile().sql;
+    expect(text).toContain(`from "analytics"."page_views__11111111" as "page_views"`);
+    expect(text).toContain(`inner join (select cast(null as string) as "mode"`);
+    expect(text).toContain(`where false) as "game_events" on "game_events"."player_id" = "page_views"."session_id"`);
+    expect(text).not.toContain("game_events__");
+  });
+
+  it("reads as an empty table inside an EXISTS", () => {
+    const text = db([pageViews, gameEvents], manifest, ["game_events__a3f1aaaa", "game_events__9c2d9999"])
+      .selectFrom("pageViews")
+      .select("page")
+      .where((eb) =>
+        eb.exists(
+          eb.selectFrom("gameEvents").select("playerId").whereRef("gameEvents.playerId", "=", "pageViews.sessionId"),
+        ),
+      )
+      .compile().sql;
+    expect(text).toContain(`where exists (select "player_id" from (select cast(null as string) as "mode"`);
+    expect(text).not.toContain("game_events__");
+  });
+
+  it("reads a latest-wins table and a deduped twin as empty tables, with no window", () => {
+    for (const name of ["sessions", "conversionsDeduped"] as const) {
+      const text = empty([sessions, conversions])
+        .selectFrom(name)
+        .select("tenantId")
+        .where("tenantId", "=", "acme")
+        .compile().sql;
+      expect(text).toMatch(/^select "tenant_id" from \(select .* where false\) as "[a-z_]+"$/);
+      expect(text).not.toContain("qualify");
+    }
+  });
+
+  it("is not used while one version is present", () => {
+    const text = empty([gameEvents], ["game_events__9c2d9999"])
+      .selectFrom("gameEvents")
+      .select("playerId")
+      .compile().sql;
+    expect(text).toContain("game_events__a3f1aaaa");
+    expect(text).not.toContain("where false");
+  });
+
+  it("rewrites the query it was handed again, against what is missing now", () => {
+    const missing: string[] = [];
+    const plugin = new VersionUnionPlugin({
+      targets: readTargets([gameEvents], manifest),
+      isMissing: (name) => missing.includes(name),
+    });
+    const compiler = new BasinQueryCompiler();
+    const kysely = new Kysely<Loose>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [new CamelCasePlugin(), plugin],
+    });
+    const compiled = kysely.selectFrom("gameEvents").select("playerId").compile();
+    expect(compiled.sql).toContain("union all");
+    missing.push("game_events__a3f1aaaa", "game_events__9c2d9999");
+    const again = plugin.rewriteAgain(compiled.queryId);
+    expect(again).toBeDefined();
+    expect(compiler.compileQuery(again as typeof compiled.query, compiled.queryId).sql).toContain("where false");
+    expect(plugin.rewriteAgain(createQueryId())).toBeUndefined();
+  });
+});
+
 describe("windowBounds", () => {
   const reference = { target: readTargets([sessions], manifest).get("sessions") as ReadTarget, alias: "s" };
   const term = (column: string, operator: string, at: Date) =>

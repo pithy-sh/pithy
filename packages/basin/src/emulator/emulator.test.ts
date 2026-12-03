@@ -9,8 +9,9 @@ import { z } from "zod";
 import { createBasin } from "../basin";
 import { BasinError } from "../error";
 import { missingTableOf } from "../read/missing";
+import { createSqlClient } from "../sql/client";
 import { defineTable } from "../table/define";
-import { pageViews } from "../testing/exampleTables";
+import { gameEvents, pageViews } from "../testing/exampleTables";
 import { type BasinEmulator, startBasinEmulator } from "./emulator";
 
 let root: string;
@@ -174,22 +175,60 @@ describe("startBasinEmulator", () => {
     ]);
   });
 
-  it("answers a version with no rows yet in a fresh namespace as Basin's table not found, which the client reads", async () => {
+  it("answers a version with no rows yet as Basin's table not found, which the client reads as an empty table", async () => {
     const emulator = await start({ path: root, now: clock });
-    const versions = await emulator.sync([pageViews]);
-    const table = versions.tables.pageViews?.versions[0]?.tableName as string;
-    const basin = createBasin({ tables: [pageViews], versions, sql: emulator.sql, now: clock });
-    const refused = await basin.db
-      .selectFrom("pageViews")
-      .select("page")
-      .where("tenantId", "=", "acme")
-      .where("occurredAt", ">=", from)
-      .where("occurredAt", "<", to)
-      .execute()
-      .catch((error: unknown) => error);
+    const versions = await emulator.sync([pageViews, gameEvents]);
+    const views = versions.tables.pageViews?.versions[0]?.tableName as string;
+    const games = versions.tables.gameEvents?.versions[0]?.tableName as string;
+    const raw = createSqlClient(emulator.sql);
+    const refused = await raw.query(`select * from "analytics"."${games}"`).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(BasinError);
     expect((refused as BasinError).code).toBe(40010);
-    expect(missingTableOf(refused)).toBe(table);
+    expect(missingTableOf(refused)).toBe(games);
+
+    const sent: string[] = [];
+    const basin = createBasin({
+      tables: [pageViews, gameEvents],
+      versions,
+      sql: {
+        query: (text, options) => {
+          sent.push(text);
+          return raw.query(text, options);
+        },
+      },
+      ingest: { token: emulator.token },
+      now: clock,
+    });
+    await basin.insert("pageViews", [row("/a")]);
+    const bounded = basin.db
+      .selectFrom("pageViews")
+      .where("pageViews.tenantId", "=", "acme")
+      .where("pageViews.occurredAt", ">=", from)
+      .where("pageViews.occurredAt", "<", to);
+    const joined = await bounded
+      .innerJoin("gameEvents", "gameEvents.playerId", "pageViews.sessionId")
+      .select(["pageViews.page", "gameEvents.score"])
+      .execute();
+    expect(joined).toEqual([]);
+    expect(
+      await basin.db
+        .selectFrom("gameEvents")
+        .select((eb) => eb.fn.countAll<number>().as("n"))
+        .execute(),
+    ).toEqual([{ n: 0 }]);
+    const played = await bounded
+      .select("page")
+      .where((eb) =>
+        eb.not(
+          eb.exists(
+            eb.selectFrom("gameEvents").select("playerId").whereRef("gameEvents.playerId", "=", "pageViews.sessionId"),
+          ),
+        ),
+      )
+      .execute();
+    expect(played).toEqual([{ page: "/a" }]);
+    expect(sent.filter((text) => text.includes(games))).toHaveLength(1);
+    expect(sent.every((text) => text.includes(views) || text.includes(games))).toBe(true);
   });
 
   it("runs NOT IN (subquery) against a required column, which the client and Basin both allow", async () => {

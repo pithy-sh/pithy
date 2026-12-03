@@ -9,7 +9,7 @@ import { LakehouseInvalidConfigError } from "../error/errors";
 export const LAKEHOUSE_NAME = /^[a-z][a-zA-Z0-9]*$/;
 
 /** The members of a lakehouse surface beside its tables, which no table may be named. */
-export const RESERVED_TABLE_NAMES: readonly string[] = ["db", "execute"];
+export const RESERVED_TABLE_NAMES: readonly string[] = ["db", "execute", "compile"];
 
 /**
  * One materialization a lakehouse declares: a query from `defineMaterialization` in `@pithy-sh/basin`, which carries

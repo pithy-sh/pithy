@@ -84,6 +84,7 @@ export interface ExecuteResult<Row> {
   readonly rows: Row[];
   readonly bytesScanned: number;
   readonly durationMs: number;
+  /** Basin's request id. Empty when no request was sent: every table the query reads has no rows yet. */
   readonly requestId: string;
   readonly cached: boolean;
 }
@@ -171,11 +172,13 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
     ),
   ];
 
+  const union = new VersionUnionPlugin({ targets, isMissing: (table) => missing.has(table) });
   const db = new Kysely<BasinDatabase<T>>({
     dialect: new BasinRuntimeDialect({
       client,
       missing,
       versionTables,
+      rewriteAgain: (queryId) => union.rewriteAgain(queryId),
       columnTypes,
       resultTypes,
       results,
@@ -188,7 +191,7 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
       ...(Object.keys(guarded).length === 0 ? [] : [jobs.guard(guarded)]),
       ...(options.plugins ?? []),
       new ResultTypesPlugin({ targets, results: resultTypes }),
-      new VersionUnionPlugin({ targets, isMissing: (table) => missing.has(table) }),
+      union,
       new UnsupportedSyntaxPlugin({ nonNullableColumns: nonNullable }),
       jobs.recorder,
       new CamelCaseResults({ maintainNestedObjectKeys: true }),
