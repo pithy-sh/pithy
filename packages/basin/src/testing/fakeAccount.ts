@@ -39,6 +39,10 @@ export interface FakeAccount extends FakeFetch {
   readonly maintenance: Map<string, Record<string, unknown>>;
   /** Whether the catalog's own snapshot expiration is on. */
   catalogExpiry: boolean;
+  /** The catalog's own `max_snapshot_age`. */
+  catalogExpiryAge: string;
+  /** The catalog's own `min_snapshots_to_keep`. */
+  catalogExpiryKeep: number;
   /** Rows landed: every sink's table now exists. */
   land(): void;
   /** Requests that changed something. */
@@ -70,6 +74,8 @@ export function fakeAccount(): FakeAccount {
     namespaces: new Set(),
     maintenance: new Map(),
     catalogExpiry: false,
+    catalogExpiryAge: catalogGet.result.maintenance_config.snapshot_expiration.max_snapshot_age,
+    catalogExpiryKeep: catalogGet.result.maintenance_config.snapshot_expiration.min_snapshots_to_keep,
     ingested: new Map(),
     stalled: new Set(),
     pipelineCreatedAt: "2026-12-02T00:35:55.697Z",
@@ -177,11 +183,32 @@ export function fakeAccount(): FakeAccount {
               snapshot_expiration: {
                 ...catalogGet.result.maintenance_config.snapshot_expiration,
                 state: account.catalogExpiry ? "enabled" : "disabled",
+                max_snapshot_age: account.catalogExpiryAge,
+                min_snapshots_to_keep: account.catalogExpiryKeep,
               },
             },
           },
         },
       }),
+    },
+    {
+      method: "POST",
+      url: `${API}/r2-catalog/${BUCKET}/credential`,
+      reply: { json: { result: null, success: true, errors: [], messages: [] } },
+    },
+    {
+      method: "POST",
+      url: `${API}/r2-catalog/${BUCKET}/maintenance-configs`,
+      reply: (request) => {
+        const body = request.body as {
+          snapshot_expiration?: { state?: string; max_snapshot_age?: string; min_snapshots_to_keep?: number };
+        };
+        const expiry = body.snapshot_expiration;
+        if (expiry?.state !== undefined) account.catalogExpiry = expiry.state === "enabled";
+        if (expiry?.max_snapshot_age !== undefined) account.catalogExpiryAge = expiry.max_snapshot_age;
+        if (expiry?.min_snapshots_to_keep !== undefined) account.catalogExpiryKeep = expiry.min_snapshots_to_keep;
+        return { json: { result: { interval: "1h", ...body }, success: true, errors: [], messages: [] } };
+      },
     },
     { method: "GET", url: `${REST}/config?warehouse=${ACCOUNT}_${BUCKET}`, reply: { json: icebergConfig } },
     {

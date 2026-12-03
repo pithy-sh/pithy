@@ -14,6 +14,7 @@ import { type FakeAccount, fakeAccount } from "@pithy-sh/basin/src/testing/fakeA
 import { type FakeFetch, fakeFetch } from "@pithy-sh/basin/src/testing/fakeFetch";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
 import { lakehouse } from "@pithy-sh/lakehouse/src/capability";
+import { LOCAL_BYTES } from "@pithy-sh/lakehouse/src/define/expiration";
 import { defineLakehouse, type LakehouseDefinition } from "@pithy-sh/lakehouse/src/define/lakehouse";
 import { startLocalLakehouses } from "@pithy-sh/lakehouse/src/local/service";
 import { EMPTY_LOCKFILE, renderLockfile, withLockEntry } from "@pithy-sh/lakehouse/src/lock/lockfile";
@@ -26,7 +27,7 @@ import { assertLakehousesDeployable, composedLakehouses } from "../lakehouse/pro
 import type { ResolvedWorker } from "../project/workerScope";
 import { readWranglerConfig } from "../project/wrangler";
 import { expectConforms } from "../test-utils/payloadContract";
-import command, { applyStreamBindings } from "./lakehouse";
+import command, { applyStreamBindings, deleteSummary, syncSummary } from "./lakehouse";
 
 const Span = z
   .object({
@@ -359,7 +360,8 @@ describe("pithy lakehouse sync", () => {
     };
     expect(payload.command).toBe("lakehouse sync");
     expect(payload.lakehouses[0]).toMatchObject({ lakehouse: "telemetry", bucket: "shop-prod-lakehouse-telemetry" });
-    expect(payload.lakehouses[0]?.actions).toHaveLength(4);
+    expect(payload.lakehouses[0]?.actions).toHaveLength(5);
+    expect(payload.lakehouses[0]).toMatchObject({ snapshotExpirationEnabled: true });
     const stream = payload.lakehouses[0]?.tables[0]?.stream;
 
     const lock = JSON.parse(await readFile(join(dir, "lakehouse.lock.json"), "utf8")) as {
@@ -372,12 +374,18 @@ describe("pithy lakehouse sync", () => {
     };
     expect(config.env.prod?.pipelines).toEqual([{ binding: "LAKEHOUSE_TELEMETRY_SPANS", stream }]);
     expect(config.pipelines).toEqual([{ binding: "OTHER", stream: "keep-me" }]);
-    expect([...state.tokens.values()]).toEqual([["Workers R2 Data Catalog Write", "Workers R2 Storage Write"]]);
+    expect([...state.tokens.values()]).toEqual([
+      ["Workers R2 Data Catalog Write", "Workers R2 Storage Write"],
+      ["Workers R2 Data Catalog Write", "Workers R2 Storage Write"],
+    ]);
 
     const lockBytes = await readFile(join(dir, "lakehouse.lock.json"), "utf8");
     const calls = state.calls.length;
     const second = await run("sync", { env: "prod", json: true, "keep-superseded": false }, dir);
-    expect((JSON.parse(second.stdout) as typeof payload).lakehouses[0]?.actions).toEqual([]);
+    expect((JSON.parse(second.stdout) as typeof payload).lakehouses[0]).toMatchObject({
+      snapshotExpirationEnabled: false,
+      actions: [{ action: "maintenance-waits-for-table" }],
+    });
     expect(await readFile(join(dir, "lakehouse.lock.json"), "utf8")).toBe(lockBytes);
     expect(state.calls).toHaveLength(calls);
   });
@@ -646,6 +654,57 @@ describe("pithy lakehouse materialize", () => {
   });
 });
 
+describe("syncSummary", () => {
+  const report = {
+    lakehouse: "telemetry",
+    bucket: "shop-prod-lakehouse-telemetry",
+    snapshotExpirationEnabled: false,
+    actions: [] as { action: string }[],
+  };
+
+  test("counts what changed, not a table waiting for its first rows", () => {
+    expect(syncSummary({ ...report, actions: [{ action: "maintenance-waits-for-table" }] })).toEqual([
+      "telemetry: shop-prod-lakehouse-telemetry, unchanged.",
+    ]);
+    expect(syncSummary({ ...report, actions: [{ action: "set-maintenance" }] })).toEqual([
+      "telemetry: shop-prod-lakehouse-telemetry, 1 change(s).",
+    ]);
+  });
+
+  test("says when this run turned snapshot expiration on", () => {
+    expect(syncSummary({ ...report, snapshotExpirationEnabled: true })).toEqual([
+      "telemetry: shop-prod-lakehouse-telemetry, unchanged.",
+      "  Snapshot expiration on. Erased rows leave R2 after each table's age, once Basin's maintenance runs, unless the table keeps every snapshot.",
+    ]);
+  });
+});
+
+describe("deleteSummary", () => {
+  const result = {
+    lakehouse: "analytics",
+    table: "pageViews",
+    deletedRows: 2,
+    versions: [{ tableName: "page_views__0000aaaa", deletedRows: 2 }],
+    bytes: "The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.",
+  };
+
+  test("a real delete on Basin says where the bytes go, even when they stay", () => {
+    expect(deleteSummary(result, { dryRun: false, local: false })).toEqual([
+      "analytics.pageViews: 2 row(s) deleted.",
+      "  page_views__0000aaaa: 2.",
+      "Reads stop returning them now. The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.",
+    ]);
+  });
+
+  test("a dry run and a local delete leave R2 out", () => {
+    expect(deleteSummary(result, { dryRun: true, local: false })).toEqual([
+      "analytics.pageViews: 2 row(s) would delete.",
+      "  page_views__0000aaaa: 2.",
+    ]);
+    expect(deleteSummary(result, { dryRun: false, local: true })).toHaveLength(2);
+  });
+});
+
 describe("pithy lakehouse delete", () => {
   test("without --confirm-delete exits 5 and deletes nothing, --dry-run counts, and a confirmed run deletes", async () => {
     const dir = await localProject();
@@ -703,7 +762,12 @@ describe("pithy lakehouse delete", () => {
       dir,
     );
     await expectConforms("lakehouse delete", erased.stdout);
-    expect(JSON.parse(erased.stdout)).toMatchObject({ deletedRows: 1, dryRun: false });
+    expect(JSON.parse(erased.stdout)).toMatchObject({
+      deletedRows: 1,
+      dryRun: false,
+      bytes: LOCAL_BYTES,
+    });
+    expect(JSON.parse(erased.stdout)).not.toHaveProperty("snapshotExpiration");
 
     const bad = await run(
       "delete",

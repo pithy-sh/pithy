@@ -28,7 +28,22 @@ export const LakehouseLock = z
       })
       .optional()
       .describe(
-        "The maintenance token sync last stored in the catalog. Present only when a table declares maintenance; a token whose id or permissions differ from it is replaced.",
+        "The maintenance token sync last stored in the catalog. Sync stores one in every catalog; a token whose id or permissions differ from it is replaced.",
+      ),
+    snapshotExpiration: z
+      .record(
+        z.string().describe("A table, as defineTable names it."),
+        z
+          .object({
+            maxSnapshotAge: z.string().min(1).describe("How old a snapshot gets before maintenance expires it."),
+            minSnapshotsToKeep: z.int().min(1).describe("How many snapshots are kept whatever their age."),
+          })
+          .nullable()
+          .describe("The expiration sync applied, or `null` when the table keeps every snapshot."),
+      )
+      .optional()
+      .describe(
+        "The snapshot expiration sync last applied to every version of each table. A table is absent while a version of it waits for its table, and the whole field until a sync records one.",
       ),
   })
   .describe("One lakehouse in one environment.");

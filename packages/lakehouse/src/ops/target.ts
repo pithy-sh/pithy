@@ -44,5 +44,6 @@ export function basinTarget(options: {
     writer,
     deleter: createCatalogDeleter(connection),
     sql,
+    ...(options.entry.snapshotExpiration === undefined ? {} : { snapshotExpiration: options.entry.snapshotExpiration }),
   };
 }

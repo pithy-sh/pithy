@@ -78,6 +78,28 @@ const SyncedTablePayload = z
   })
   .describe("One table's write path.");
 
+/**
+ * The lines a human sync prints for one lakehouse: what changed, where a table still waiting for its first rows is
+ * not a change, and whether this run turned snapshot expiration on.
+ */
+export function syncSummary(result: {
+  readonly lakehouse: string;
+  readonly bucket: string;
+  readonly snapshotExpirationEnabled: boolean;
+  readonly actions: readonly { readonly action: string }[];
+}): string[] {
+  const changes = result.actions.filter((action) => action.action !== "maintenance-waits-for-table").length;
+  const made = changes === 0 ? "unchanged" : `${changes} change(s)`;
+  return [
+    `${result.lakehouse}: ${result.bucket}, ${made}.`,
+    ...(result.snapshotExpirationEnabled
+      ? [
+          "  Snapshot expiration on. Erased rows leave R2 after each table's age, once Basin's maintenance runs, unless the table keeps every snapshot.",
+        ]
+      : []),
+  ];
+}
+
 /** `pithy lakehouse sync --json`. `docs/commands/lakehouse.md`. */
 const LakehouseSyncPayload = z
   .object({
@@ -95,6 +117,11 @@ const LakehouseSyncPayload = z
             bucket: z.string().describe("Its bucket."),
             bucketCreated: z.boolean().describe("Whether this run created the bucket."),
             catalogEnabled: z.boolean().describe("Whether this run turned the bucket's Basin Catalog on."),
+            snapshotExpirationEnabled: z
+              .boolean()
+              .describe(
+                "Whether this run set snapshot expiration on the bucket's catalog: turned it on, or brought its age and count to seven days and one kept. `false` when it already was.",
+              ),
             actions: z
               .array(
                 z
@@ -224,8 +251,7 @@ const sync = withContract(
           return;
         }
         for (const result of results) {
-          const made = result.actions.length === 0 ? "unchanged" : `${result.actions.length} change(s)`;
-          process.stdout.write(`${result.lakehouse}: ${result.bucket}, ${made}.\n`);
+          for (const line of syncSummary(result)) process.stdout.write(`${line}\n`);
           for (const table of result.tables)
             process.stdout.write(`  ${table.table} → ${table.tableName}, ${table.binding}.\n`);
         }
@@ -650,9 +676,53 @@ const LakehouseDeletePayload = z
           .describe("One version of the table."),
       )
       .describe("Every version of the table, retired ones included."),
+    snapshotExpiration: z
+      .object({
+        maxSnapshotAge: z.string().describe("Snapshots older than this are expired, such as `7d`."),
+        minSnapshotsToKeep: z.number().int().describe("The newest snapshots always kept, whatever their age."),
+      })
+      .nullable()
+      .optional()
+      .describe(
+        "The snapshot expiration sync applied to every version of the table. `null` when it keeps every snapshot, so the deleted bytes stay in R2. Absent when the lockfile records none, so no age is claimed.",
+      ),
+    bytes: z
+      .string()
+      .describe(
+        "What happens to the deleted rows' bytes in R2: when they leave, that they stay, or that they may stay when no expiration is recorded. Under a dry run, what a real delete would do. In `dev`, that no R2 holds them. One sentence.",
+      ),
     plan: PlanKey,
   })
   .describe("What `pithy lakehouse delete` removed, or under `--dry-run` would remove.");
+
+/**
+ * The lines a human delete prints: the rows each version lost, then, after a real delete on Basin, where their bytes
+ * go. A dry run deleted nothing, and the local store is not R2.
+ */
+export function deleteSummary(
+  result: {
+    readonly lakehouse: string;
+    readonly table: string;
+    readonly deletedRows: number;
+    readonly versions: readonly {
+      readonly tableName: string;
+      readonly deletedRows: number;
+      readonly skipped?: string;
+    }[];
+    readonly bytes: string;
+  },
+  options: { readonly dryRun: boolean; readonly local: boolean },
+): string[] {
+  const verb = options.dryRun ? "would delete" : "deleted";
+  return [
+    `${result.lakehouse}.${result.table}: ${result.deletedRows} row(s) ${verb}.`,
+    ...result.versions.map((version) => {
+      const note = version.skipped === undefined ? "" : `, passed over: ${version.skipped}`;
+      return `  ${version.tableName}: ${version.deletedRows}${note}.`;
+    }),
+    ...(options.dryRun || options.local ? [] : [`Reads stop returning them now. ${result.bytes}`]),
+  ];
+}
 
 /** The interactive yes before a real delete. */
 function deletePrompt(what: string): () => Promise<boolean> {
@@ -811,12 +881,8 @@ const deleteCommand = withContract(
           );
           return;
         }
-        const verb = dryRun ? "would delete" : "deleted";
-        process.stdout.write(`${result.lakehouse}.${result.table}: ${result.deletedRows} row(s) ${verb}.\n`);
-        for (const version of result.versions) {
-          const note = version.skipped === undefined ? "" : `, passed over: ${version.skipped}`;
-          process.stdout.write(`  ${version.tableName}: ${version.deletedRows}${note}.\n`);
-        }
+        for (const line of deleteSummary(result, { dryRun, local: env === LOCAL_ENVIRONMENT }))
+          process.stdout.write(`${line}\n`);
         process.stdout.write(dryRun ? "Dry run. Nothing deleted.\n" : `${formatDone()}\n`);
       }),
   }),

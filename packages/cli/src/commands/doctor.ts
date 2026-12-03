@@ -111,6 +111,12 @@ import {
   type WorkerChecks,
 } from "../doctor/health";
 import { checkHostBindings, describeHostBinding, type HostBindingsCheck } from "../doctor/hostBindings";
+import {
+  checkKeptSnapshots,
+  describeKeptSnapshots,
+  KEPT_SNAPSHOTS_ACTION,
+  type KeptSnapshotsCheck,
+} from "../doctor/keptSnapshots";
 import { checkLocalDelivery, describeLocalDelivery, type LocalDeliveryCheck } from "../doctor/localDelivery";
 import {
   checkLocalLakehouse,
@@ -464,6 +470,12 @@ export interface DoctorReport {
    * `could-not-check` when the check threw. A finding prints in both forms and never fails the exit.
    */
   localLakehouse: LocalLakehouseCheck | null;
+  /**
+   * Which composed lakehouse tables keep every snapshot, so a row deleted from one stays in R2. `null` outside a
+   * project, and `could-not-check` when the check threw. A finding prints in both forms and never fails the exit: a
+   * table that keeps its snapshots is a choice.
+   */
+  keptSnapshots: KeptSnapshotsCheck | null;
   /**
    * Whether the project root declares a capability as a runtime dependency beside a Worker that declares it. `null`
    * outside a project, and `could-not-check` when the check threw. A finding prints in both forms and never fails
@@ -991,6 +1003,8 @@ export interface DoctorReportOptions {
   checkSnappyAliases?: (projectDir: string) => Promise<SnappyAliasCheck>;
   /** Local lakehouse seam; defaults to {@link checkLocalLakehouse}. Reads files and each Worker's config. */
   checkLocalLakehouse?: (projectDir: string) => Promise<LocalLakehouseCheck>;
+  /** Kept-snapshots seam; defaults to {@link checkKeptSnapshots}. Reads each Worker's config. */
+  checkKeptSnapshots?: (projectDir: string) => Promise<KeptSnapshotsCheck>;
   /** Duplicate-capability seam; defaults to {@link checkDuplicateCapabilities}. Reads files only. */
   checkDuplicateCapabilities?: (projectDir: string) => Promise<DuplicateCapabilitiesCheck>;
   /** Var-stanza seam; defaults to {@link checkVarStanzas}. Reads files, and each Worker's `pithy.config.ts`. */
@@ -1214,6 +1228,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
   const probeExpoReact = options.checkExpoReact ?? checkExpoReact;
   const probeLocalLakehouse = options.checkLocalLakehouse ?? ((projectDir: string) => checkLocalLakehouse(projectDir));
   const probeSnappyAliases = options.checkSnappyAliases ?? ((projectDir: string) => checkSnappyAliases(projectDir));
+  const probeKeptSnapshots = options.checkKeptSnapshots ?? ((projectDir: string) => checkKeptSnapshots(projectDir));
   const probeDuplicateCapabilities = options.checkDuplicateCapabilities ?? checkDuplicateCapabilities;
   const probeVarStanzas = options.checkVarStanzas ?? ((projectDir: string) => checkVarStanzas(projectDir));
   const probeEnvironments = options.checkEnvironments ?? checkEnvironments;
@@ -1936,6 +1951,14 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
       })
     : null;
 
+  // The lakehouse tables that keep every snapshot. Each Worker's config.
+  const keptSnapshots = inProject
+    ? await probed<KeptSnapshotsCheck>(() => probeKeptSnapshots(options.projectDir), {
+        state: "could-not-check",
+        tables: [],
+      })
+    : null;
+
   // icebird's alias, in each Worker whose lakehouse schedules. Each Worker's config and wrangler.jsonc.
   const snappyAliases = inProject
     ? await probed<SnappyAliasCheck>(() => probeSnappyAliases(options.projectDir), {
@@ -2023,6 +2046,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
     rootImports,
     expoReact,
     localLakehouse,
+    keptSnapshots,
     duplicateCapabilities,
     varStanzas,
     sharedRuntimes,
@@ -3938,6 +3962,17 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
     );
   }
 
+  // A composed lakehouse table that keeps every snapshot. Printed in both forms.
+  if (report.keptSnapshots?.state === "keeps") {
+    blocks.push(
+      [
+        "Lakehouse snapshots:",
+        ...describeKeptSnapshots(report.keptSnapshots).map((finding) => `${HEALTH_INDENT}${finding}`),
+        `${HEALTH_INDENT}${KEPT_SNAPSHOTS_ACTION}`,
+      ].join("\n"),
+    );
+  }
+
   // A capability the root declares beside a Worker. Printed in both forms.
   if (report.duplicateCapabilities?.state === "duplicated") {
     blocks.push(
@@ -4255,6 +4290,9 @@ export function renderDoctorJson(report: DoctorReport): Record<string, unknown> 
       : null,
     localLakehouse: report.localLakehouse
       ? { ...report.localLakehouse, findings: describeLocalLakehouse(report.localLakehouse) }
+      : null,
+    keptSnapshots: report.keptSnapshots
+      ? { ...report.keptSnapshots, findings: describeKeptSnapshots(report.keptSnapshots) }
       : null,
     duplicateCapabilities: report.duplicateCapabilities
       ? {
@@ -4916,6 +4954,23 @@ const DoctorPayload = z
           .nullable()
           .describe("The install command that adds them, run at the project root, or `null` when nothing is missing."),
         findings: z.array(z.string().describe("One finding.")).describe("One sentence, when a package is missing."),
+      },
+    ),
+    keptSnapshots: Check(
+      "Which composed lakehouse tables keep every snapshot, so a row deleted from one stays in R2, or `null`.",
+      {
+        state: State("`ok`, `keeps`, `not-composed`, `could-not-check`"),
+        tables: z
+          .array(
+            z
+              .object({
+                lakehouse: z.string().describe("The lakehouse, as defineLakehouse names it."),
+                table: z.string().describe("The table, as defineTable names it."),
+              })
+              .describe("One table that keeps every snapshot."),
+          )
+          .describe("Each table declared with `maintenance: { snapshotExpiration: false }`."),
+        findings: z.array(z.string().describe("One finding.")).describe("One sentence per table."),
       },
     ),
     duplicateCapabilities: Check(

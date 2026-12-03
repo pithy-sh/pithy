@@ -50,5 +50,6 @@ export async function localTarget(
     writer,
     deleter,
     sql,
+    local: true,
   };
 }

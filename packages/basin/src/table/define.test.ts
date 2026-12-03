@@ -236,6 +236,42 @@ describe("defineTable", () => {
     ).toThrow(/64 to 512/);
   });
 
+  it("takes false for snapshot expiration, a table that keeps every snapshot", () => {
+    const table = defineTable({
+      name: "pageViews",
+      namespace: "analytics",
+      schema: PageView,
+      timeField: "occurredAt",
+      maintenance: { snapshotExpiration: false },
+    });
+    expect(table.maintenance).toEqual({ snapshotExpiration: false });
+    expect(() =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        maintenance: { snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 0 } },
+      }),
+    ).toThrow(/at least one snapshot to keep/);
+  });
+
+  it("takes a snapshot age in days, hours, minutes or seconds, as Basin does, and refuses any other unit", () => {
+    const expiring = (maxSnapshotAge: string) => () =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        maintenance: { snapshotExpiration: { maxSnapshotAge, minSnapshotsToKeep: 1 } },
+      });
+    for (const age of ["7d", "48h", "30m", "90s"]) expect(expiring(age)).not.toThrow();
+    for (const age of ["1w", "7", "7 d", "1.5h", "d"]) {
+      expect(expiring(age)).toThrow(`pageViews: snapshotExpiration.maxSnapshotAge is "${age}".`);
+      expect(expiring(age)).toThrow(/a whole number and d, h, m or s, such as "7d"/);
+    }
+  });
+
   it("refuses a namespace or a name Basin cannot carry", () => {
     expect(() =>
       defineTable({ name: "pageViews", namespace: "Analytics", schema: PageView, timeField: "occurredAt" }),

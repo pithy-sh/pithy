@@ -153,17 +153,19 @@ export function maintenanceConfig(maintenance: TableMaintenance): MaintenanceCon
       : { compaction: { state: "enabled", target_size_mb: String(maintenance.compaction.targetSizeMb) } }),
     ...(maintenance.snapshotExpiration === undefined
       ? {}
-      : {
-          snapshot_expiration: {
-            state: "enabled",
-            max_snapshot_age: maintenance.snapshotExpiration.maxSnapshotAge,
-            min_snapshots_to_keep: maintenance.snapshotExpiration.minSnapshotsToKeep,
-          },
-        }),
+      : maintenance.snapshotExpiration === false
+        ? { snapshot_expiration: { state: "disabled" } }
+        : {
+            snapshot_expiration: {
+              state: "enabled",
+              max_snapshot_age: maintenance.snapshotExpiration.maxSnapshotAge,
+              min_snapshots_to_keep: maintenance.snapshotExpiration.minSnapshotsToKeep,
+            },
+          }),
   };
 }
 
-/** Whether the current settings already hold everything the desired ones set. */
+/** Whether the current settings already hold everything the desired ones set. Expiration turned off matches on state. */
 export function maintenanceMatches(current: MaintenanceConfig, desired: MaintenanceConfig): boolean {
   const compaction = desired.compaction;
   if (
@@ -172,15 +174,13 @@ export function maintenanceMatches(current: MaintenanceConfig, desired: Maintena
   )
     return false;
   const expiry = desired.snapshot_expiration;
-  if (
-    expiry !== undefined &&
-    (current.snapshot_expiration?.state !== expiry.state ||
-      current.snapshot_expiration.max_snapshot_age !== expiry.max_snapshot_age ||
-      current.snapshot_expiration.min_snapshots_to_keep !== expiry.min_snapshots_to_keep)
-  ) {
-    return false;
-  }
-  return true;
+  if (expiry === undefined) return true;
+  if (current.snapshot_expiration?.state !== expiry.state) return false;
+  return (
+    expiry.state === "disabled" ||
+    (current.snapshot_expiration.max_snapshot_age === expiry.max_snapshot_age &&
+      current.snapshot_expiration.min_snapshots_to_keep === expiry.min_snapshots_to_keep)
+  );
 }
 
 interface Remote {
@@ -534,17 +534,28 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
 
     if (table.maintenance !== undefined) {
       const desired = maintenanceConfig(table.maintenance);
-      if (metadata === undefined) {
-        actions.push({ table: table.name, action: "maintenance-waits-for-table", name: tableName });
-      } else if (!maintenanceMatches(await catalog.getTableMaintenance(table.namespace, tableName), desired)) {
-        if (desired.snapshot_expiration !== undefined && !(await catalogExpiryEnabled())) {
-          throw new BasinError(
-            "refused",
-            `${table.name} sets snapshot expiration, which needs it on for the whole catalog first. Enable it on ${options.bucket}, then sync again.`,
-          );
+      const held = (manifest.tables[table.name]?.versions ?? []).map((version) => version.tableName);
+      const names = [...held.filter((name) => name !== tableName), tableName];
+      for (const name of names) {
+        const found =
+          name === tableName
+            ? metadata
+            : await catalog.loadTable(table.namespace, name).catch((error: unknown) => {
+                if (error instanceof BasinError && error.kind === "not_found") return undefined;
+                throw error;
+              });
+        if (found === undefined) {
+          actions.push({ table: table.name, action: "maintenance-waits-for-table", name });
+        } else if (!maintenanceMatches(await catalog.getTableMaintenance(table.namespace, name), desired)) {
+          if (desired.snapshot_expiration?.state === "enabled" && !(await catalogExpiryEnabled())) {
+            throw new BasinError(
+              "refused",
+              `${table.name} sets snapshot expiration, which needs it on for the whole catalog first. Enable it on ${options.bucket}, then sync again.`,
+            );
+          }
+          await catalog.setTableMaintenance(table.namespace, name, desired);
+          actions.push({ table: table.name, action: "set-maintenance", name });
         }
-        await catalog.setTableMaintenance(table.namespace, tableName, desired);
-        actions.push({ table: table.name, action: "set-maintenance", name: tableName });
       }
     }
   }
