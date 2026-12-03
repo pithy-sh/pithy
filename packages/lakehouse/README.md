@@ -6,6 +6,8 @@ Page views, clicks, game events, request spans: append-only, high-volume, read b
 
 It is the kit capability over [`@pithy-sh/basin`](../basin/README.md), which works without the kit. This package adds the kit's wiring: `c.var`, the runtime token through `@pithy-sh/secrets`, `PithyError`, the CLI and the lockfile.
 
+**Every timing here is Cloudflare's, not Pithy's.** How soon a row is queryable, when Basin Catalog's maintenance runs and how long a run takes are set by Cloudflare's Pipelines, R2 and Basin Catalog. Pithy does not control them and promises none of them. The figures in these docs are what we measured, not a service level, and Cloudflare can change them.
+
 ```sh
 pithy add lakehouse
 ```
@@ -85,7 +87,7 @@ try {
 }
 ```
 
-Accepted is not queryable. A row is visible to queries about two minutes after `insert` returns. `late` and `early` name the rows whose time sits far from now: they are stored, and reached only by a query on `ingestTs` or one with no time bound.
+Accepted is not queryable. A row is visible to queries about two minutes after `insert` returns, measured: that is Cloudflare's timing, not a promise. `late` and `early` name the rows whose time sits far from now: they are stored, and reached only by a query on `ingestTs` or one with no time bound.
 
 History does not go through `insert`: every row would land in today's ingest day, where a read of a past window never looks. `pithy lakehouse backfill <table> --file <rows.ndjson> --env <env>` writes each row into its own day, one Basin Catalog commit per day into the newest version, and a rerun into a table with a latest-wins or dedupe key leaves one copy. After a schema change that holds across versions: each day's keys are also cleared from every older version, so a plain read of the day counts each row once. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md) has the command.
 
@@ -210,7 +212,7 @@ export const allPages = defineMaterialization({
 
 `pithy lakehouse delete purge`, `expire` and `erase` run `@pithy-sh/basin`'s deletes on a table, in every version: one tenant's rows, the rows ingested before a day, or the rows whose fields match. `--dry-run` counts what each version would lose and deletes nothing. A real run needs `--confirm-delete` or a person's yes, and exits 5 without one. [`docs/commands/lakehouse.md`](../../docs/commands/lakehouse.md).
 
-A delete removes the rows from reads at once. Their bytes stay in R2 under the snapshots taken before it, until Basin Catalog's maintenance expires those snapshots. `pithy lakehouse sync` turns snapshot expiration on for the lakehouse's catalog and gives every table, `queryRuns` included, the same default: snapshots older than seven days go, keeping the newest one. So a deleted row leaves R2 after about a week, plus the wait for Basin's maintenance, which is scheduled hourly and can start later. Each delete's result says when, in its `bytes` sentence, from the expiration the lockfile records sync applied to every version of the table. Until a sync has, the sentence claims no age and says the bytes may stay. An environment synced before this picks the default up on its next sync. `pithy lakehouse delete` reads the lockfile from disk, so its sentence names the age at once. The account purge's attestation reads the lockfile the Worker imports at build, so it names the age once the synced lockfile is committed and the Worker redeployed.
+A delete removes the rows from reads at once. Their bytes stay in R2 under the snapshots taken before it, until Basin Catalog's maintenance expires those snapshots. `pithy lakehouse sync` turns snapshot expiration on for the lakehouse's catalog and gives every table, `queryRuns` included, the same default: snapshots older than seven days go, keeping the newest one. So a deleted row leaves R2 after about a week, plus the wait for Basin's maintenance, which is scheduled hourly and can start later. When it runs is Cloudflare's to decide, not Pithy's. Each delete's result says when, in its `bytes` sentence, from the expiration the lockfile records sync applied to every version of the table. Until a sync has, the sentence claims no age and says the bytes may stay. An environment synced before this picks the default up on its next sync. `pithy lakehouse delete` reads the lockfile from disk, so its sentence names the age at once. The account purge's attestation reads the lockfile the Worker imports at build, so it names the age once the synced lockfile is committed and the Worker redeployed.
 
 A table sets its own on its definition, and sync applies exactly that:
 
