@@ -94,7 +94,7 @@ export function syncSummary(result: {
     `${result.lakehouse}: ${result.bucket}, ${made}.`,
     ...(result.snapshotExpirationEnabled
       ? [
-          "  Snapshot expiration on. Erased rows leave R2 within each table's age, unless the table keeps every snapshot.",
+          "  Snapshot expiration on. Erased rows leave R2 after each table's age, once Basin's maintenance runs, unless the table keeps every snapshot.",
         ]
       : []),
   ];

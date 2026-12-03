@@ -674,7 +674,7 @@ describe("syncSummary", () => {
   test("says when this run turned snapshot expiration on", () => {
     expect(syncSummary({ ...report, snapshotExpirationEnabled: true })).toEqual([
       "telemetry: shop-prod-lakehouse-telemetry, unchanged.",
-      "  Snapshot expiration on. Erased rows leave R2 within each table's age, unless the table keeps every snapshot.",
+      "  Snapshot expiration on. Erased rows leave R2 after each table's age, once Basin's maintenance runs, unless the table keeps every snapshot.",
     ]);
   });
 });

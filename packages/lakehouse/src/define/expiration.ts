@@ -87,7 +87,8 @@ export function deletedBytesSentence(expiration: SnapshotExpiration | null | und
   if (expiration === null) {
     return "The bytes stay in R2: the table keeps every snapshot, and the older ones still hold them.";
   }
-  const leave = `The bytes leave R2 within about ${ageInWords(expiration.maxSnapshotAge)}, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a ${ageInWords(BASIN_MAINTENANCE_INTERVAL)} schedule and can start later, to expire the snapshots that still hold them`;
-  if (expiration.minSnapshotsToKeep <= 1) return `${leave}.`;
-  return `${leave}, except that the newest ${expiration.minSnapshotsToKeep} snapshots are kept whatever their age, so a table that commits rarely keeps the bytes longer.`;
+  const leave = `The bytes leave R2 after about ${ageInWords(expiration.maxSnapshotAge)}, the table's snapshot age, once Basin's catalog maintenance expires the snapshots that still hold them`;
+  const schedule = `That maintenance runs each table on a ${ageInWords(BASIN_MAINTENANCE_INTERVAL)} schedule and can start later.`;
+  if (expiration.minSnapshotsToKeep <= 1) return `${leave}. ${schedule}`;
+  return `${leave}, except that the newest ${expiration.minSnapshotsToKeep} snapshots are kept whatever their age, so a table that commits rarely keeps the bytes longer. ${schedule}`;
 }

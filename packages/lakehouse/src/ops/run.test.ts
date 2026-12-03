@@ -163,7 +163,7 @@ describe("runDelete", () => {
     expect(expired.deletedRows).toBe(0);
   });
 
-  test("says the erased bytes leave R2 within the age sync applied, and that they stay when the table keeps snapshots", async () => {
+  test("says the erased bytes leave R2 after the age sync applied, and that they stay when the table keeps snapshots", async () => {
     const local = await target();
     const erased = await runDelete(
       { ...local, snapshotExpiration: { pageViews: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } } },
@@ -173,7 +173,7 @@ describe("runDelete", () => {
     );
     expect(erased.snapshotExpiration).toEqual({ maxSnapshotAge: "7d", minSnapshotsToKeep: 1 });
     expect(erased.bytes).toBe(
-      "The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them.",
+      "The bytes leave R2 after about 7 days, the table's snapshot age, once Basin's catalog maintenance expires the snapshots that still hold them. That maintenance runs each table on a 1 hour schedule and can start later.",
     );
 
     const keeping = defineLakehouse({
@@ -220,7 +220,7 @@ describe("runDelete", () => {
       { operation: "erase", table: "pageViews", where: { sessionId: "s1" } },
       { dryRun: true },
     );
-    expect(applied.bytes).toMatch(/^The bytes leave R2 within about 1 day,/);
+    expect(applied.bytes).toMatch(/^The bytes leave R2 after about 1 day,/);
   });
 
   test("a delete on the local emulator says no R2 holds the bytes, and points at no sync", async () => {

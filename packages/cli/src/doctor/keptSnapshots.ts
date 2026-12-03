@@ -9,7 +9,7 @@ import { resolveWorkersFor } from "../project/composeFor";
 
 /**
  * **Which lakehouse tables keep every snapshot?** `pithy lakehouse sync` gives each table snapshot expiration, so a row
- * an erase deletes leaves R2 within the table's age. A table declared with `maintenance: { snapshotExpiration: false }`
+ * an erase deletes leaves R2 after the table's age, once Basin's maintenance runs. A table declared with `maintenance: { snapshotExpiration: false }`
  * keeps every snapshot instead, and a deleted row's bytes stay in R2 under the older ones. That is a choice, so this
  * names each one and never fails the exit.
  */

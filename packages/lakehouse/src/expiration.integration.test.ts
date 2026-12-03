@@ -47,7 +47,7 @@ const NAMESPACE = `pithy_global_basin_probe_${run}`;
 const PREFIX = `pithy_global_basin_probe_${run}`;
 const API = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}`;
 const RUN_WAIT = 75 * MINUTE;
-const SUITE_WAIT = 100 * MINUTE;
+const SUITE_WAIT = 115 * MINUTE;
 
 async function cloudflare(method: string, path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
   const response = await fetch(`${API}${path}`, {
@@ -293,7 +293,7 @@ describe.skipIf(!live)("live snapshot expiration", () => {
     );
     expect(erased.deletedRows).toBe(2);
     expect(erased.snapshotExpiration).toEqual({ maxSnapshotAge: "1m", minSnapshotsToKeep: 1 });
-    expect(erased.bytes).toMatch(/^The bytes leave R2 within about 1 minute/);
+    expect(erased.bytes).toMatch(/^The bytes leave R2 after about 1 minute/);
     expect(await count()).toBe(0);
     note("erased");
 

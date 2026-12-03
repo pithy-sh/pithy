@@ -225,7 +225,7 @@ describe("the run-log step", () => {
     expect(sent[0]).toContain("query_runs__0000bbbb");
   });
 
-  test("its summary, which the erasure attestation carries, says the bytes leave R2 within the run log's applied age", () => {
+  test("its summary, which the erasure attestation carries, says the bytes leave R2 after the run log's applied age", () => {
     const recorded = (lock: Lockfile, env: string, applied: Record<string, SnapshotExpiration | null> | undefined) =>
       withLockEntry(lock, env, "analytics", {
         accountId: "account",
@@ -238,10 +238,10 @@ describe("the run-log step", () => {
       queryRuns: DEFAULT_SNAPSHOT_EXPIRATION,
     });
     expect(runsPurgeSummary(analytics, weekly)).toBe(
-      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes leave R2 within about 7 days, the table's snapshot age, plus the wait for Basin's catalog maintenance, which runs each table on a 1 hour schedule and can start later, to expire the snapshots that still hold them.",
+      "Erases the person's runs from the saved-query run log, in every version. Reads stop returning them at once. The bytes leave R2 after about 7 days, the table's snapshot age, once Basin's catalog maintenance expires the snapshots that still hold them. That maintenance runs each table on a 1 hour schedule and can start later.",
     );
     const monthly = recorded(EMPTY_LOCKFILE, "prod", { queryRuns: { maxSnapshotAge: "30d", minSnapshotsToKeep: 1 } });
-    expect(runsPurgeSummary(analytics, monthly)).toMatch(/The bytes leave R2 within about 30 days,/);
+    expect(runsPurgeSummary(analytics, monthly)).toMatch(/The bytes leave R2 after about 30 days,/);
     expect(step("user/saved-queries").summary).toBe(SAVED_QUERIES_PURGE_SUMMARY);
     expect(step("user/schedules").summary).toBe(SCHEDULES_PURGE_SUMMARY);
   });

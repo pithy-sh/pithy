@@ -55,7 +55,7 @@ function runLogExpiration(definition: LakehouseDefinition, lock: Lockfile): Snap
 
 /**
  * The sentence the purge records with the run-log step, which the erasure attestation carries: the runs go from reads
- * at once, and the bytes leave R2 within the snapshot expiration the lockfile records sync applied to the whole run log
+ * at once, and the bytes leave R2 after the snapshot expiration the lockfile records sync applied to the whole run log
  * in every environment, stay when the run log keeps every snapshot, or may stay when nothing is recorded.
  */
 export function runsPurgeSummary(definition: LakehouseDefinition, lock: Lockfile): string {
