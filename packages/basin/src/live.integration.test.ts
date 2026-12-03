@@ -18,8 +18,8 @@ import { EMPTY_MANIFEST, schemaHash, type VersionManifest, versionTableName } fr
 
 /**
  * The live suite, against a real Basin account. It runs only when `BASIN_LIVE_ACCOUNT_ID` and
- * `BASIN_LIVE_TOKEN` are set; the token needs R2 Storage Edit, Basin Catalog Edit, Basin SQL Read and
- * Basin Pipelines Edit and Send. `BASIN_LIVE_PYTHON`, a Python with pyiceberg and pyarrow, adds the
+ * `BASIN_LIVE_TOKEN` are set; the token needs Workers R2 Storage Write, Workers R2 Data Catalog Write, Workers R2 SQL
+ * Read and Pipelines Write and Send. `BASIN_LIVE_PYTHON`, a Python with pyiceberg and pyarrow, adds the
  * three-day pruning check, which is skipped without it. Every resource it makes is named `pithy-global-basin-probe-*` (the bucket) or
  * `pithy_global_basin_probe_*`, and every one is deleted at the end, the bucket last.
  */

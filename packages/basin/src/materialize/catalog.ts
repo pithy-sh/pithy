@@ -23,8 +23,8 @@ export interface CatalogWriterOptions extends CatalogClientOptions {
  * Iceberg REST endpoint, asserting the snapshot it was built on. A derived table's window is replaced by
  * an `overwrite`; a day of history goes into a sink-fed table by an `append`, or an `overwrite` when it
  * replaces rows by key; an older version's day is cleared by key with a `delete`, or an `overwrite` when a
- * file keeps some rows. It never writes through a pipeline. The token needs Basin Catalog Edit and R2
- * Storage Edit, since the vended credentials carry the token's own R2 permissions.
+ * file keeps some rows. It never writes through a pipeline. The token needs Workers R2 Data Catalog Write and
+ * Workers R2 Storage Write, since the vended credentials carry the token's own R2 permissions.
  */
 export function createCatalogWriter(options: CatalogWriterOptions): TableWriter {
   const catalog = basinIcebergCatalog(createCatalogClient(options), options.fetch);

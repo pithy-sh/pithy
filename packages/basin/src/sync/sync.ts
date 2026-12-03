@@ -75,8 +75,9 @@ export interface SyncOptions {
   /** The bucket holding the catalog. Basin Catalog must be enabled on it. */
   readonly bucket: string;
   /**
-   * A token with Basin Pipelines Edit and Basin Catalog Edit. A stable-stream table's cutover also sends its marker
-   * row with it and reads it back, so it needs Basin Pipelines Send and Basin SQL Read too.
+   * A token with Pipelines Write and Workers R2 Data Catalog Write. A stable-stream table's cutover also sends its
+   * marker row with it and reads it back, so it needs Pipelines Send, Workers R2 SQL Read and Workers R2 Storage Read
+   * too, and Workers R2 Storage Write while the sinks write with it.
    */
   readonly token: string;
   /** The token each sink writes the catalog with. Defaults to `token`. */
