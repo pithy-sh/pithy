@@ -121,7 +121,7 @@ A binding sends a batch in one call. Over HTTP, a batch larger than one request 
 - `unknown`: in the request that got no answer, such as a timeout, a lost reply, any 5xx or gateway page, or a reply that could not be read. They may or may not have landed, since a gateway can answer for a request that landed behind it.
 - `notSent`: in the request Basin refused with a 4xx, and in every one after it. Nothing of them was stored.
 
-Insert `notSent` again and each row lands once. Send `unknown` again only into a table with a `dedupe` or `latestWins` key, which reads a second copy as one, as in [example E](#e-a-retried-insert-counted-once). `retryable` is false on such an error, since sending the whole batch again writes the committed rows twice. A batch that fits one request throws that request's own error, with no `partial`.
+Insert `notSent` again and each row lands once. Send `unknown` again only into a table with a `dedupe` or `latestWins` key, which reads a second copy as one, as in [example E](#e-a-retried-insert-counted-once). `retryable` is false on such an error, since sending the whole batch again writes the committed rows twice. A batch that fits one request throws that request's own error, with no `partial`. `insert()` never retries an ingest request itself, unlike the SQL client, which retries a 5xx: a request that got no answer may have landed, so sending it again is yours to decide, by the rules above.
 
 ```ts
 import { BasinError } from "@pithy-sh/basin/src/error";
