@@ -1,6 +1,6 @@
 {
   "name": "@pithy-sh/basin",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Typed Cloudflare Basin tables from one Zod object: provisioned streams and sinks, validated inserts, and typed queries that read across every schema version.",
   "keywords": [
     "cloudflare",

@@ -129,7 +129,7 @@
     },
     "packages/basin": {
       "name": "@pithy-sh/basin",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "bin": {
         "basin": "./dist/bin/basin.js",
       },

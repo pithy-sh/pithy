@@ -1,5 +1,11 @@
 # @pithy-sh/basin
 
+## 0.2.1
+
+### Patch Changes
+
+- [#1127](https://github.com/pithy-sh/pithy/pull/1127) [`e4a5d03`](https://github.com/pithy-sh/pithy/commit/e4a5d03c58dc9a6b84fe2e16c7de5b8edb732664) Thanks [@kingmesal](https://github.com/kingmesal)! - Three notes 0.2.0 left out. A custom `TableWriter` must now implement `clearDay`, which a backfill calls to clear a day's keys from an older version; the catalog and local writers have it. `sync()` here applies the snapshot expiration a table declares and sets no default; only `pithy lakehouse sync` gives every table seven days with one kept. `insert()` never retries an ingest request itself, since one that got no answer may have landed.
+
 ## 0.2.0
 
 ### Minor Changes
