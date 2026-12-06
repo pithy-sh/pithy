@@ -24,7 +24,10 @@ interface Resource {
   readonly body: unknown;
 }
 
-/** An in-memory Basin account answering the Pipelines and Catalog APIs with the bodies the probe recorded. */
+/**
+ * An in-memory Basin account answering the Pipelines and Catalog APIs with the bodies the probe recorded. Its account
+ * token verify reports every token active.
+ */
 export interface FakeAccount extends FakeFetch {
   readonly streams: Map<string, Resource>;
   readonly sinks: Map<string, Resource & { readonly namespace: string; readonly table: string }>;
@@ -98,6 +101,11 @@ export function fakeAccount(): FakeAccount {
   };
 
   fake.on(
+    {
+      method: "GET",
+      url: `${API}/tokens/verify`,
+      reply: { json: { success: true, errors: [], messages: [], result: { id: "token", status: "active" } } },
+    },
     { method: "GET", url: /\/pipelines\/v1\/streams\?/, reply: () => listOf(account.streams) },
     { method: "GET", url: /\/pipelines\/v1\/sinks\?/, reply: () => listOf(account.sinks) },
     { method: "GET", url: /\/pipelines\/v1\/pipelines\?/, reply: () => listOf(account.pipelines) },

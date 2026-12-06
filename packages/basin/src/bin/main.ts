@@ -35,7 +35,8 @@ Creates what is missing for every table the module exports, mints a version on a
                      A stable-stream table's stream is never retired; this keeps the old pipeline and sink.
   --json             One JSON line on stdout.
 
-Environment: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pipelines Write and Send, Workers R2 Data Catalog Write, Workers R2 SQL Read, Workers R2 Storage Read), and BASIN_CATALOG_TOKEN for the sinks when it differs.`;
+Environment: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pipelines Write and Send, Workers R2 Data Catalog Write, Workers R2 SQL Read, Workers R2 Storage Read), and BASIN_CATALOG_TOKEN for the sinks when it differs.
+A sink keeps its token for life: give it an API token that never expires, never an OAuth login.`;
 
 const VERBS: Record<SyncAction["action"], string> = {
   "create-stream": "Created stream",
