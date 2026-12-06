@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, it } from "vitest";
-import { dayInRange, epochDay, inScope, partitionDay, rowMatches, sameValue } from "./filter";
+import { dayInRange, dayLabel, epochDay, inScope, partitionDay, rowMatches, sameValue, scopeDays } from "./filter";
 
 describe("sameValue", () => {
   it("compares strings, booleans and floats exactly", () => {
@@ -49,6 +49,29 @@ describe("epochDay and partitionDay", () => {
     expect(partitionDay(new Date("2026-11-02T00:00:00Z"))).toBe(20759);
     expect(partitionDay("2026-11-02")).toBeUndefined();
     expect(partitionDay(null)).toBeUndefined();
+  });
+});
+
+describe("dayLabel and scopeDays", () => {
+  const scope = (from: string, to: string) => ({
+    timeColumn: "t",
+    from: new Date(from),
+    to: new Date(to),
+    key: undefined,
+  });
+
+  it("names a moment's UTC day", () => {
+    expect(dayLabel(new Date("2026-11-02T23:59:59.999Z"))).toBe("2026-11-02");
+    expect(dayLabel(new Date("2026-11-03T00:00:00Z"))).toBe("2026-11-03");
+  });
+
+  it("reads the first and last UTC day a scope covers, its end excluded", () => {
+    expect(scopeDays(scope("2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z"))).toEqual({ first: 20759, last: 20759 });
+    expect(scopeDays(scope("2026-11-02T00:00:00Z", "2026-11-09T00:00:00Z"))).toEqual({ first: 20759, last: 20765 });
+  });
+
+  it("refuses a scope that ends where it starts or before", () => {
+    expect(() => scopeDays(scope("2026-11-02T00:00:00Z", "2026-11-02T00:00:00Z"))).toThrow(/ends after it starts/);
   });
 });
 

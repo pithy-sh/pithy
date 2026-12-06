@@ -324,6 +324,30 @@ describe("BasinStore.backfillDay", () => {
     expect(await rows()).toEqual(["/:3@2026-11-01T09:30", "/:3@2026-11-01T09:30", "/live:1@2026-12-01T12:00"]);
   });
 
+  it("writes several consecutive days in one write, and reports each day's share by the day of each written key", async () => {
+    await store.append(target, [{ page: "/live", views: 1, occurred_at: at.toISOString() }], at);
+    await store.backfillDay(target, day(["page"]), [{ page: "/b", views: 1, occurred_at: "2026-11-01T08:00:00.000Z" }]);
+    const result = await store.backfillDay(target, { ...day(["page"]), to: new Date("2026-11-03T00:00:00.000Z") }, [
+      { page: "/a", views: 3, occurred_at: "2026-11-01T09:30:00.000Z" },
+      { page: "/b", views: 4, occurred_at: "2026-11-02T10:00:00.000Z" },
+      { page: "/c", views: 5, occurred_at: "2026-11-02T11:00:00.000Z" },
+    ]);
+    expect(result).toEqual({
+      replaced: 1,
+      written: 3,
+      days: [
+        { day: "2026-11-01", replaced: 0, written: 1 },
+        { day: "2026-11-02", replaced: 1, written: 2 },
+      ],
+    });
+    expect(await rows()).toEqual([
+      "/a:3@2026-11-01T09:30",
+      "/b:4@2026-11-02T10:00",
+      "/c:5@2026-11-02T11:00",
+      "/live:1@2026-12-01T12:00",
+    ]);
+  });
+
   it("changes nothing for a record outside the day or one that does not fit, and answers a table not there as not found", async () => {
     await store.append(target, [{ page: "/live", views: 1, occurred_at: at.toISOString() }], at);
     await expect(
@@ -395,6 +419,31 @@ describe("BasinStore.clearDay", () => {
     ]);
     expect(cleared).toEqual({ cleared: 1, outranked: [0] });
     expect(await rows()).toEqual(["/:1@2026-12-01T12:00", "/:3@2026-11-01T09:30"]);
+  });
+
+  it("clears several consecutive days in one write, and reports each day's share by the day of each given key", async () => {
+    await seeded();
+    await store.backfillDay(
+      target,
+      { ...day(["page"]), from: new Date("2026-11-02T00:00:00.000Z"), to: new Date("2026-11-03T00:00:00.000Z") },
+      [{ page: "/b", views: 6, occurred_at: "2026-11-02T09:00:00.000Z" }],
+    );
+    const twoDays = { ...day(["page"]), to: new Date("2026-11-03T00:00:00.000Z") };
+    const records = [
+      { page: "/", views: 30, occurred_at: "2026-11-01T09:30:00.000Z" },
+      { page: "/b", views: 60, occurred_at: "2026-11-02T09:00:00.000Z" },
+    ];
+    const days = [
+      { day: "2026-11-01", cleared: 1 },
+      { day: "2026-11-02", cleared: 1 },
+    ];
+    expect(await store.clearDay(target, twoDays, records, { dryRun: true })).toEqual({
+      cleared: 2,
+      outranked: [],
+      days,
+    });
+    expect(await store.clearDay(target, twoDays, records)).toEqual({ cleared: 2, outranked: [], days });
+    expect(await rows()).toEqual(["/:1@2026-12-01T12:00", "/a:4@2026-11-01T10:00"]);
   });
 
   it("clears nothing on a version lacking a key column or holding no fitting value, and a table not there is not found", async () => {

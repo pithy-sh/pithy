@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { BasinError } from "../error";
 import { DAY } from "../table/define";
 
 /** A value a row delete matches a column against. */
@@ -70,8 +71,9 @@ export function inScope(row: Readonly<Record<string, unknown>>, scope: ReplaceSc
 }
 
 /**
- * One UTC day of a backfill: rows go into `[from, to)` of `__ingest_ts`, each at its own time in `timeColumn`.
- * With `key`, a written row replaces every row of that day carrying its key. Without one, rows are appended.
+ * One or more consecutive UTC days of a backfill: rows go into `[from, to)` of `__ingest_ts`, each at its own time in
+ * `timeColumn`. With `key`, a written row replaces every row of those days carrying its key. Without one, rows are
+ * appended.
  */
 export interface BackfillScope {
   readonly timeColumn: string;
@@ -81,7 +83,20 @@ export interface BackfillScope {
   readonly key: readonly string[] | undefined;
   /**
    * On a latest-wins table, the column a read keeps the highest of per key, `__ingest_ts` breaking a tie. A row
-   * already in the day that a read keeps over a given one stays, and the given one is not written.
+   * already in the scope's days that a read keeps over a given one stays, and the given one is not written.
    */
   readonly order?: string;
+}
+
+/** A moment's UTC day, `YYYY-MM-DD`. */
+export function dayLabel(moment: Date): string {
+  return moment.toISOString().slice(0, 10);
+}
+
+/** The first and last UTC day a backfill scope covers, as days since the epoch. A scope that holds no time is refused. */
+export function scopeDays(scope: BackfillScope): { readonly first: number; readonly last: number } {
+  if (!(scope.from.getTime() < scope.to.getTime())) {
+    throw new BasinError("refused", "A backfill's window ends after it starts.");
+  }
+  return { first: epochDay(scope.from), last: epochDay(new Date(scope.to.getTime() - 1)) };
 }

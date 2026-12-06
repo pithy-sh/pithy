@@ -545,6 +545,104 @@ describe("a backfill rerun across versions on the local Basin", () => {
     ]);
   });
 
+  it("with days grouped in one commit, a rerun leaves one copy of each key across every version, as a per-day rerun does", async () => {
+    const firstRows = [9, 8, 7].flatMap((back) => [
+      { eventId: `a${back}`, tenantId: "acme", value: back, occurredAt: dayBack(back, 9) },
+      { eventId: `b${back}`, tenantId: "acme", value: back, occurredAt: dayBack(back, 10) },
+    ]);
+    const { basin, tables } = await splitAt(eventsV1, events, firstRows, {
+      eventId: "live",
+      tenantId: "acme",
+      value: 1,
+      note: null,
+      occurredAt: NOW,
+    });
+    const rerunRows = firstRows.map((row) => ({ ...row, value: row.value + 1000, note: null }));
+    const rerun = await basin.backfill("events", rerunRows, { daysPerCommit: 3 });
+    expect(rerun.days).toEqual(
+      [9, 8, 7].map((back) => ({
+        day: dayBack(back, 0).toISOString().slice(0, 10),
+        rows: 2,
+        replacedRows: 0,
+        supersededRows: 0,
+        attempts: 1,
+        olderRows: 2,
+        olderVersions: [{ tableName: tables[0], rows: 2, attempts: 1 }],
+      })),
+    );
+    const again = await basin.backfill("events", rerunRows, { daysPerCommit: 3 });
+    expect(again).toMatchObject({ rowsWritten: 6, rowsReplaced: 6, olderRowsReplaced: 0 });
+    for (const table of ["events", "eventsDeduped"] as const) {
+      const read = await basin.db
+        .selectFrom(table)
+        .select(["eventId", "value"])
+        .where("tenantId", "=", "acme")
+        .where("occurredAt", ">=", dayBack(9, 0))
+        .where("occurredAt", "<", dayBack(6, 0))
+        .orderBy("eventId")
+        .execute();
+      expect(read).toEqual(
+        rerunRows
+          .map((row) => ({ eventId: row.eventId, value: row.value }))
+          .sort((x, y) => (x.eventId < y.eventId ? -1 : 1)),
+      );
+    }
+  });
+
+  it("on a latest-wins table with days grouped in one commit, keeps the row a read would keep", async () => {
+    const visitV1 = (sessionId: string, back: number, closedHour: number, pageViews: number) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: dayBack(back, 9),
+      closedAt: dayBack(back, closedHour),
+      pageViews,
+    });
+    const sessionsV1 = defineTable({
+      name: "sessions",
+      namespace: "analytics",
+      schema: Session.omit({ exitPage: true }),
+      timeField: "startedAt",
+      tenantField: "tenantId",
+      maxLateness: sessions.maxLateness,
+      latestWins: { key: ["tenantId", "sessionId"], orderBy: "closedAt", fixedPerKey: "startedAt" },
+    });
+    const { basin, tables } = await splitAt(sessionsV1, sessions, [visitV1("s1", 9, 11, 5), visitV1("s2", 8, 13, 8)], {
+      ...visitV1("live", 0, 0, 1),
+      startedAt: NOW,
+      closedAt: NOW,
+      exitPage: null,
+    });
+    const rerun = await basin.backfill(
+      "sessions",
+      [
+        { ...visitV1("s1", 9, 12, 7), exitPage: "/done" },
+        { ...visitV1("s2", 8, 12, 6), exitPage: "/stale" },
+      ],
+      { daysPerCommit: 2 },
+    );
+    expect(rerun).toMatchObject({
+      rowsWritten: 1,
+      rowsSuperseded: 1,
+      olderRowsReplaced: 1,
+      days: [
+        { rows: 1, supersededRows: 0, olderRows: 1, olderVersions: [{ tableName: tables[0], rows: 1 }] },
+        { rows: 0, supersededRows: 1, olderRows: 0, olderVersions: [] },
+      ],
+    });
+    const read = await basin.db
+      .selectFrom("sessions")
+      .select(["sessionId", "pageViews", "exitPage"])
+      .where("tenantId", "=", "acme")
+      .where("startedAt", ">=", dayBack(9, 0))
+      .where("startedAt", "<", dayBack(7, 0))
+      .orderBy("sessionId")
+      .execute();
+    expect(read).toEqual([
+      { sessionId: "s1", pageViews: 7, exitPage: "/done" },
+      { sessionId: "s2", pageViews: 8, exitPage: null },
+    ]);
+  });
+
   it("on a latest-wins table, keeps the newest copy across the split, and writes none an older version outranks", async () => {
     const visitV1 = (sessionId: string, closedHour: number, pageViews: number) => ({
       tenantId: "acme",

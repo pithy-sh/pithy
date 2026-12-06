@@ -4,8 +4,9 @@
 import { type CatalogClientOptions, createCatalogClient } from "../catalog/client";
 import { stageBackfill, stageDayClear } from "../iceberg/backfill";
 import { basinIcebergCatalog, type CommitOptions, commitWithRetry } from "../iceberg/commit";
+import { dayLabel } from "../iceberg/filter";
 import { stageOverwrite } from "../iceberg/overwrite";
-import type { DayClear, TableWriter, WindowWrite } from "./materialize";
+import type { BackfillWrite, DayClear, TableWriter, WindowWrite } from "./materialize";
 
 /** How {@link createCatalogWriter} is configured. */
 export interface CatalogWriterOptions extends CatalogClientOptions {
@@ -61,23 +62,36 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
         const staged = await stageOverwrite({ metadata, storage, scope, records, ...now });
         return staged === undefined ? undefined : { staged: staged.staged, result: staged.counts };
       }),
-    backfillDay: (namespace, table, scope, records) =>
-      commit(namespace, table, async ({ metadata, storage }) => {
+    async backfillDay(namespace, table, scope, records): Promise<BackfillWrite> {
+      let days: BackfillWrite["days"];
+      const written = await commit(namespace, table, async ({ metadata, storage }) => {
         const staged = await stageBackfill({ metadata, storage, scope, records, ...now });
+        days = staged?.days;
         return staged === undefined ? undefined : { staged: staged.staged, result: staged.counts };
-      }),
+      });
+      // A scope of several days always reports its days, even when the newest copies outranked every row.
+      if (days === undefined && dayLabel(scope.from) !== dayLabel(new Date(scope.to.getTime() - 1))) days = [];
+      return days === undefined ? written : { ...written, days };
+    },
     async clearDay(namespace, table, scope, records, clearOptions): Promise<DayClear> {
       if (clearOptions?.dryRun === true) {
         const loaded = await catalog.load(namespace, table);
-        const { counts } = await stageDayClear({ ...loaded, scope, records, dryRun: true });
-        return { clearedRows: counts.clearedRows, outranked: counts.outranked, attempts: 0 };
+        const { counts, days } = await stageDayClear({ ...loaded, scope, records, dryRun: true });
+        return {
+          clearedRows: counts.clearedRows,
+          outranked: counts.outranked,
+          attempts: 0,
+          ...(days === undefined ? {} : { days }),
+        };
       }
       let outranked: readonly number[] = [];
+      let days: DayClear["days"];
       const committed = await commitWithRetry({
         ...retry(namespace, table),
         stage: async ({ metadata, storage }) => {
           const cleared = await stageDayClear({ metadata, storage, scope, records, ...now });
           outranked = cleared.counts.outranked;
+          days = cleared.days;
           return cleared.staged === undefined ? undefined : { staged: cleared.staged, result: cleared.counts };
         },
       });
@@ -85,6 +99,7 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
         clearedRows: committed.result?.clearedRows ?? 0,
         outranked,
         attempts: committed.result === undefined ? 0 : committed.attempts,
+        ...(days === undefined ? {} : { days }),
       };
     },
   };
