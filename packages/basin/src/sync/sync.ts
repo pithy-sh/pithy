@@ -38,6 +38,7 @@ import {
   DEFAULT_CUTOVER_TIMEOUT,
 } from "./cutover";
 import { assertShape } from "./shape";
+import { verifySinkToken } from "./sinkToken";
 
 /** One thing `sync()` did, or would have to do. */
 export interface SyncAction {
@@ -80,8 +81,16 @@ export interface SyncOptions {
    * too, and Workers R2 Storage Write while the sinks write with it.
    */
   readonly token: string;
-  /** The token each sink writes the catalog with. Defaults to `token`. */
+  /**
+   * The token each sink writes the catalog with. Defaults to `token`. A sink keeps it for life, so it must be an API
+   * token that never expires. While `verifySinkToken` is on, an OAuth login is refused.
+   */
   readonly catalogToken?: string;
+  /**
+   * Whether the sink token is verified active, with no expiry, before the first sink is created. Default true, unless
+   * `pipelines` is injected: an injected client may give each sink a token of its own.
+   */
+  readonly verifySinkToken?: boolean;
   /**
    * Starts the name of every stream, sink and pipeline, which share one account-wide namespace. Use one
    * per app and environment, such as `shop_prod`. Lowercase letters, digits and underscores.
@@ -246,6 +255,17 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     return remote;
   };
 
+  let sinkTokenVerified: Promise<void> | undefined;
+  const verifySink = () => {
+    if (!(options.verifySinkToken ?? options.pipelines === undefined)) return;
+    sinkTokenVerified ??= verifySinkToken({
+      accountId: options.accountId,
+      token: options.catalogToken ?? options.token,
+      ...fetch,
+    });
+    return sinkTokenVerified;
+  };
+
   let probe: CutoverProbe | undefined;
   const cutoverProbe = () => {
     probe ??=
@@ -278,6 +298,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
       );
     }
+    if (sink === undefined) await verifySink();
     const streamName = stableStreamName(options.prefix, table);
     let stream = found.streams.find((candidate) => candidate.name === streamName);
     if (stream === undefined) {
@@ -435,6 +456,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
           `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
         );
       }
+      if (sink === undefined) await verifySink();
       let stream = found.streams.find((candidate) => candidate.name === resource.stream);
       if (stream === undefined) {
         stream = await pipelines.createStream(resource.stream, table.fields);

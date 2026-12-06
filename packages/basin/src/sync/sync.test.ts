@@ -4,8 +4,9 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { BasinError } from "../error";
+import { createPipelinesClient } from "../pipelines/client";
 import { defineTable, type Table, type TableMaintenance } from "../table/define";
-import { GameEvent, gameEvents, Interaction, interactions } from "../testing/exampleTables";
+import { GameEvent, gameEvents, Interaction, interactions, sessions } from "../testing/exampleTables";
 import { fakeAccount } from "../testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "../testing/probe";
 import type { VersionManifest } from "../versions/manifest";
@@ -810,5 +811,87 @@ describe("sync, for a stable-stream table", () => {
       "(value->>'event_type' <> 'click' OR (value->>'element' IS NOT NULL AND value->>'page' IS NOT NULL))",
     );
     expect(versions.tables.interactions?.versions[0]?.variants?.required.click).toContain("element");
+  });
+});
+
+describe("sync, verifying the sink token", () => {
+  const verify = (account: ReturnType<typeof fakeAccount>) =>
+    account.requests.filter((request) => request.url.endsWith("/tokens/verify"));
+  const invalid = {
+    status: 401,
+    json: { success: false, errors: [{ code: 1000, message: "Invalid API Token" }], messages: [], result: null },
+  };
+  const refuseEverywhere = (account: ReturnType<typeof fakeAccount>) =>
+    account.on(
+      { method: "GET", url: `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/tokens/verify`, reply: invalid },
+      { method: "GET", url: "https://api.cloudflare.com/client/v4/user/tokens/verify", reply: invalid },
+    );
+
+  it("verifies the token the sinks get, once, before it creates anything", async () => {
+    const account = fakeAccount();
+    await run(account, [gameEventsV1, sessions], undefined, { catalogToken: "sink-token" });
+    const checks = verify(account);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]?.headers.authorization).toBe("Bearer sink-token");
+    const first = account.requests.indexOf(checks[0] as (typeof account.requests)[number]);
+    expect(account.requests.findIndex((request) => request.method !== "GET")).toBeGreaterThan(first);
+  });
+
+  it("refuses a token neither endpoint reports active, before any stream, pipeline or sink exists", async () => {
+    for (const table of [gameEventsV1, sessions]) {
+      const account = fakeAccount();
+      refuseEverywhere(account);
+      const error = await run(account, [table]).then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+      expect(error).toBeInstanceOf(BasinError);
+      expect(error).toMatchObject({ kind: "refused" });
+      expect((error as BasinError).message).toContain("keeps the token it was created with for life");
+      expect(account.writes()).toEqual([]);
+      expect(verify(account).map((request) => request.url)).toEqual([
+        `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/tokens/verify`,
+        "https://api.cloudflare.com/client/v4/user/tokens/verify",
+      ]);
+    }
+  });
+
+  it("leaves the sink token to an injected pipelines client, unless asked to verify it", async () => {
+    const account = fakeAccount();
+    refuseEverywhere(account);
+    const pipelines = createPipelinesClient({ accountId: ACCOUNT, token: "edit-token", fetch: account.fetch });
+    await run(account, [gameEventsV1], undefined, { pipelines });
+    expect(verify(account)).toEqual([]);
+
+    const asked = fakeAccount();
+    refuseEverywhere(asked);
+    const own = createPipelinesClient({ accountId: ACCOUNT, token: "edit-token", fetch: asked.fetch });
+    await expect(
+      run(asked, [gameEventsV1], undefined, { pipelines: own, verifySinkToken: true }),
+    ).rejects.toMatchObject({ kind: "refused" });
+    expect(asked.writes()).toEqual([]);
+  });
+
+  it("skips the check when told to", async () => {
+    const account = fakeAccount();
+    refuseEverywhere(account);
+    await run(account, [gameEventsV1], undefined, { verifySinkToken: false });
+    expect(verify(account)).toEqual([]);
+    expect(account.sinks.size).toBe(1);
+  });
+
+  it("makes no verify call when it creates no sink", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    refuseEverywhere(account);
+    const again = await run(account, [gameEventsV1], first.versions);
+    expect(again.actions).toEqual([]);
+    expect(verify(account)).toHaveLength(1);
+
+    const derived = fakeAccount();
+    refuseEverywhere(derived);
+    await run(derived, [pageViewsDaily]);
+    expect(verify(derived)).toEqual([]);
   });
 });

@@ -57,6 +57,8 @@ CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… \
 
 Set `BASIN_CATALOG_TOKEN` as well when the sinks should write the catalog with a token other than `CLOUDFLARE_API_TOKEN`.
 
+**The sink token is permanent.** A sink keeps the token it was created with for life, and Cloudflare never lets it change. A token that expires or is revoked stops the sink committing, with no error anywhere: the table just stops growing. So the sink token, `BASIN_CATALOG_TOKEN` or else `CLOUDFLARE_API_TOKEN`, must be an API token that never expires. Never a short-lived one, and never an OAuth login such as `wrangler login`. Before it creates a sink, `sync()` asks Cloudflare whether the token is active, through `GET /accounts/{account_id}/tokens/verify` and then `GET /user/tokens/verify`, and refuses one that neither reports active or that carries an expiry date. A sync that creates no sink does not ask. A sync given its own `pipelines` client skips the check, since that client may hand each sink a token of its own; `verifySinkToken: true` turns it back on, and `false` turns it off. `verifySinkToken()` in `src/sync/sinkToken` is the same check on its own.
+
 `basin sync` is a small bin over `sync()`. It writes `basin.versions.json`, the version manifest. Commit it, or store it wherever suits: the runtime reads it, so it knows every table it reads with no lookup. Point the Worker's stream binding at the table's `streamId` in that file. A table keeps [one stream for life](#one-stream-for-life), so you set it once:
 
 ```jsonc
