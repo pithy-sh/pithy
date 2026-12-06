@@ -1,6 +1,6 @@
 # Contributing to Pithy
 
-How we work. GitHub is the source of truth — issues hold the specs, and the **Pithy** Projects board tracks where each idea sits. Two skills drive it: `/refine` shapes ideas into `Ready` issues; `/ship` builds and ships them.
+How we work. GitHub is the source of truth — issues hold the specs, and the **Pithy** Projects board tracks where each idea sits. Two skills drive it: `/refine` shapes ideas into `Ready` issues; `/land` builds and ships them.
 
 ## Capturing and refining work
 
@@ -15,14 +15,14 @@ The skill owns the mechanics — issue template, board ops, the lot. It is share
 
 ## Building work
 
-Use `/ship`. It takes a `Ready` issue and carries it to a merged PR — TDD implementation, the real gates (`typecheck` / `biome` / `vitest`), `/code-review` and `/security-review`, a PR that closes the issue, and a Changesets release note. It stops at two gates for your approval.
+Use `/land`. It takes a `Ready` issue and carries it to a merged PR — TDD implementation, the real gates (`typecheck` / `biome` / `vitest`), `/code-review` and `/security-review`, a PR that closes the issue, and a Changesets release note. It stops at two gates for your approval.
 
 | Command | Does |
 |---------|------|
-| `/ship #N` | Build issue `N`. |
-| `/ship` | Build the lowest-numbered `Ready` issue whose dependencies are `Done`. |
+| `/land #N` | Build issue `N`. |
+| `/land` | Build the lowest-numbered `Ready` issue whose dependencies are `Done`. |
 
-Mechanics live in the shared `ship` skill, in the workspace checkout alongside this repository. What it does *here* — the changeset, the `Security:` line, the worktree commands, the gates — is in `.claude/project.md`.
+Mechanics live in the shared `land` skill, in the workspace checkout alongside this repository. What it does *here* — the changeset, the `Security:` line, the worktree commands, the gates — is in `.claude/project.md`.
 
 ## Issues from outside the team
 
@@ -66,7 +66,7 @@ gh api -X POST repos/pithy-sh/pithy/rulesets --input .github/rulesets/main.json 
 
 The [Pithy board](https://github.com/orgs/pithy-sh/projects/1) tracks each issue's **Status** across its life:
 
-`Inbox → Ready` (owned by `/refine`) `→ In Progress → Done` (owned by `/ship`). Those four are the whole set — the field has no other options.
+`Inbox → Ready` (owned by `/refine`) `→ In Progress → Done` (owned by `/land`). Those four are the whole set — the field has no other options.
 
 A new issue is added at `Inbox` by the board's own workflows: **Auto-add to project** (`is:issue`) and **Item added to project**, which sets Status. They are project settings, made in the board's UI; the API cannot create them. An issue filed from outside also carries `needs-triage` (§Issues from outside the team).
 
@@ -96,7 +96,7 @@ gh auth refresh -s project
 
 [`docs/RELEASING.md`](docs/RELEASING.md) is the whole process — npm setup, the release loop, and the record the dashboard reads. Two things belong here, because they are things you do while writing a change rather than while cutting a release.
 
-**Every change that ships carries a changeset.** `/ship` writes it from the issue's **Release note**, verbatim. The first paragraph is that note, and it is what an adopter reads in the changelog — write it the way it should appear there.
+**Every change that ships carries a changeset.** `/land` writes it from the issue's **Release note**, verbatim. The first paragraph is that note, and it is what an adopter reads in the changelog — write it the way it should appear there.
 
 **What your package publishes is declared, not inherited.** Every published package carries a `files` field naming `src`, negating `!src/**/*.test.ts`, and listing its `pithy.manifest.json`, any companion manifest beside it (`@pithy-sh/auth` ships `pithy.mcp.manifest.json` for `mcp`), and `docs/` where it has them. `bun run verify-published` packs all of them and fails on a test file, a build leftover, or any `pithy.*.manifest.json` at the package root that the tarball left out — `files` does not fail on a missing path, so the check sits on the artifact. A new package with no `files` field ships its whole test suite to every adopter.
 
