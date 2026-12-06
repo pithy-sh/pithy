@@ -130,6 +130,7 @@ describe("syncLakehouse", () => {
       "create-stream",
       "create-sink",
       "create-pipeline",
+      "send-marker",
       "mint-version",
       "maintenance-waits-for-table",
     ]);

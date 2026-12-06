@@ -51,6 +51,7 @@ const VERBS: Record<SyncAction["action"], string> = {
   "drop-empty-version": "Dropped empty version",
   "set-maintenance": "Set maintenance on",
   "maintenance-waits-for-table": "Maintenance waits for the first rows of",
+  "send-marker": "Sent a marker row to create",
   cutover: "Cut over to",
 };
 

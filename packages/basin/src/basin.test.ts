@@ -13,6 +13,7 @@ import { conversions, gameEvents, interactions, manifest, pageViews, sessions, v
 import { fakeFetch } from "./testing/fakeFetch";
 import { ACCOUNT, BUCKET, querySuccess, sqlFailures } from "./testing/probe";
 import { sqliteBasin } from "./testing/sqlite";
+import type { VersionManifest } from "./versions/manifest";
 
 const never = (): never => {
   throw new Error("Not run.");
@@ -1160,6 +1161,44 @@ describe("a table with no rows yet", () => {
         .$systemJob("site-export")
         .execute(),
     ).toEqual([]);
+  });
+});
+
+describe("a stable-stream table at its first version", () => {
+  it("leaves out the marker row sync() sent to create the table, in a read and a count", async () => {
+    const first = {
+      ...version("game_events__9c2d9999", gameEvents.fields),
+      stream: "stable" as const,
+      cutoverAt: null,
+    };
+    const versions: VersionManifest = {
+      format: 1,
+      tables: { gameEvents: { namespace: "analytics", versions: [first] } },
+    };
+    const engine = sqliteBasin(versions, () => new DatabaseSync(":memory:"));
+    const at = new Date("2026-11-01T09:00:00.000Z");
+    const marked = new Date("2026-11-01T08:00:00.000Z");
+    engine.land("game_events__9c2d9999", [
+      {
+        player_id: null,
+        score: null,
+        occurred_at: null,
+        mode: null,
+        __ingest_ts: marked,
+        __basin_marker: "game_events__9c2d9999:m",
+      },
+      { player_id: "p1", score: 1, occurred_at: at, mode: null, __ingest_ts: at, __basin_marker: null },
+    ]);
+    const b = createBasin({ tables: [gameEvents], versions, sql: engine.client });
+
+    const all = await b.db.selectFrom("gameEvents").selectAll().execute();
+    expect(all.map((event) => event.playerId)).toEqual(["p1"]);
+    expect(all.every((event) => !("__basin_marker" in event))).toBe(true);
+    const [counted] = await b.db
+      .selectFrom("gameEvents")
+      .select((eb) => eb.fn.countAll<number>().as("n"))
+      .execute();
+    expect(Number(counted?.n)).toBe(1);
   });
 });
 

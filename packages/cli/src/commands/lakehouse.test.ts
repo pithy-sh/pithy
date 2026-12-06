@@ -360,7 +360,7 @@ describe("pithy lakehouse sync", () => {
     };
     expect(payload.command).toBe("lakehouse sync");
     expect(payload.lakehouses[0]).toMatchObject({ lakehouse: "telemetry", bucket: "shop-prod-lakehouse-telemetry" });
-    expect(payload.lakehouses[0]?.actions).toHaveLength(5);
+    expect(payload.lakehouses[0]?.actions).toHaveLength(6);
     expect(payload.lakehouses[0]).toMatchObject({ snapshotExpirationEnabled: true });
     const stream = payload.lakehouses[0]?.tables[0]?.stream;
 
