@@ -42,6 +42,8 @@ export interface FakeAccount extends FakeFetch {
   readonly maintenance: Map<string, Record<string, unknown>>;
   /** Whether the catalog's own snapshot expiration is on. */
   catalogExpiry: boolean;
+  /** The catalog's `credential_status`: `present` once a maintenance credential is stored, absent when undefined. */
+  credentialStatus: string | undefined;
   /** The catalog's own `max_snapshot_age`. */
   catalogExpiryAge: string;
   /** The catalog's own `min_snapshots_to_keep`. */
@@ -77,6 +79,7 @@ export function fakeAccount(): FakeAccount {
     namespaces: new Set(),
     maintenance: new Map(),
     catalogExpiry: false,
+    credentialStatus: catalogGet.result.credential_status,
     catalogExpiryAge: catalogGet.result.maintenance_config.snapshot_expiration.max_snapshot_age,
     catalogExpiryKeep: catalogGet.result.maintenance_config.snapshot_expiration.min_snapshots_to_keep,
     ingested: new Map(),
@@ -186,6 +189,7 @@ export function fakeAccount(): FakeAccount {
           ...catalogGet,
           result: {
             ...catalogGet.result,
+            credential_status: account.credentialStatus,
             maintenance_config: {
               ...catalogGet.result.maintenance_config,
               snapshot_expiration: {
@@ -202,7 +206,10 @@ export function fakeAccount(): FakeAccount {
     {
       method: "POST",
       url: `${API}/r2-catalog/${BUCKET}/credential`,
-      reply: { json: { result: null, success: true, errors: [], messages: [] } },
+      reply: () => {
+        account.credentialStatus = "present";
+        return { json: { result: null, success: true, errors: [], messages: [] } };
+      },
     },
     {
       method: "POST",
