@@ -3,13 +3,14 @@
 
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import type { Catalog } from "../catalog/client";
 import { BasinError } from "../error";
 import { defineTable, type Table, type TableMaintenance } from "../table/define";
 import { GameEvent, gameEvents, Interaction, interactions } from "../testing/exampleTables";
 import { fakeAccount } from "../testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "../testing/probe";
 import type { VersionManifest } from "../versions/manifest";
-import { maintenanceConfig, maintenanceMatches, resourceNames, sync } from "./sync";
+import { catalogMaintenanceProblem, maintenanceConfig, maintenanceMatches, resourceNames, sync } from "./sync";
 
 const base = {
   accountId: ACCOUNT,
@@ -293,16 +294,73 @@ describe("sync", () => {
       expect(second.versions).toEqual(first.versions);
     });
 
-    it("refuses table snapshot expiration while the catalog's is off, naming what to do", async () => {
+    const catalogReads = (account: ReturnType<typeof fakeAccount>) =>
+      account.requests.filter((request) => request.method === "GET" && request.url.endsWith(`/r2-catalog/${BUCKET}`));
+
+    it("refuses table snapshot expiration while the catalog's is off, before it creates anything", async () => {
       const account = fakeAccount();
       const table = maintained({ snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 5 } });
-      const first = await run(account, [table]);
-      account.land();
-      await expect(run(account, [table], first.versions)).rejects.toThrow(/Enable it on analytics-bucket/);
+      const error = await run(account, [table]).catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(BasinError);
+      expect(error).toMatchObject({ kind: "refused" });
+      expect((error as BasinError).message).toContain("gameEvents sets snapshot expiration");
+      expect(account.writes()).toEqual([]);
       account.catalogExpiry = true;
+      const first = await run(account, [table]);
+      expect(first.actions.at(-1)?.action).toBe("maintenance-waits-for-table");
+      account.land();
       expect((await run(account, [table], first.versions)).actions.map((action) => action.action)).toEqual([
         "set-maintenance",
       ]);
+    });
+
+    it("refuses compaction or expiration while the catalog holds no maintenance credential, before it creates anything", async () => {
+      for (const maintenance of [
+        { compaction: { targetSizeMb: 128 } },
+        { snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } },
+      ] satisfies TableMaintenance[]) {
+        const account = fakeAccount();
+        account.catalogExpiry = true;
+        account.credentialStatus = undefined;
+        const error = await run(account, [maintained(maintenance)]).catch((thrown: unknown) => thrown);
+        expect(error).toMatchObject({ kind: "refused" });
+        expect((error as BasinError).message).toContain("no maintenance credential");
+        expect(account.writes()).toEqual([]);
+      }
+    });
+
+    it("refuses a derived table's maintenance before it creates the table", async () => {
+      const account = fakeAccount();
+      account.credentialStatus = "absent";
+      const table = { ...pageViewsDaily, maintenance: { compaction: { targetSizeMb: 64 } } };
+      await expect(run(account, [table])).rejects.toMatchObject({ kind: "refused" });
+      expect(account.writes()).toEqual([]);
+    });
+
+    it("reads the catalog once for every maintained table, and not at all when none sets either", async () => {
+      const account = fakeAccount();
+      account.catalogExpiry = true;
+      const other = defineTable({
+        name: "clicks",
+        namespace: "analytics",
+        schema: V1,
+        timeField: "occurredAt",
+        maintenance: { snapshotExpiration: { maxSnapshotAge: "1d", minSnapshotsToKeep: 1 } },
+      });
+      await run(account, [maintained({ compaction: { targetSizeMb: 128 } }), other]);
+      expect(catalogReads(account)).toHaveLength(1);
+
+      const bare = fakeAccount();
+      await run(bare, [gameEventsV1]);
+      expect(catalogReads(bare)).toHaveLength(0);
+    });
+
+    it("does not check the catalog for a table that only turns snapshot expiration off", async () => {
+      const account = fakeAccount();
+      account.credentialStatus = undefined;
+      const result = await run(account, [maintained({ snapshotExpiration: false })]);
+      expect(result.actions.map((action) => action.action)).toContain("mint-version");
+      expect(catalogReads(account)).toHaveLength(0);
     });
 
     it("turns snapshot expiration off on a table that keeps its snapshots, with the catalog's on or off", async () => {
@@ -511,6 +569,58 @@ describe("sync, for a derived table", () => {
       reply: { json: loadTableSinkCreated },
     });
     await expect(run(account, [pageViewsDaily], first.versions)).rejects.toThrow(/is not partitioned day\(day\)/);
+  });
+});
+
+describe("catalogMaintenanceProblem", () => {
+  const table = (name: string, maintenance: TableMaintenance) =>
+    defineTable({ name, namespace: "analytics", schema: V1, timeField: "occurredAt", maintenance });
+  const expiring = { snapshotExpiration: { maxSnapshotAge: "7d", minSnapshotsToKeep: 1 } };
+  const compacting = { compaction: { targetSizeMb: 128 } };
+  const where = { accountId: ACCOUNT, bucket: BUCKET };
+  const catalog = (credential: string | undefined, expiry: "enabled" | "disabled"): Catalog => ({
+    id: "c",
+    bucket: BUCKET,
+    status: "active",
+    maintenance_config: { snapshot_expiration: { state: expiry } },
+    ...(credential === undefined ? {} : { credential_status: credential }),
+  });
+
+  it("answers nothing when the catalog holds a credential and has expiration on", () => {
+    expect(
+      catalogMaintenanceProblem([table("a", expiring), table("b", compacting)], catalog("present", "enabled"), where),
+    ).toBeUndefined();
+  });
+
+  it("answers nothing for compaction alone with the credential stored and expiration off", () => {
+    expect(catalogMaintenanceProblem([table("a", compacting)], catalog("present", "disabled"), where)).toBeUndefined();
+  });
+
+  it("names every table a missing credential stops, and every one that needs catalog expiration", () => {
+    const problem = catalogMaintenanceProblem(
+      [table("a", expiring), table("b", compacting), table("c", { snapshotExpiration: false }), table("d", expiring)],
+      catalog(undefined, "disabled"),
+      where,
+    );
+    expect(problem).toContain("a, b and d need it for compaction and snapshot expiration");
+    expect(problem).toContain("a and d set snapshot expiration, which needs it on for the whole catalog first");
+    expect(problem).not.toMatch(/\bc\b/);
+  });
+
+  it("names both fix calls and their endpoints, and says the credential must not expire", () => {
+    const problem = catalogMaintenanceProblem([table("a", compacting)], catalog("absent", "enabled"), where) ?? "";
+    expect(problem).toContain(`storeCredential() (POST /accounts/${ACCOUNT}/r2-catalog/${BUCKET}/credential)`);
+    expect(problem).toContain(
+      `setCatalogMaintenance() (POST /accounts/${ACCOUNT}/r2-catalog/${BUCKET}/maintenance-configs)`,
+    );
+    expect(problem).toContain("an API token that does not expire");
+    expect(problem).toContain("a needs it");
+  });
+
+  it("asks only for catalog expiration when the credential is stored", () => {
+    const problem = catalogMaintenanceProblem([table("a", expiring)], catalog("present", "disabled"), where) ?? "";
+    expect(problem).toContain("a sets snapshot expiration");
+    expect(problem).not.toContain("no maintenance credential");
   });
 });
 
