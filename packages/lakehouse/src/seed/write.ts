@@ -134,7 +134,7 @@ export async function writeLakehouseSeed(
           runBackfill({ versions, writer: await writerFor(token), now }, table, old, {
             append: rowKeyColumns(table) === undefined,
           }).catch((error: unknown) => {
-            throw noTableYet(error, table.name, inserted) ?? error;
+            throw noTableYet(error, table.name, inserted, newest.stream === "stable") ?? error;
           }),
         "sync",
         credential,
@@ -149,19 +149,25 @@ export async function writeLakehouseSeed(
 }
 
 /**
- * A backfill refused because the newest version has no table yet, as the seed's own refusal: Basin makes the table
- * with the first rows its sink lands, so the old rows wait for a recent one. `undefined` for any other failure.
+ * A backfill refused because the newest version has no table yet, as the seed's own refusal: a sink creates its table
+ * with its first commit. Rows this seed posted make that commit, so a rerun after they land gets past it. Without them,
+ * a stable stream's table appears once the sink commits the marker row `sync()` sent when it minted the version; a
+ * version minted before markers, or a fixed stream, which gets none, waits for a recent row. `undefined` for any other
+ * failure.
  */
-function noTableYet(error: unknown, table: string, posted: number): PithyError | undefined {
+function noTableYet(error: unknown, table: string, posted: number, stable: boolean): PithyError | undefined {
   if (!isBasinError(error) || error.kind !== "refused" || !isBasinError(error.cause)) return undefined;
   if (error.cause.kind !== "not_found") return undefined;
+  const action =
+    posted > 0
+      ? "Seed again once the recent rows this seed posted have landed, about two minutes on Cloudflare's measured timing."
+      : stable
+        ? "Seed again once the marker row the sync sent has landed, about two minutes on Cloudflare's measured timing. A version synced before markers has none: send a recent row first, in the group or through the app."
+        : "This table's fixed stream gets no marker row: send a recent row first, in the group or through the app, then seed again once it has landed.";
   return new PreconditionFailedError(
     {
-      message: `${table} has no rows on Basin yet, so its older rows cannot go into their own days.`,
-      action:
-        posted > 0
-          ? "Seed again in about two minutes, once the recent rows this seed posted have landed."
-          : "Send a recent row first, by adding one to the group or through the app, then seed again about two minutes after it lands.",
+      message: `${table} has no storage on Basin yet, so its older rows cannot go into their own days.`,
+      action,
       detail: error.message,
     },
     { cause: error },

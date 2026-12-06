@@ -204,14 +204,18 @@ describe("writeLakehouseSeed, rows older than now - maxLateness", () => {
     expect(failure).toBeInstanceOf(PithyError);
     const payload = (failure as PithyError).payload;
     expect(payload.code).toBe("core/precondition_failed");
-    expect(payload.message).toContain("pageViews has no rows on Basin yet");
+    expect(payload.message).toContain("pageViews has no storage on Basin yet");
     expect(payload.message).toContain("1 newer row was already posted to the stream");
-    expect(payload.action).toContain("about two minutes");
+    expect(payload.action).toBe(
+      "Seed again once the recent rows this seed posted have landed, about two minutes on Cloudflare's measured timing.",
+    );
+    expect(payload.detail).toContain("page_views__11111111 has no table yet");
     expect(payload.action).not.toContain("insert through the live path");
     expect(posted).toEqual([expect.objectContaining({ session_id: "s1" })]);
   });
 
-  test("a group of only old rows posts nothing live, so its own rerun is refused the same way, until something posts a recent row", async () => {
+  /** A stream that records what is posted to it, over a Basin with no table for the newest version yet. */
+  function noTableYet() {
     const basin = memoryBasin();
     const posted: unknown[] = [];
     const fetch: Fetch = async (url, init = {}) => {
@@ -219,14 +223,62 @@ describe("writeLakehouseSeed, rows older than now - maxLateness", () => {
       posted.push(...(JSON.parse(String(init.body)) as unknown[]));
       return Response.json(ingestCommitted(1));
     };
+    return { posted, fetch };
+  }
+
+  test("a group of only old rows on a fixed stream posts nothing live, so its rerun is refused the same way, until something posts a recent row", async () => {
+    const { posted, fetch } = noTableYet();
     const group = lakehouseSeedGroup(analytics, "pageViews", [pastRow("old-1", new Date("2026-10-29T09:00:00.000Z"))]);
     const run = () =>
       refusal(writeLakehouseSeed(group, { capability, env: "staging", token: async () => "ci", fetch, now }));
     for (const payload of [await run(), await run()]) {
       expect(payload).toMatchObject({ code: "core/precondition_failed", status: 412 });
-      expect(payload.message).toContain("pageViews has no rows on Basin yet");
-      expect(payload.action).toContain("recent row");
+      expect(payload.message).toBe(
+        "pageViews has no storage on Basin yet, so its older rows cannot go into their own days.",
+      );
+      expect(payload.action).toBe(
+        "This table's fixed stream gets no marker row: send a recent row first, in the group or through the app, then seed again once it has landed.",
+      );
+      expect(payload.detail).toContain("a fixed stream's sink commits only live rows");
     }
+    expect(posted).toEqual([]);
+  });
+
+  test("a group of only old rows on a stable stream waits for the marker row the sync sent, and names a recent row for a version synced before markers", async () => {
+    const { posted, fetch } = noTableYet();
+    const stable = withLockEntry(EMPTY_LOCKFILE, "staging", "analytics", {
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      prefix: "shop_staging_analytics",
+      versions: {
+        ...manifest,
+        tables: {
+          ...manifest.tables,
+          pageViews: {
+            namespace: "analytics",
+            versions: [{ ...version(PAGE_VIEWS, pageViews.fields), stream: "stable" }],
+          },
+        },
+      },
+    });
+    const group = lakehouseSeedGroup(analytics, "pageViews", [pastRow("old-1", new Date("2026-10-29T09:00:00.000Z"))]);
+    const payload = await refusal(
+      writeLakehouseSeed(group, {
+        capability: lakehouse({ lakehouses: [analytics], lock: stable }),
+        env: "staging",
+        token: async () => "ci",
+        fetch,
+        now,
+      }),
+    );
+    expect(payload).toMatchObject({ code: "core/precondition_failed", status: 412 });
+    expect(payload.message).toBe(
+      "pageViews has no storage on Basin yet, so its older rows cannot go into their own days.",
+    );
+    expect(payload.action).toBe(
+      "Seed again once the marker row the sync sent has landed, about two minutes on Cloudflare's measured timing. A version synced before markers has none: send a recent row first, in the group or through the app.",
+    );
+    expect(payload.detail).toContain("sync() sends a marker row through the stream when it mints a version");
     expect(posted).toEqual([]);
   });
 

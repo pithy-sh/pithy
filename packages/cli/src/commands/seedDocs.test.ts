@@ -351,9 +351,10 @@ describe("docs/commands/seed.md — Resetting data", () => {
 
 /**
  * `docs/SEED.md` says what to do when a backfill into a freshly synced environment is refused for want of a table.
- * Rerunning the seed is that answer only for a group that posts a recent row first: a group made only of rows older
- * than `maxLateness` posts nothing live, so its rerun is refused the same way every time, which
- * `@pithy-sh/lakehouse`'s `seed/write.test.ts` holds. The page has to name the step that makes the table first.
+ * `pithy lakehouse sync` sends a marker row through each new stable-stream version, and the table appears once the sink
+ * commits it, so a group made only of rows older than `maxLateness` waits for that commit. A version synced before
+ * markers, or a fixed stream, gets none, and its rerun is refused the same way every time, which `@pithy-sh/lakehouse`'s
+ * `seed/write.test.ts` holds. The page has to name both.
  */
 describe("docs/SEED.md — a backfill refused for want of a table", () => {
   const seedGuide = readFileSync(join(REPO_ROOT, "docs", "SEED.md"), "utf8");
@@ -362,8 +363,16 @@ describe("docs/SEED.md — a backfill refused for want of a table", () => {
     expect(seedGuide).not.toContain("run the seed again once they have landed");
   });
 
-  test("names the recent row, or the app's own traffic, that a group of only old rows needs first", () => {
-    expect(seedGuide).toContain("A group whose every row is older than that posts nothing live");
+  test("names the marker row the sync sends, and the timing as Cloudflare's", () => {
+    expect(seedGuide).toContain("`pithy lakehouse sync` sends a marker row through each new version's stream");
+    expect(seedGuide).toContain("its timing is Cloudflare's");
+    expect(seedGuide).toContain(
+      "A group whose every row is older than that posts nothing live: seed again once the marker has landed.",
+    );
+  });
+
+  test("names the recent row, or the app's own traffic, that a version without a marker needs first", () => {
+    expect(seedGuide).toContain('A version synced before markers, or a table with `stream: "fixed"`, gets no marker');
     expect(seedGuide).toContain("add one recent row to the group, or let the app's own traffic reach the table");
   });
 });
