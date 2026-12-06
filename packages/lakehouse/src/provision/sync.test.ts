@@ -446,7 +446,10 @@ describe("syncLakehouse", () => {
         return {
           ...client,
           get: async () => ({ ...(await client.get()), credential_status: credential }),
-          storeCredential: async (token: string) => void stored.push(token),
+          storeCredential: async (token: string) => {
+            stored.push(token);
+            credential = "present";
+          },
         };
       },
     };
