@@ -95,8 +95,28 @@ export interface BackfillContext {
 /** Failure kinds a rerun can get past: Basin's edge, no answer, and a table that moved under every commit. */
 const TRANSIENT = new Set(["edge", "network", "conflict"]);
 
-function refused(name: string, message: string, kind: "refused" | "invalid_row" = "refused"): BasinError {
-  return new BasinError(kind, `backfill ${name}: ${message} Nothing was written.`, { retryable: false });
+function refused(
+  name: string,
+  message: string,
+  kind: "refused" | "invalid_row" = "refused",
+  cause?: BasinError,
+): BasinError {
+  return new BasinError(kind, `backfill ${name}: ${message} Nothing was written.`, {
+    retryable: false,
+    ...(cause === undefined ? {} : { cause }),
+  });
+}
+
+/**
+ * Why a version with no table yet cannot take a backfill, and the way out: a sink creates its table with its first
+ * commit, and no sink writes a table something else created.
+ */
+function noTable(version: TableVersion): string {
+  const head = `${version.tableName} has no table yet. It appears after its sink's first commit`;
+  if (version.stream !== "stable") {
+    return `${head}, and a fixed stream's sink commits only live rows: insert() one, wait for it to land, then backfill.`;
+  }
+  return `${head}. sync() sends a marker row through the stream when it mints a version: if it did, wait for that commit, then backfill. A version without one, such as one minted before sync() sent markers, never gets one from a rerun: insert() one live row, wait for it to land, then backfill.`;
 }
 
 function revive(type: StreamType, value: unknown): unknown {
@@ -259,6 +279,17 @@ export async function runBackfill(
       );
     }
   });
+  const older = key === undefined ? [] : olderVersions(entry.versions, newest.tableName, key);
+  if (
+    (options.dryRun !== true || older.length > 0) &&
+    context.writer?.tableExists !== undefined &&
+    !(await context.writer.tableExists(entry.namespace, newest.tableName))
+  ) {
+    const missing = new BasinError("not_found", `${entry.namespace}.${newest.tableName} does not exist.`, {
+      status: 404,
+    });
+    throw refused(name, noTable(newest), "refused", missing);
+  }
   const kept = key === undefined ? parsed : onePerKey(table, key, parsed);
   const byDay = new Map<number, Record<string, unknown>[]>();
   for (const row of kept) {
@@ -290,7 +321,6 @@ export async function runBackfill(
     key,
     ...(table.latestWins === undefined ? {} : { order: table.latestWins.orderColumn }),
   });
-  const older = key === undefined ? [] : olderVersions(entry.versions, newest.tableName, key);
   if (options.dryRun === true && older.length === 0) {
     return report(
       grouped.map((group) => ({

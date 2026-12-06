@@ -49,6 +49,7 @@ describe("basin sync", () => {
     const manifest = parseManifest(JSON.parse(await readFile(join(dir, "basin.versions.json"), "utf8")));
     expect(manifest.tables.gameEvents?.versions).toHaveLength(1);
     expect(out[0]).toBe("Created stream shop_prod_analytics_game_events_stream.");
+    expect(out).toContainEqual(expect.stringMatching(/^Sent a marker row to create game_events__[0-9a-f]{8}\.$/));
     expect(out.at(-1)).toBe("Done.");
     expect(account.streams.size).toBe(1);
   });
@@ -67,7 +68,7 @@ describe("basin sync", () => {
     const line = JSON.parse(out[0] as string) as { ok: boolean; actions: unknown[] };
     expect(out).toHaveLength(1);
     expect(line.ok).toBe(true);
-    expect(line.actions).toHaveLength(4);
+    expect(line.actions).toHaveLength(5);
   });
 
   it("names what is missing and exits 2", async () => {
@@ -80,6 +81,23 @@ describe("basin sync", () => {
     const { err, io } = await harness();
     expect(await main(ARGS, { ...io, load: async () => ({}) })).toBe(1);
     expect(err[0]).toBe("./tables.ts exports no table. Export what defineTable() returns.");
+  });
+
+  it("prints the refusal of a sink token that is not an active API token, and creates nothing", async () => {
+    const { err, io, account } = await harness();
+    const invalid = {
+      status: 401,
+      json: { success: false, errors: [{ code: 1000, message: "Invalid API Token" }], messages: [], result: null },
+    };
+    account.on(
+      { method: "GET", url: `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/tokens/verify`, reply: invalid },
+      { method: "GET", url: "https://api.cloudflare.com/client/v4/user/tokens/verify", reply: invalid },
+    );
+    expect(await main(ARGS, io)).toBe(1);
+    expect(err).toEqual([
+      "The sink token is not an active API token. A sink keeps the token it was created with for life, so it must be an API token that never expires. An OAuth login, such as Wrangler's, is not one.",
+    ]);
+    expect(account.writes()).toEqual([]);
   });
 
   it("refuses a manifest file that does not validate", async () => {

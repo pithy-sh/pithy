@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  type Catalog,
   type CatalogClient,
   createCatalogClient,
   type MaintenanceConfig,
@@ -38,6 +39,7 @@ import {
   DEFAULT_CUTOVER_TIMEOUT,
 } from "./cutover";
 import { assertShape } from "./shape";
+import { verifySinkToken } from "./sinkToken";
 
 /** One thing `sync()` did, or would have to do. */
 export interface SyncAction {
@@ -55,6 +57,7 @@ export interface SyncAction {
     | "drop-empty-version"
     | "set-maintenance"
     | "maintenance-waits-for-table"
+    | "send-marker"
     | "cutover";
   /** The resource or table it acted on. */
   readonly name: string;
@@ -75,13 +78,21 @@ export interface SyncOptions {
   /** The bucket holding the catalog. Basin Catalog must be enabled on it. */
   readonly bucket: string;
   /**
-   * A token with Pipelines Write and Workers R2 Data Catalog Write. A stable-stream table's cutover also sends its
-   * marker row with it and reads it back, so it needs Pipelines Send, Workers R2 SQL Read and Workers R2 Storage Read
-   * too, and Workers R2 Storage Write while the sinks write with it.
+   * A token with Pipelines Write and Workers R2 Data Catalog Write. A stable-stream table's new version also sends a
+   * marker row with it, and its cutover reads the marker back, so it needs Pipelines Send, Workers R2 SQL Read and
+   * Workers R2 Storage Read too, and Workers R2 Storage Write while the sinks write with it.
    */
   readonly token: string;
-  /** The token each sink writes the catalog with. Defaults to `token`. */
+  /**
+   * The token each sink writes the catalog with. Defaults to `token`. A sink keeps it for life, so it must be an API
+   * token that never expires. While `verifySinkToken` is on, an OAuth login is refused.
+   */
   readonly catalogToken?: string;
+  /**
+   * Whether the sink token is verified active, with no expiry, before the first sink is created. Default true, unless
+   * `pipelines` is injected: an injected client may give each sink a token of its own.
+   */
+  readonly verifySinkToken?: boolean;
   /**
    * Starts the name of every stream, sink and pipeline, which share one account-wide namespace. Use one
    * per app and environment, such as `shop_prod`. Lowercase letters, digits and underscores.
@@ -100,7 +111,10 @@ export interface SyncOptions {
   readonly pipelines?: PipelinesClient;
   readonly catalog?: CatalogClient;
   readonly now?: () => Date;
-  /** Sends a stable-stream cutover's marker row and sees it land. Default: HTTP ingest and Basin SQL, with `token`. */
+  /**
+   * Sends a stable-stream version's marker row, and sees a cutover's land. Default: HTTP ingest and Basin SQL, with
+   * `token`.
+   */
   readonly cutover?: CutoverProbe;
   /** How long a cutover waits for its marker row before the sync fails, in ms. Default ten minutes. */
   readonly cutoverTimeoutMs?: number;
@@ -184,6 +198,52 @@ export function maintenanceMatches(current: MaintenanceConfig, desired: Maintena
   );
 }
 
+function setsExpiration(table: Table): boolean {
+  const expiry = table.maintenance?.snapshotExpiration;
+  return expiry !== undefined && expiry !== false;
+}
+
+/** Whether a table's maintenance runs only once the catalog is set up for it: compaction, or expiration turned on. */
+function needsCatalogMaintenance(table: Table): boolean {
+  return table.maintenance?.compaction !== undefined || setsExpiration(table);
+}
+
+function listed(names: readonly string[]): string {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/**
+ * Why the catalog cannot run the maintenance the tables set, or `undefined` when it can. Compaction and snapshot
+ * expiration both need the catalog's maintenance credential, and a table's expiration needs the catalog's on.
+ */
+export function catalogMaintenanceProblem(
+  tables: readonly Table[],
+  catalog: Catalog,
+  where: { readonly accountId: string; readonly bucket: string },
+): string | undefined {
+  const maintained = tables.filter(needsCatalogMaintenance).map((table) => table.name);
+  const expiring = tables.filter(setsExpiration).map((table) => table.name);
+  const problems: string[] = [];
+  if (maintained.length > 0 && catalog.credential_status !== "present") {
+    problems.push(
+      `The catalog on ${where.bucket} holds no maintenance credential, and ${listed(maintained)} ${maintained.length === 1 ? "needs" : "need"} it for compaction and snapshot expiration. Neither runs without it, whatever the table reports.`,
+    );
+  }
+  if (expiring.length > 0 && catalog.maintenance_config?.snapshot_expiration?.state !== "enabled") {
+    problems.push(
+      `${listed(expiring)} ${expiring.length === 1 ? "sets" : "set"} snapshot expiration, which needs it on for the whole catalog first.`,
+    );
+  }
+  if (problems.length === 0) return undefined;
+  const api = `/accounts/${where.accountId}/r2-catalog/${where.bucket}`;
+  return [
+    ...problems,
+    `Store the credential with storeCredential() (POST ${api}/credential), an API token that does not expire, since the catalog keeps the one it stores.`,
+    `Turn catalog maintenance on with setCatalogMaintenance() (POST ${api}/maintenance-configs).`,
+    "Then sync again.",
+  ].join(" ");
+}
+
 interface Remote {
   streams: Stream[];
   sinks: Sink[];
@@ -200,7 +260,8 @@ interface Remote {
  * version's write path while its table stays readable, and drops a superseded version whose table never
  * received a row. Resources are found by name before any is created, so a run cut short is finished by
  * the next. A change to maintenance alone updates settings and mints no version. A table whose partition
- * spec was changed is refused, since Basin SQL refuses every query on it.
+ * spec was changed is refused, since Basin SQL refuses every query on it. Before it creates anything, a table that sets
+ * compaction or snapshot expiration is refused while the catalog cannot run it: {@link catalogMaintenanceProblem}.
  *
  * A schema reverted to one an older version still holds moves that version to newest, so the manifest
  * never lists one table twice. A stream table's restored version takes back its write path when it was
@@ -210,10 +271,12 @@ interface Remote {
  * Each version gets its own sink and a pipeline whose SQL is generated from its fields, both behind that stream. On a
  * schema change it refuses a version that adds a required field or makes one required, since writers on the earlier
  * shape keep sending through the stream. Once the new pipeline and sink exist it sends one marker row through the
- * stream, and retires the old pair only once the marker has landed in both tables, recording the new pipeline's
- * creation time as the version's cutover, which reads split the two versions on. A marker that has not landed within
- * `cutoverTimeoutMs` fails the sync, naming the pipeline and its status, with both pipelines kept. A table whose newest
- * version has a typed stream of its own keeps it until its schema next changes, which moves it onto a stable stream.
+ * stream. A version with no live one before it does not wait for the marker: its sink commits it, and that commit
+ * creates the version's table, so a backfill into a quiet table needs no live row. Otherwise it retires the old pair
+ * only once the marker has landed in both tables, recording the new pipeline's creation time as the version's cutover,
+ * which reads split the two versions on. A marker that has not landed within `cutoverTimeoutMs` fails the sync, naming
+ * the pipeline and its status, with both pipelines kept. A table whose newest version has a typed stream of its own
+ * keeps it until its schema next changes, which moves it onto a stable stream.
  *
  * A derived table gets no stream, sink or pipeline. Its version's table is created at once through Basin
  * Catalog, partitioned `day(<time column>)`, and its manifest entry has no write path to name: only
@@ -236,6 +299,11 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     names.add(table.name);
   }
 
+  if (options.tables.some(needsCatalogMaintenance)) {
+    const problem = catalogMaintenanceProblem(options.tables, await catalog.get(), options);
+    if (problem !== undefined) throw new BasinError("refused", problem);
+  }
+
   let remote: Remote | undefined;
   const loadRemote = async (): Promise<Remote> => {
     remote ??= {
@@ -244,6 +312,17 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
       pipelines: await pipelines.listPipelines(),
     };
     return remote;
+  };
+
+  let sinkTokenVerified: Promise<void> | undefined;
+  const verifySink = () => {
+    if (!(options.verifySinkToken ?? options.pipelines === undefined)) return;
+    sinkTokenVerified ??= verifySinkToken({
+      accountId: options.accountId,
+      token: options.catalogToken ?? options.token,
+      ...fetch,
+    });
+    return sinkTokenVerified;
   };
 
   let probe: CutoverProbe | undefined;
@@ -259,7 +338,8 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
    * sink and pipeline of its own behind it, the pipeline's SQL generated from the version's fields. When an earlier
    * version is still live, a marker row is sent through the stream and the version is returned only once the marker
    * has landed in both tables, so retiring the earlier one cannot lose a row. On the same stream, the version records
-   * the new pipeline's creation time as its cutover.
+   * the new pipeline's creation time as its cutover. A version minted with no live one before it gets a marker row
+   * too, sent and not waited for, so its sink commits and creates its table.
    */
   const mintStable = async (input: {
     readonly table: Table;
@@ -267,6 +347,8 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     readonly resource: { sink: string; pipeline: string };
     readonly previous: TableVersion | undefined;
     readonly createdAt: string;
+    /** Whether this run mints the version, rather than finishing the write path of one the manifest holds. */
+    readonly mint: boolean;
   }): Promise<TableVersion> => {
     const { table, tableName, resource, previous } = input;
     if (previous !== undefined) assertShape(previous, table);
@@ -278,6 +360,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
       );
     }
+    if (sink === undefined) await verifySink();
     const streamName = stableStreamName(options.prefix, table);
     let stream = found.streams.find((candidate) => candidate.name === streamName);
     if (stream === undefined) {
@@ -338,6 +421,9 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
       }
       if (sharesStream) cutoverAt = pipeline.created_at ?? now().toISOString();
       actions.push({ table: table.name, action: "cutover", name: tableName });
+    } else if (input.mint) {
+      await cutoverProbe().send(endpoint, { [MARKER_COLUMN]: `${tableName}:${crypto.randomUUID()}` });
+      actions.push({ table: table.name, action: "send-marker", name: tableName });
     }
     return {
       schemaHash: await versionHash(table),
@@ -353,12 +439,6 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
       cutoverAt,
       ...(variants === undefined ? {} : { variants }),
     };
-  };
-
-  let catalogExpiry: boolean | undefined;
-  const catalogExpiryEnabled = async () => {
-    catalogExpiry ??= (await catalog.get()).maintenance_config?.snapshot_expiration?.state === "enabled";
-    return catalogExpiry;
   };
 
   for (const table of options.tables) {
@@ -417,6 +497,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         resource,
         previous: current === undefined ? entry?.versions.at(-1) : undefined,
         createdAt: current?.createdAt ?? now().toISOString(),
+        mint: current === undefined,
       });
       const kept = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
       manifest.tables[table.name] = { namespace: table.namespace, versions: [...kept, live] };
@@ -435,6 +516,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
           `${table.namespace}.${tableName} exists but its sink is gone, and a sink cannot write to an existing table. Change the schema to mint a new version.`,
         );
       }
+      if (sink === undefined) await verifySink();
       let stream = found.streams.find((candidate) => candidate.name === resource.stream);
       if (stream === undefined) {
         stream = await pipelines.createStream(resource.stream, table.fields);
@@ -548,12 +630,6 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         if (found === undefined) {
           actions.push({ table: table.name, action: "maintenance-waits-for-table", name });
         } else if (!maintenanceMatches(await catalog.getTableMaintenance(table.namespace, name), desired)) {
-          if (desired.snapshot_expiration?.state === "enabled" && !(await catalogExpiryEnabled())) {
-            throw new BasinError(
-              "refused",
-              `${table.name} sets snapshot expiration, which needs it on for the whole catalog first. Enable it on ${options.bucket}, then sync again.`,
-            );
-          }
           await catalog.setTableMaintenance(table.namespace, name, desired);
           actions.push({ table: table.name, action: "set-maintenance", name });
         }

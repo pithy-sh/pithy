@@ -130,6 +130,7 @@ describe("syncLakehouse", () => {
       "create-stream",
       "create-sink",
       "create-pipeline",
+      "send-marker",
       "mint-version",
       "maintenance-waits-for-table",
     ]);
@@ -446,7 +447,10 @@ describe("syncLakehouse", () => {
         return {
           ...client,
           get: async () => ({ ...(await client.get()), credential_status: credential }),
-          storeCredential: async (token: string) => void stored.push(token),
+          storeCredential: async (token: string) => {
+            stored.push(token);
+            credential = "present";
+          },
         };
       },
     };

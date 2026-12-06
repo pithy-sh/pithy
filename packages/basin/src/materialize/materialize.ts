@@ -166,6 +166,12 @@ export interface TableWriter {
     records: readonly Readonly<Record<string, unknown>>[],
     options?: { readonly dryRun?: boolean },
   ): Promise<DayClear>;
+  /**
+   * Whether a version's table exists, which a sink-fed one does only after its sink's first commit. A backfill asks
+   * before it reads or writes anything, so a missing table refuses at once. A writer without it finds out at the first
+   * day's commit instead.
+   */
+  tableExists?(namespace: string, table: string): Promise<boolean>;
 }
 
 /** What a run needs from the Basin it runs in. */

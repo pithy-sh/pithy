@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCatalogClient } from "@pithy-sh/basin/src/catalog/client";
 import { createPipelinesClient } from "@pithy-sh/basin/src/pipelines/client";
+import { createCutoverProbe } from "@pithy-sh/basin/src/sync/cutover";
 import { pageViews, pageViewsDaily } from "@pithy-sh/basin/src/testing/exampleTables";
 import { fakeAccount } from "@pithy-sh/basin/src/testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "@pithy-sh/basin/src/testing/probe";
@@ -91,6 +92,7 @@ function harness() {
         disable: async () => void disabled.push("disabled"),
       }),
       pipelines: createPipelinesClient({ accountId: ACCOUNT, token: "operator", fetch: account.fetch }),
+      cutover: (bucket) => createCutoverProbe({ accountId: ACCOUNT, bucket, token: "operator", fetch: account.fetch }),
       tokenId: async (name) => (tokens.has(name) ? `id-${name}` : null),
       mintToken: async (name) => {
         tokens.add(name);
@@ -130,6 +132,7 @@ describe("a --lakehouse feature", () => {
     expect(Object.keys(lock.environments)).toEqual(["feature"]);
     expect(lock.environments.feature?.analytics?.bucket).toBe(BUCKET_NAME);
     expect(account.streams.size).toBe(1);
+    expect([...account.ingested.values()].flat()).toHaveLength(1);
     expect(harnessed.expiring).toEqual([BUCKET_NAME]);
     expect([...tokens].every((name) => name.startsWith("shop-f1086-local-dev--lakehouse-"))).toBe(true);
 

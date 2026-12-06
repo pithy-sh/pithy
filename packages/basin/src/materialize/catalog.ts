@@ -28,7 +28,8 @@ export interface CatalogWriterOptions extends CatalogClientOptions {
  * Workers R2 Storage Write, since the vended credentials carry the token's own R2 permissions.
  */
 export function createCatalogWriter(options: CatalogWriterOptions): TableWriter {
-  const catalog = basinIcebergCatalog(createCatalogClient(options), options.fetch);
+  const client = createCatalogClient(options);
+  const catalog = basinIcebergCatalog(client, options.fetch);
   const now = options.now === undefined ? {} : { now: options.now };
 
   const retry = (namespace: string, table: string) => ({
@@ -55,6 +56,7 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
   }
 
   return {
+    tableExists: (namespace, table) => client.tableExists(namespace, table),
     replaceWindow: (namespace, table, scope, records) =>
       commit(namespace, table, async ({ metadata, storage }) => {
         const staged = await stageOverwrite({ metadata, storage, scope, records, ...now });

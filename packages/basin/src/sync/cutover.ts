@@ -12,7 +12,7 @@ export const DEFAULT_CUTOVER_TIMEOUT = 10 * MINUTE;
 /** How often a cutover looks for its marker row, by default. */
 export const DEFAULT_CUTOVER_INTERVAL = 15_000;
 
-/** What a cutover sends its marker through, and how it sees the marker land. */
+/** What `sync()` sends a marker row through, and how a cutover sees the marker land. */
 export interface CutoverProbe {
   /** Send one record through a stable stream's HTTP endpoint, as `{ "value": record }`. */
   send(endpoint: string, record: Readonly<Record<string, unknown>>): Promise<void>;
@@ -49,7 +49,7 @@ export function createCutoverProbe(options: CutoverProbeOptions): CutoverProbe {
       if (!response.ok) {
         throw new BasinError(
           classifyFailure(response.status, ""),
-          `The cutover marker could not be sent: ingest answered HTTP ${response.status}.`,
+          `The marker row could not be sent: ingest answered HTTP ${response.status}.`,
           { status: response.status },
         );
       }

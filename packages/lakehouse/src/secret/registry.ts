@@ -37,9 +37,9 @@ export function lakehouseRuntimePermissions(definitions: readonly { readonly sch
 /**
  * What `pithy lakehouse sync`, `materialize`, `delete`, `backfill` and `pithy seed` call Cloudflare with, unioned into
  * `ci-system`: the bucket and the files a materialization, a delete or a backfill writes (R2 Write), its catalog and
- * the commits (Basin Catalog Write), the streams, sinks and pipelines (Pipelines Write), seeded rows and a cutover's
- * marker row (Pipelines Send), and the query a materialization runs, a dry-run delete counts with and a cutover looks
- * for its marker with (Basin SQL Read).
+ * the commits (Basin Catalog Write), the streams, sinks and pipelines (Pipelines Write), seeded rows and the marker
+ * row a sync sends (Pipelines Send), and the query a materialization runs, a dry-run delete counts with and a cutover
+ * looks for its marker with (Basin SQL Read).
  */
 export const LAKEHOUSE_CI_PERMISSIONS: readonly PermissionKey[] = [
   "basin-sql:read",

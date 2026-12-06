@@ -299,6 +299,12 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
     expect(basin.requests.filter((request) => request.method === "POST")).toHaveLength(posts);
   });
 
+  it("says whether a version's table exists, without writing", async () => {
+    expect(await writer().tableExists?.(NS, SINK_TABLE)).toBe(true);
+    expect(await writer().tableExists?.(NS, "missing__00000000")).toBe(false);
+    expect(basin.requests.filter((request) => request.method !== "GET")).toEqual([]);
+  });
+
   describe("clearDay", () => {
     const OLDER = "conversions__c0de0001";
     const olderRow = (eventId: string, occurredAt: string) => ({
