@@ -586,6 +586,7 @@ describe("sync, for a stable-stream table", () => {
       "create-stream",
       "create-sink",
       "create-pipeline",
+      "send-marker",
       "mint-version",
     ]);
     const [stream] = posted(account, "/streams");
@@ -595,7 +596,62 @@ describe("sync, for a stable-stream table", () => {
       /^INSERT INTO shop_prod_analytics_game_events__[0-9a-f]{8}_sink SELECT .* FROM shop_prod_analytics_game_events_stream WHERE /,
     );
     expect(pipeline?.sql).toContain("TRY_CAST(value->>'occurred_at' AS TIMESTAMP) AS occurred_at");
-    expect(posted(account, ".ingest.cloudflare.com")).toEqual([]);
+  });
+
+  it("sends one marker row through the stream of a new version, so its sink commits and the table exists, without waiting for it", async () => {
+    const account = fakeAccount();
+    const time = clock();
+    const { versions, actions } = await run(account, [stableV1], undefined, time);
+    const [v1] = versions.tables.gameEvents?.versions ?? [];
+    expect(actions.map((action) => action.action)).toEqual([
+      "create-stream",
+      "create-sink",
+      "create-pipeline",
+      "send-marker",
+      "mint-version",
+    ]);
+    expect(actions.find((action) => action.action === "send-marker")?.name).toBe(v1?.tableName);
+    const markers = posted(account, ".ingest.cloudflare.com");
+    expect(markers).toEqual([[{ value: { __basin_marker: expect.stringMatching(/^game_events__[0-9a-f]{8}:/) } }]]);
+    expect(account.requests.filter((request) => request.url.includes("basin-sql"))).toEqual([]);
+    expect(time.elapsed()).toBe(0);
+  });
+
+  it("fails the sync with the ingest status when the marker of a new version cannot be sent", async () => {
+    const account = fakeAccount();
+    account.on({ method: "POST", url: /\.ingest\.cloudflare\.com$/, reply: { status: 503, json: {} } });
+    const error = await run(account, [stableV1]).catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(BasinError);
+    expect(error).toMatchObject({ kind: "edge", status: 503 });
+    expect((error as BasinError).message).toMatch(/marker row could not be sent: ingest answered HTTP 503/);
+  });
+
+  it("sends no marker when a sync mints nothing", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [stableV1]);
+    const before = posted(account, ".ingest.cloudflare.com").length;
+    const again = await run(account, [stableV1], first.versions);
+    expect(again.actions).toEqual([]);
+    expect(posted(account, ".ingest.cloudflare.com")).toHaveLength(before);
+  });
+
+  it("sends no marker when it finishes the write path of a version the manifest holds, with no table yet", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [stableV1]);
+    account.sinks.clear();
+    const before = posted(account, ".ingest.cloudflare.com").length;
+    const resumed = await run(account, [stableV1], {
+      ...first.versions,
+      tables: {
+        gameEvents: {
+          namespace: "analytics",
+          versions: (first.versions.tables.gameEvents?.versions ?? []).map((version) => ({ ...version, sinkId: null })),
+        },
+      },
+    });
+    expect(resumed.actions.map((action) => action.action)).toEqual(["create-sink"]);
+    expect(posted(account, ".ingest.cloudflare.com")).toHaveLength(before);
+    expect(resumed.versions.tables.gameEvents?.versions[0]?.sinkId).not.toBeNull();
   });
 
   it("keeps the stream id across a schema change, adding a pipeline and sink, and retires the old pair once the marker has landed in both", async () => {
@@ -620,7 +676,8 @@ describe("sync, for a stable-stream table", () => {
       "retire-pipeline",
       "retire-sink",
     ]);
-    const [marker] = posted(account, ".ingest.cloudflare.com");
+    const [, marker, extra] = posted(account, ".ingest.cloudflare.com");
+    expect(extra).toBeUndefined();
     expect(marker).toEqual([{ value: { __basin_marker: expect.stringMatching(/^game_events__[0-9a-f]{8}:/) } }]);
     const looked = account.requests
       .filter((request) => request.url.includes("basin-sql"))
@@ -764,6 +821,7 @@ describe("sync, for a stable-stream table", () => {
     expect(v2?.stream).toBeUndefined();
     expect(v2?.streamId).not.toBe(first.versions.tables.gameEvents?.versions[0]?.streamId);
     expect(posted(account, ".ingest.cloudflare.com")).toEqual([]);
+    expect(second.actions.map((action) => action.action)).not.toContain("send-marker");
   });
 
   it("mints a version when a variant-only field is relaxed, regenerating the pipeline without that variant's guard", async () => {

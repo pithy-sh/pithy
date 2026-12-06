@@ -314,6 +314,98 @@ describe("runBackfill", () => {
       /conversions__c0de0002 has no table yet\. Its sink makes it with its first rows/,
     );
   });
+
+  it("refuses at once, before any read or commit, a newest version whose table does not exist yet", async () => {
+    const { calls, clears, writer } = recordingWriter();
+    const asked: string[] = [];
+    const missing: TableWriter = {
+      ...writer,
+      async tableExists(namespace, table) {
+        asked.push(`${namespace}.${table}`);
+        return false;
+      },
+    };
+    const failure = (await runBackfill(context(missing), conversions, [conversion("e1", at(1, 9))]).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(failure).toBeInstanceOf(BasinError);
+    expect(failure).toMatchObject({ kind: "refused", retryable: false, cause: { kind: "not_found" } });
+    expect(failure.message).toMatch(
+      /^backfill conversions: conversions__c0de0002 has no table yet\. It appears after its sink's first commit, and a fixed stream's sink commits only live rows: insert\(\) one, wait for it to land, then backfill\. Nothing was written\.$/,
+    );
+    expect(asked).toEqual(["analytics.conversions__c0de0002"]);
+    expect(calls).toEqual([]);
+    expect(clears).toEqual([]);
+  });
+
+  it("asks nothing on a dry run of a table with one version, which sends no request, and refuses a bad row before it asks", async () => {
+    const asked: string[] = [];
+    const missing: TableWriter = {
+      ...recordingWriter().writer,
+      async tableExists(_namespace, table) {
+        asked.push(table);
+        return false;
+      },
+    };
+    const dry = await runBackfill(context(missing, oneVersion), conversions, [conversion("e1", at(1, 9))], {
+      dryRun: true,
+    });
+    expect(dry.days).toHaveLength(1);
+    await expect(
+      runBackfill(context(missing), conversions, [{ ...conversion("e1", at(1, 9)), goal: 3 }]),
+    ).rejects.toMatchObject({ kind: "invalid_row" });
+    expect(asked).toEqual([]);
+  });
+
+  it("refuses a dry run that reads an older version, before any read, when the newest version's table does not exist yet", async () => {
+    const { calls, clears, writer } = recordingWriter();
+    const asked: string[] = [];
+    const missing: TableWriter = {
+      ...writer,
+      async tableExists(_namespace, table) {
+        asked.push(table);
+        return false;
+      },
+    };
+    const failure = (await runBackfill(context(missing), conversions, [conversion("e1", at(1, 9))], {
+      dryRun: true,
+    }).catch((error: unknown) => error)) as BasinError;
+    expect(failure).toBeInstanceOf(BasinError);
+    expect(failure).toMatchObject({ kind: "refused", cause: { kind: "not_found" } });
+    expect(failure.message).toMatch(/conversions__c0de0002 has no table yet\./);
+    expect(asked).toEqual(["conversions__c0de0002"]);
+    expect(calls).toEqual([]);
+    expect(clears).toEqual([]);
+  });
+
+  it("names the marker sync() sends when it mints a stable-stream version, and a live row for a version that has none, when its table does not exist yet", async () => {
+    const { writer } = recordingWriter();
+    const stable: VersionManifest = {
+      ...oneVersion,
+      tables: {
+        ...oneVersion.tables,
+        conversions: {
+          namespace: "analytics",
+          versions: [{ ...version("conversions__c0de0002", conversions.fields), stream: "stable", cutoverAt: null }],
+        },
+      },
+    };
+    const failure = (await runBackfill(context({ ...writer, tableExists: async () => false }, stable), conversions, [
+      conversion("e1", at(1, 9)),
+    ]).catch((error: unknown) => error)) as BasinError;
+    expect(failure.message).toMatch(
+      /^backfill conversions: conversions__c0de0002 has no table yet\. It appears after its sink's first commit\. sync\(\) sends a marker row through the stream when it mints a version: if it did, wait for that commit, then backfill\. A version without one, such as one minted before sync\(\) sent markers, never gets one from a rerun: insert\(\) one live row, wait for it to land, then backfill\. Nothing was written\.$/,
+    );
+  });
+
+  it("goes ahead when the newest version's table exists", async () => {
+    const { calls, writer } = recordingWriter();
+    const result = await runBackfill(context({ ...writer, tableExists: async () => true }), conversions, [
+      conversion("e1", at(1, 9)),
+    ]);
+    expect(result.rowsWritten).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
 });
 
 describe("runBackfill across versions", () => {

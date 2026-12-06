@@ -49,6 +49,7 @@ describe("basin sync", () => {
     const manifest = parseManifest(JSON.parse(await readFile(join(dir, "basin.versions.json"), "utf8")));
     expect(manifest.tables.gameEvents?.versions).toHaveLength(1);
     expect(out[0]).toBe("Created stream shop_prod_analytics_game_events_stream.");
+    expect(out).toContainEqual(expect.stringMatching(/^Sent a marker row to create game_events__[0-9a-f]{8}\.$/));
     expect(out.at(-1)).toBe("Done.");
     expect(account.streams.size).toBe(1);
   });
@@ -67,7 +68,7 @@ describe("basin sync", () => {
     const line = JSON.parse(out[0] as string) as { ok: boolean; actions: unknown[] };
     expect(out).toHaveLength(1);
     expect(line.ok).toBe(true);
-    expect(line.actions).toHaveLength(4);
+    expect(line.actions).toHaveLength(5);
   });
 
   it("names what is missing and exits 2", async () => {

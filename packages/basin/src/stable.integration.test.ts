@@ -518,7 +518,7 @@ describe.skipIf(!live)("live Basin, stable streams", () => {
         overlap: Number(inOlder.n) + Number(inNewer.n) - Number(inOlder.markers) - Number(inNewer.markers) - ids.length,
       }),
     );
-    expect(Number(inOlder.markers)).toBe(1);
+    expect(Number(inOlder.markers)).toBe(2);
     expect(Number(inNewer.markers)).toBe(1);
     const text = reader.db.selectFrom("pithyGlobalBasinProbeTicks").selectAll().compile().sql;
     expect(text).toContain(`"__basin_marker" is NULL`);
