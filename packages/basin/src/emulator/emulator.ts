@@ -82,8 +82,8 @@ export interface BasinEmulator {
   readonly deleter: RowDeleter;
   /**
    * Writes as `createCatalogWriter` writes on Basin: pass it to `createBasin({ writer })`. `materialize()`
-   * replaces a window's rows here in one transaction, and `backfill()` writes each day in one, storing each
-   * row's `__ingest_ts` as its own time, then clears that day's written keys from each older version in one more.
+   * replaces a window's rows here in one transaction, and `backfill()` writes each commit's days in one, storing
+   * each row's `__ingest_ts` as its own time, then clears those days' written keys from each older version in one more.
    */
   readonly writer: TableWriter;
   /** A Kysely instance over the same tables, compiled by `kysely-duckdb`, with `kysely-basin`'s guards. */
@@ -237,13 +237,27 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
       async backfillDay(namespace, table, scope, records) {
         const target = versionTable(namespace, table);
         if (options.backfillMakesTables === true) await store.createTable(target);
-        const { replaced, written } = await store.backfillDay(target, scope, records);
-        return { replacedRows: replaced, writtenRows: written, attempts: replaced + written > 0 ? 1 : 0 };
+        const { replaced, written, days } = await store.backfillDay(target, scope, records);
+        return {
+          replacedRows: replaced,
+          writtenRows: written,
+          attempts: replaced + written > 0 ? 1 : 0,
+          ...(days === undefined
+            ? {}
+            : { days: days.map((day) => ({ day: day.day, replacedRows: day.replaced, writtenRows: day.written })) }),
+        };
       },
       async clearDay(namespace, table, scope, records, clearOptions) {
         const dryRun = clearOptions?.dryRun === true;
-        const { cleared, outranked } = await store.clearDay(versionTable(namespace, table), scope, records, { dryRun });
-        return { clearedRows: cleared, outranked, attempts: !dryRun && cleared > 0 ? 1 : 0 };
+        const { cleared, outranked, days } = await store.clearDay(versionTable(namespace, table), scope, records, {
+          dryRun,
+        });
+        return {
+          clearedRows: cleared,
+          outranked,
+          attempts: !dryRun && cleared > 0 ? 1 : 0,
+          ...(days === undefined ? {} : { days: days.map((day) => ({ day: day.day, clearedRows: day.cleared })) }),
+        };
       },
     },
     kysely(localOptions) {

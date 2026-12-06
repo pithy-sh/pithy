@@ -638,6 +638,326 @@ describe("runBackfill across versions", () => {
   });
 });
 
+/**
+ * A writer that answers each commit's share per day, as Basin's writers do for a scope of several days. Every written
+ * key replaces one row, and every key cleared from an older version removes one, unless `outranks` names it.
+ */
+function groupingWriter(
+  options: {
+    readonly fail?: (scope: BackfillScope) => unknown;
+    readonly failClear?: (scope: BackfillScope, dryRun: boolean) => unknown;
+    readonly outranks?: (record: Readonly<Record<string, unknown>>) => boolean;
+    /** Leave `days` out of what the write, the clear, or both answer, as a writer that reports only totals does. */
+    readonly unreported?: "write" | "clear" | "both";
+  } = {},
+) {
+  const calls: { scope: BackfillScope; records: readonly Record<string, unknown>[] }[] = [];
+  const clears: {
+    table: string;
+    scope: BackfillScope;
+    records: readonly Record<string, unknown>[];
+    dryRun: boolean;
+  }[] = [];
+  const dayOf = (scope: BackfillScope, record: Readonly<Record<string, unknown>>) =>
+    String(record[scope.timeColumn]).slice(0, 10);
+  const perDay = <T extends string>(scope: BackfillScope, records: readonly Record<string, unknown>[], fields: T[]) => {
+    const days = new Map<string, number>();
+    for (const record of records) days.set(dayOf(scope, record), (days.get(dayOf(scope, record)) ?? 0) + 1);
+    return [...days].map(([day, rows]) => ({ day, ...Object.fromEntries(fields.map((field) => [field, rows])) })) as ({
+      day: string;
+    } & Record<T, number>)[];
+  };
+  const writer: TableWriter = {
+    async replaceWindow() {
+      throw new Error("a backfill never replaces a window.");
+    },
+    async backfillDay(_namespace, _table, scope, records) {
+      const failure = options.fail?.(scope);
+      if (failure !== undefined) throw failure;
+      calls.push({ scope, records });
+      return {
+        replacedRows: records.length,
+        writtenRows: records.length,
+        attempts: 3,
+        ...(options.unreported === "write" || options.unreported === "both"
+          ? {}
+          : { days: perDay(scope, records, ["replacedRows", "writtenRows"]) }),
+      };
+    },
+    async clearDay(_namespace, table, scope, records, clearOptions) {
+      const dryRun = clearOptions?.dryRun === true;
+      const failure = options.failClear?.(scope, dryRun);
+      if (failure !== undefined) throw failure;
+      clears.push({ table, scope, records, dryRun });
+      const outranked = records.flatMap((record, index) => (options.outranks?.(record) === true ? [index] : []));
+      const removed = records.filter((_, index) => !outranked.includes(index));
+      return {
+        clearedRows: removed.length,
+        outranked,
+        attempts: dryRun || removed.length === 0 ? 0 : 1,
+        ...(options.unreported === "clear" || options.unreported === "both"
+          ? {}
+          : { days: perDay(scope, removed, ["clearedRows"]) }),
+      };
+    },
+  };
+  return { calls, clears, writer };
+}
+
+const span = (scope: BackfillScope) =>
+  `${scope.from.toISOString().slice(0, 10)}..${scope.to.toISOString().slice(0, 10)}`;
+
+describe("runBackfill with daysPerCommit", () => {
+  it("refuses a daysPerCommit that is not a positive whole number, before any read or write", async () => {
+    for (const daysPerCommit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "7" as unknown as number]) {
+      const { calls, clears, writer } = groupingWriter();
+      const failure = (await runBackfill(context(writer), conversions, [conversion("e1", at(1, 9))], {
+        daysPerCommit,
+        dryRun: true,
+      }).catch((error: unknown) => error)) as BasinError;
+      expect(failure).toMatchObject({ kind: "refused", retryable: false });
+      expect(failure.message).toMatch(/daysPerCommit .* positive whole number of days\. Nothing was written\.$/);
+      expect([...calls, ...clears]).toEqual([]);
+    }
+  });
+
+  it("lands 30 consecutive days in 5 commits of up to 7, oldest first, each day reported with its own rows", async () => {
+    const { calls, clears, writer } = groupingWriter();
+    const rows = Array.from({ length: 30 }, (_, index) =>
+      Array.from({ length: 1 + (index % 3) }, (_, copy) => conversion(`e${index}-${copy}`, at(index + 1, 9 + copy))),
+    ).flat();
+    const result = await runBackfill(context(writer), conversions, rows, { daysPerCommit: 7 });
+    expect(calls.map((call) => span(call.scope))).toEqual([
+      "2026-11-01..2026-11-08",
+      "2026-11-08..2026-11-15",
+      "2026-11-15..2026-11-22",
+      "2026-11-22..2026-11-29",
+      "2026-11-29..2026-12-01",
+    ]);
+    expect(clears.map((clear) => [clear.table, span(clear.scope)])).toEqual(
+      calls.map((call) => ["conversions__c0de0001", span(call.scope)]),
+    );
+    expect(result.days).toHaveLength(30);
+    expect(result.days.map((day) => [day.day, day.rows])).toEqual(
+      Array.from({ length: 30 }, (_, index) => [`2026-11-${String(index + 1).padStart(2, "0")}`, 1 + (index % 3)]),
+    );
+    expect(result.days[0]).toEqual({
+      day: "2026-11-01",
+      rows: 1,
+      replacedRows: 1,
+      supersededRows: 0,
+      attempts: 3,
+      olderRows: 1,
+      olderVersions: [{ tableName: "conversions__c0de0001", rows: 1, attempts: 1 }],
+    });
+    expect(result).toMatchObject({
+      rowsWritten: rows.length,
+      rowsReplaced: rows.length,
+      olderRowsReplaced: rows.length,
+    });
+  });
+
+  it("groups only consecutive days, so a day with no rows starts a new commit", async () => {
+    const { calls, writer } = groupingWriter();
+    const result = await runBackfill(
+      context(writer),
+      conversions,
+      [conversion("e1", at(1, 9)), conversion("e2", at(2, 9)), conversion("e4", at(4, 9))],
+      { daysPerCommit: 7 },
+    );
+    expect(calls.map((call) => span(call.scope))).toEqual(["2026-11-01..2026-11-03", "2026-11-04..2026-11-05"]);
+    expect(result.days.map((day) => day.day)).toEqual(["2026-11-01", "2026-11-02", "2026-11-04"]);
+  });
+
+  it("commits each day on its own with the default of 1", async () => {
+    const { calls, writer } = groupingWriter();
+    await runBackfill(context(writer), conversions, [conversion("e1", at(1, 9)), conversion("e2", at(2, 9))]);
+    expect(calls.map((call) => span(call.scope))).toEqual(["2026-11-01..2026-11-02", "2026-11-02..2026-11-03"]);
+  });
+
+  it("on a latest-wins table, writes no row of a group an older version outranks, and reports it on its own day", async () => {
+    const { calls, clears, writer } = groupingWriter({ outranks: (record) => record.session_id === "s1" });
+    const visit = (sessionId: string, day: number) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: at(day, 9),
+      closedAt: at(day, 10),
+      pageViews: 1,
+      exitPage: null,
+    });
+    const result = await runBackfill(context(writer), sessions, [visit("s1", 1), visit("s2", 2)], { daysPerCommit: 2 });
+    expect(calls.map((call) => [span(call.scope), call.scope.order, call.records.map((r) => r.session_id)])).toEqual([
+      ["2026-11-01..2026-11-03", "closed_at", ["s2"]],
+    ]);
+    expect(clears.map((clear) => [clear.dryRun, clear.records.map((record) => record.session_id)])).toEqual([
+      [true, ["s1", "s2"]],
+      [false, ["s2"]],
+    ]);
+    expect(result).toMatchObject({
+      rowsWritten: 1,
+      rowsSuperseded: 1,
+      days: [
+        { day: "2026-11-01", rows: 0, supersededRows: 1, olderRows: 0, olderVersions: [] },
+        { day: "2026-11-02", rows: 1, supersededRows: 0, olderRows: 1 },
+      ],
+    });
+  });
+
+  it("on a latest-wins table, calls no writer for a group an older version outranks entirely, and reports each day superseded", async () => {
+    const { calls, clears, writer } = groupingWriter({ outranks: () => true });
+    const visit = (sessionId: string, day: number) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: at(day, 9),
+      closedAt: at(day, 10),
+      pageViews: 1,
+      exitPage: null,
+    });
+    const result = await runBackfill(context(writer), sessions, [visit("s1", 1), visit("s2", 2)], { daysPerCommit: 2 });
+    expect(calls).toEqual([]);
+    expect(clears.map((clear) => clear.dryRun)).toEqual([true]);
+    expect(result).toMatchObject({
+      rowsWritten: 0,
+      rowsSuperseded: 2,
+      days: [
+        { day: "2026-11-01", rows: 0, supersededRows: 1, attempts: 0, olderVersions: [] },
+        { day: "2026-11-02", rows: 0, supersededRows: 1, attempts: 0, olderVersions: [] },
+      ],
+    });
+  });
+
+  it("names the failed group's days when its commit fails, and reports the groups before it as landed", async () => {
+    const { calls, writer } = groupingWriter({
+      fail: (scope) =>
+        scope.from.getTime() === at(3, 0).getTime() ? new BasinError("conflict", "moved.", { status: 409 }) : undefined,
+    });
+    const rows = [1, 2, 3, 4, 5].map((day) => conversion(`e${day}`, at(day, 9)));
+    const failure = (await runBackfill(context(writer), conversions, rows, { daysPerCommit: 2 }).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(calls.map((call) => span(call.scope))).toEqual(["2026-11-01..2026-11-03"]);
+    expect(failure).toMatchObject({ kind: "conflict", retryable: true, status: 409 });
+    expect(failure.message).toBe(
+      "backfill conversions: the commit for 2026-11-03 through 2026-11-04 failed, retryable. 2 of 5 days were committed, through 2026-11-02. A rerun replaces what landed, so it leaves one copy. moved.",
+    );
+  });
+
+  it("names the group's days when an older version's clear or latest-wins read fails", async () => {
+    const cleared = groupingWriter({
+      failClear: (scope, dryRun) =>
+        !dryRun && scope.from.getTime() === at(3, 0).getTime()
+          ? new BasinError("edge", "edge 503.", { status: 503 })
+          : undefined,
+    });
+    const rows = [1, 2, 3, 4].map((day) => conversion(`e${day}`, at(day, 9)));
+    const clearFailure = (await runBackfill(context(cleared.writer), conversions, rows, { daysPerCommit: 2 }).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(clearFailure.message).toBe(
+      "backfill conversions: clearing 2026-11-03 through 2026-11-04 from conversions__c0de0001 failed, retryable. 4 of 4 days were committed to conversions__c0de0002, through 2026-11-04, and conversions__c0de0001 still holds older copies of those days' keys, so a plain read counts them twice until a rerun succeeds. A rerun replaces what landed, so it leaves one copy. edge 503.",
+    );
+
+    const visit = (sessionId: string, day: number) => ({
+      tenantId: "acme",
+      sessionId,
+      startedAt: at(day, 9),
+      closedAt: at(day, 10),
+      pageViews: 1,
+      exitPage: null,
+    });
+    const probed = groupingWriter({
+      failClear: (scope, dryRun) =>
+        dryRun && scope.from.getTime() === at(3, 0).getTime()
+          ? new BasinError("edge", "edge 503.", { status: 503 })
+          : undefined,
+    });
+    const readFailure = (await runBackfill(
+      context(probed.writer),
+      sessions,
+      [1, 2, 3].map((day) => visit(`s${day}`, day)),
+      { daysPerCommit: 2 },
+    ).catch((error: unknown) => error)) as BasinError;
+    expect(readFailure.message).toBe(
+      "backfill sessions: reading 2026-11-03 of sessions__5e550001 failed, retryable, before that day's commit. 2 of 3 days were committed to sessions__5e550002, through 2026-11-02. A rerun replaces what landed, so it leaves one copy. edge 503.",
+    );
+    const dry = groupingWriter({
+      failClear: (scope) =>
+        scope.from.getTime() === at(1, 0).getTime() ? new BasinError("edge", "edge 503.", { status: 503 }) : undefined,
+    });
+    const dryFailure = (await runBackfill(context(dry.writer), conversions, rows, {
+      daysPerCommit: 2,
+      dryRun: true,
+    }).catch((error: unknown) => error)) as BasinError;
+    expect(dryFailure.message).toBe(
+      "backfill conversions: reading 2026-11-01 through 2026-11-02 of conversions__c0de0001 failed, retryable. A dry run commits nothing, so nothing landed. edge 503.",
+    );
+  });
+
+  it("refuses a commit of several days its writer answered without each day's counts, after clearing the older versions", async () => {
+    const { calls, clears, writer } = groupingWriter({ unreported: "write" });
+    const rows = [1, 2, 3].map((day) => conversion(`e${day}`, at(day, 9)));
+    const failure = (await runBackfill(context(writer), conversions, rows, { daysPerCommit: 2 }).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(calls.map((call) => span(call.scope))).toEqual(["2026-11-01..2026-11-03"]);
+    expect(clears.map((clear) => [clear.dryRun, span(clear.scope)])).toEqual([[false, "2026-11-01..2026-11-03"]]);
+    expect(failure).toMatchObject({ kind: "refused", retryable: false });
+    expect(failure.message).toBe(
+      "backfill conversions: the writer committed 2026-11-01 through 2026-11-02 to conversions__c0de0002 but did not report each day's counts, so the result cannot say what landed. A TableWriter must return days for a commit of several days, or pass daysPerCommit: 1. 2 of 3 days were committed, through 2026-11-02. A rerun replaces what landed, so it leaves one copy.",
+    );
+  });
+
+  it("refuses a commit of several days whose older version's clear came back without each day's counts", async () => {
+    const { writer } = groupingWriter({ unreported: "clear" });
+    const rows = [1, 2].map((day) => conversion(`e${day}`, at(day, 9)));
+    const failure = (await runBackfill(context(writer), conversions, rows, { daysPerCommit: 2 }).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(failure).toMatchObject({ kind: "refused", retryable: false });
+    expect(failure.message).toBe(
+      "backfill conversions: the writer cleared 2026-11-01 through 2026-11-02 from conversions__c0de0001 but did not report each day's counts, so the result cannot say what landed. A TableWriter must return days for a commit of several days, or pass daysPerCommit: 1. 2 of 2 days were committed, through 2026-11-02. A rerun replaces what landed, so it leaves one copy.",
+    );
+
+    const dry = groupingWriter({ unreported: "clear" });
+    const dryFailure = (await runBackfill(context(dry.writer), conversions, rows, {
+      daysPerCommit: 2,
+      dryRun: true,
+    }).catch((error: unknown) => error)) as BasinError;
+    expect(dryFailure.message).toBe(
+      "backfill conversions: the writer counted 2026-11-01 through 2026-11-02 of conversions__c0de0001 but did not report each day's counts, so the result cannot say what each day holds. A TableWriter must return days for a commit of several days, or pass daysPerCommit: 1. A dry run commits nothing, so nothing landed.",
+    );
+  });
+
+  it("takes a writer that reports only totals when each commit holds one day", async () => {
+    const { writer } = groupingWriter({ unreported: "both" });
+    const rows = [1, 2].map((day) => conversion(`e${day}`, at(day, 9)));
+    const result = await runBackfill(context(writer), conversions, rows);
+    expect(result).toMatchObject({ rowsWritten: 2, rowsReplaced: 2, rowsSuperseded: 0, olderRowsReplaced: 2 });
+  });
+
+  it("on a dry run, groups the same way and reports the same per-day counts as one without groups", async () => {
+    const rows = [1, 2, 3, 5].flatMap((day) => [conversion(`a${day}`, at(day, 9)), conversion(`b${day}`, at(day, 10))]);
+    const single = groupingWriter();
+    const grouped = groupingWriter();
+    const perDay = await runBackfill(context(single.writer), conversions, rows, { dryRun: true });
+    const inGroups = await runBackfill(context(grouped.writer), conversions, rows, { dryRun: true, daysPerCommit: 7 });
+    expect(grouped.calls).toEqual([]);
+    expect(grouped.clears.map((clear) => [span(clear.scope), clear.dryRun])).toEqual([
+      ["2026-11-01..2026-11-04", true],
+      ["2026-11-05..2026-11-06", true],
+    ]);
+    expect(inGroups.days).toEqual(perDay.days);
+    expect(inGroups).toMatchObject({ dryRun: true, rowsWritten: 0, olderRowsReplaced: 8 });
+    const oneVersionDry = await runBackfill(context(undefined, oneVersion), conversions, rows, {
+      dryRun: true,
+      daysPerCommit: 7,
+    });
+    expect(oneVersionDry.days).toEqual(
+      (await runBackfill(context(undefined, oneVersion), conversions, rows, { dryRun: true })).days,
+    );
+  });
+});
+
 describe("rowFromJson", () => {
   it("turns every ISO timestamp the table holds into a Date, nested ones too, and leaves the rest", () => {
     const Nested = defineTable({
