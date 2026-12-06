@@ -57,11 +57,11 @@ CLOUDFLARE_ACCOUNT_ID=… CLOUDFLARE_API_TOKEN=… \
 
 Set `BASIN_CATALOG_TOKEN` as well when the sinks should write the catalog with a token other than `CLOUDFLARE_API_TOKEN`.
 
+The token is an API token, made in the Cloudflare dashboard. Wrangler's OAuth login carries no Basin SQL scope, so a query run on it is refused, the read-back of a schema change's marker row among them. Every query needs an API token with Workers R2 SQL Read and Workers R2 Storage Read, `BASIN_SQL_TOKEN` in the Worker below included.
+
 A sink writes the catalog with the token it was made with for as long as it lives, so that token must be an API token that does not expire: one that expires leaves the sink unable to write the catalog.
 
 A table that sets `maintenance.compaction`, or `maintenance.snapshotExpiration` other than `false`, needs the catalog set up for it first, and `sync()` does not do that. Compaction and snapshot expiration both run with the catalog's maintenance credential: without one stored, neither ever runs, even while the catalog and the table both report it enabled. Store it with `storeCredential()` on the catalog client (`POST /accounts/{account}/r2-catalog/{bucket}/credential`). It has a sink token's lifetime rule: the catalog keeps the token it stores, so it must be an API token that does not expire. A table's snapshot expiration also needs it on for the whole catalog: turn it on with `setCatalogMaintenance()` (`POST /accounts/{account}/r2-catalog/{bucket}/maintenance-configs`). Before it creates anything, `sync()` reads the catalog once and refuses when either is missing, naming each table and both calls. A sync with no table setting either reads nothing for it. `@pithy-sh/lakehouse`'s `pithy lakehouse sync` stores the credential and turns catalog maintenance on itself.
-
-The token is an API token, made in the Cloudflare dashboard. Wrangler's OAuth login carries no Basin SQL scope, so a query run on it is refused, the read-back of a schema change's marker row among them. Every query needs an API token with Workers R2 SQL Read and Workers R2 Storage Read, `BASIN_SQL_TOKEN` in the Worker below included.
 
 `basin sync` is a small bin over `sync()`. It writes `basin.versions.json`, the version manifest. Commit it, or store it wherever suits: the runtime reads it, so it knows every table it reads with no lookup. Point the Worker's stream binding at the table's `streamId` in that file. A table keeps [one stream for life](#one-stream-for-life), so you set it once:
 
