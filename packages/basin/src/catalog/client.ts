@@ -44,7 +44,11 @@ export type MaintenanceConfig = z.infer<typeof MaintenanceConfig>;
 /** A catalog, as `GET /r2-catalog/{bucket}` reports it. */
 export const Catalog = z
   .looseObject({
-    id: z.string().describe("The catalog's id, which is also its Iceberg REST prefix."),
+    id: z
+      .string()
+      .describe(
+        "The catalog's id. The client reads the Iceberg REST prefix from the catalog's `/config`, never from this.",
+      ),
     bucket: z.string().describe("The bucket the catalog lives on."),
     status: z.string().describe("active once the catalog is enabled."),
     maintenance_config: MaintenanceConfig.optional(),

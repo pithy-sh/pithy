@@ -126,6 +126,21 @@ describe("createCatalogClient", () => {
     expect(JSON.stringify(metadata)).not.toContain("access-key");
   });
 
+  it("builds REST URLs from the prefix /config names, not from the catalog id", async () => {
+    const fake = fakeFetch(
+      { ...CONFIG, reply: { json: { ...icebergConfig, overrides: { prefix: "config-prefix" } } } },
+      {
+        method: "GET",
+        url: `${REST}/config-prefix/namespaces/probe/tables/events`,
+        reply: { json: loadTableSinkCreated },
+      },
+    );
+    await client(fake).loadTable("probe", "events");
+    expect(fake.requests.map((request) => request.url)).not.toContainEqual(
+      expect.stringContaining(catalogGet.result.id),
+    );
+  });
+
   it("answers whether a table exists, false on 404", async () => {
     const fake = fakeFetch(CONFIG, {
       method: "GET",
