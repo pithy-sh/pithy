@@ -1,6 +1,6 @@
 # Project card — `pithy-sh/pithy`
 
-Read by the shared `/refine` and `/ship` skills in the workspace root (`../.claude/skills/`). **The process lives in the skill; the facts about this repo live here.** When a skill says "read the project card", this is the file.
+Read by the shared `/refine` and `/land` skills in the workspace root (`../.claude/skills/`). **The process lives in the skill; the facts about this repo live here.** When a skill says "read the project card", this is the file.
 
 ## Identity
 
@@ -45,7 +45,7 @@ Security: <the issue's Security sentence — omit this line entirely when it is 
 
 ## Docs
 
-`/update-docs` assesses each of these, and edits what a change made wrong. `/ship` runs it on every issue. The website is not listed here: it is shared by both repos, and `/update-docs` covers all of it.
+`/update-docs` assesses each of these, and edits what a change made wrong. `/land` runs it on every issue. The website is not listed here: it is shared by both repos, and `/update-docs` covers all of it.
 
 - **Repo docs:** `docs/*.md` — `CLI.md`, `NAMING.md` and `I18N.md` are binding and state their rule once, so fix them there rather than restating it elsewhere. `docs/commands/<command>.md`, one page per command, for any flag, output or error that moved. `README.md`, `packages/*/README.md`, `CONTRIBUTING.md`, and `CLAUDE.md` when a convention changed.
 - **Never edit by hand:** any `CHANGELOG.md` (Changesets writes it) and `docs/catalog.generated.json` (generated).

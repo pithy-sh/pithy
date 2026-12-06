@@ -50,7 +50,7 @@ concurrency:
 # would fail a healthy run. A false kill costs a red PR and a human; 15 wasted minutes on the rare
 # hang costs neither.
 #
-# `/ship --yolo` waits on these checks and gives up at 25 minutes. That ceiling must stay above this
+# `/land --yolo` waits on these checks and gives up at 25 minutes. That ceiling must stay above this
 # timeout plus queue time, so that a hung job is killed *here* and reports a named failing check,
 # rather than tripping the ship loop's ceiling and reporting only "unknown". Move one, check the other.
 
