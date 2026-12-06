@@ -117,11 +117,12 @@ export interface Basin<T extends readonly Table[]> {
   ): Promise<MaterializeResult>;
   /**
    * Write history into a table, each row into its own day: validated against the table's Zod object, grouped
-   * by the UTC day of its time field, and committed one day at a time through Basin Catalog into the newest
-   * version, with its `__ingest_ts` set to its own time, so a read bounded on the time field finds it. A row
-   * newer than `now - maxLateness` is refused: it belongs to `insert()`. On a table with a latest-wins or
-   * dedupe key a rerun leaves one copy, across every version, since each day's keys are cleared from the older
-   * ones; a table with neither needs `append: true`.
+   * by the UTC day of its time field, and committed oldest first through Basin Catalog into the newest version,
+   * `daysPerCommit` consecutive days to a commit, 1 by default, with its `__ingest_ts` set to its own time, so a
+   * read bounded on the time field finds it. A row newer than `now - maxLateness` is refused: it belongs to
+   * `insert()`. On a table with a latest-wins or dedupe key a rerun leaves one copy, across every version, since
+   * one commit to each older version clears the keys a commit wrote from its days; a table with neither needs
+   * `append: true`. The result reports each day on its own, whatever commit it went in.
    */
   backfill<N extends NameOf<T[number]>>(
     table: N,

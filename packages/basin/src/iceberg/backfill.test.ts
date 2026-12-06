@@ -74,6 +74,9 @@ const stored = async () =>
     )
     .sort();
 
+/** How many snapshots the table has, one per commit. */
+const snapshots = () => basin.metadata(NS, TABLE).snapshots?.length ?? 0;
+
 function operation(metadata: IcebergTableMetadata): unknown {
   const current = metadata.snapshots?.find((snapshot) => snapshot["snapshot-id"] === metadata["current-snapshot-id"]);
   return (current as { summary?: { operation?: string } } | undefined)?.summary?.operation;
@@ -183,8 +186,8 @@ describe("stageBackfill", () => {
     expect(basin.objects.size).toBe(0);
   });
 
-  it("refuses a window that is not one UTC day, a column the table lacks, and a table not partitioned by ingest day", async () => {
-    await expect(backfill({ ...day(NOV_1), to: NOV_3 }, [])).rejects.toThrow(/one UTC day/);
+  it("refuses a window that ends before it starts, a column the table lacks, and a table not partitioned by ingest day", async () => {
+    await expect(backfill({ ...day(NOV_1), to: NOV_1 }, [])).rejects.toThrow(/ends after it starts/);
     await expect(backfill({ ...day(NOV_1), key: ["session_id"] }, [])).rejects.toThrow(/no column session_id/);
     basin.createTable(NS, "derived", [{ name: "occurred_at", type: "timestamp", required: true }], {
       partitionOn: "occurred_at",
@@ -330,6 +333,45 @@ describe("stageBackfill", () => {
         records: [record("acme", "e1", at(NOV_1, 9))],
       }),
     ).rejects.toThrow(/__basin_marker but no __basin_backfill/);
+  });
+
+  it("writes several consecutive days in one snapshot, each row in its own day, and reports each day's rows", async () => {
+    await backfill(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))]);
+    await basin.append(NS, TABLE, [landed("acme", "e2", at(NOV_1, 8), at(NOV_1, 8))]);
+    const before = snapshots();
+    const staged = await backfill({ ...day(NOV_1), to: NOV_3 }, [
+      record("acme", "e1", at(NOV_1, 9), "purchase"),
+      record("acme", "e2", at(NOV_2, 9)),
+      record("acme", "e3", at(NOV_2, 10)),
+    ]);
+    expect(snapshots()).toBe(before + 1);
+    expect(staged?.counts).toMatchObject({ replacedRows: 2, writtenRows: 3 });
+    expect(staged?.days).toEqual([
+      { day: "2026-11-01", replacedRows: 1, writtenRows: 1 },
+      { day: "2026-11-02", replacedRows: 1, writtenRows: 2 },
+    ]);
+    expect(await stored()).toEqual([
+      "acme:e1:purchase:2026-11-01T09:00:00.000Z=2026-11-01T09:00:00.000Z",
+      "acme:e2:signup:2026-11-02T09:00:00.000Z=2026-11-02T09:00:00.000Z",
+      "acme:e3:signup:2026-11-02T10:00:00.000Z=2026-11-02T10:00:00.000Z",
+    ]);
+    expect(await ingestDays()).toEqual(["2026-11-01", "2026-11-02"]);
+  });
+
+  it("reads no data file outside its days, and leaves out the day breakdown for a window of one day", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "e9", at(NOV_3, 9), at(NOV_3, 9))]);
+    await backfill({ ...day(NOV_1), to: NOV_3 }, [record("acme", "e1", at(NOV_1, 9))]);
+    const read: string[] = [];
+    const storage: IcebergStorage = {
+      ...basin.storage,
+      reader(path, byteLength) {
+        read.push(path);
+        return basin.storage.reader(path, byteLength);
+      },
+    };
+    await backfill({ ...day(NOV_1), to: NOV_3 }, [record("acme", "e1", at(NOV_1, 9))], storage);
+    expect(read.filter((path) => path.endsWith(".parquet"))).toHaveLength(1);
+    expect((await backfill(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))]))?.days).toBeUndefined();
   });
 
   it("stages nothing for no rows", async () => {
@@ -504,8 +546,46 @@ describe("stageDayClear", () => {
     expect((await basin.rows(NS, STABLE)).map((row) => row.__basin_marker)).toEqual(["conversions__c0de0003:m"]);
   });
 
-  it("refuses a scope with no key and a window that is not one UTC day", async () => {
+  it("refuses a scope with no key and a window that ends before it starts", async () => {
     await expect(clear(day(NOV_1, "append"), [])).rejects.toThrow(/by key/);
-    await expect(clear({ ...day(NOV_1), to: NOV_3 }, [])).rejects.toThrow(/one UTC day/);
+    await expect(clear({ ...day(NOV_1), to: NOV_1 }, [])).rejects.toThrow(/ends after it starts/);
+  });
+
+  it("clears several days in one snapshot, and reports each day's rows by the day of the key that removed them", async () => {
+    await basin.append(NS, TABLE, [
+      landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9)),
+      landed("acme", "e2", at(NOV_2, 9), at(NOV_2, 9)),
+      landed("acme", "e2", at(NOV_1, 8), at(NOV_1, 8)),
+    ]);
+    await basin.append(NS, TABLE, [landed("acme", "e3", at(NOV_3, 9), at(NOV_3, 9))]);
+    const counted = await clear(
+      { ...day(NOV_1), to: NOV_3 },
+      [record("acme", "e1", at(NOV_1, 9)), record("acme", "e2", at(NOV_2, 9))],
+      {
+        dryRun: true,
+      },
+    );
+    expect(counted.counts.clearedRows).toBe(3);
+    expect(counted.days).toEqual([
+      { day: "2026-11-01", clearedRows: 1 },
+      { day: "2026-11-02", clearedRows: 2 },
+    ]);
+    const before = snapshots();
+    const cleared = await clear({ ...day(NOV_1), to: NOV_3 }, [
+      record("acme", "e1", at(NOV_1, 9)),
+      record("acme", "e2", at(NOV_2, 9)),
+      record("acme", "e3", at(NOV_2, 10)),
+    ]);
+    expect(snapshots()).toBe(before + 1);
+    expect(cleared.days).toEqual([
+      { day: "2026-11-01", clearedRows: 1 },
+      { day: "2026-11-02", clearedRows: 2 },
+    ]);
+    expect(await stored()).toEqual(["acme:e3:signup:2026-11-03T09:00:00.000Z=2026-11-03T09:00:00.000Z"]);
+  });
+
+  it("leaves out the day breakdown for a window of one day, whose totals are that day's", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "e1", at(NOV_1, 9), at(NOV_1, 9))]);
+    expect((await clear(day(NOV_1), [record("acme", "e1", at(NOV_1, 9))])).days).toBeUndefined();
   });
 });

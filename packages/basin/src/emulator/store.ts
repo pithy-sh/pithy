@@ -12,7 +12,14 @@ import {
 } from "@duckdb/node-api";
 import { tokenize } from "kysely-basin/src/guard/tokens";
 import { BasinError } from "../error";
-import { type BackfillScope, epochDay, type ReplaceScope, type RowFilter } from "../iceberg/filter";
+import {
+  type BackfillScope,
+  dayLabel,
+  epochDay,
+  type ReplaceScope,
+  type RowFilter,
+  scopeDays,
+} from "../iceberg/filter";
 import type { StreamField } from "../pipelines/client";
 import type { StableVariants } from "../pipelines/stableSql";
 import { DAY } from "../table/define";
@@ -32,7 +39,7 @@ function keyCondition(target: StoredTable, column: string, value: unknown): stri
   return literal === undefined ? undefined : `${quoteIdentifier(column)} = ${literal}`;
 }
 
-/** The condition that holds a row to the scope's ingest day. */
+/** The condition that holds a row to the scope's ingest days. */
 function ingestDay(scope: BackfillScope): string {
   const ingest = quoteIdentifier(INGEST_COLUMN);
   return `${ingest} >= ${timestampLiteral(scope.from.getTime())} AND ${ingest} < ${timestampLiteral(scope.to.getTime())}`;
@@ -67,6 +74,26 @@ async function outranked(connection: DuckDBConnection, queries: readonly string[
     for (const row of reader.getRowObjects()) found.add(Number(row.i));
   }
   return found;
+}
+
+/**
+ * Run `count` over each UTC day's key conditions apart, oldest first, so a scope of several days reports each day's
+ * share by the day of the record a condition came from.
+ */
+async function countByDay(
+  matches: readonly { readonly match: string; readonly day: string }[],
+  count: (some: readonly string[]) => Promise<number>,
+): Promise<Map<string, number>> {
+  const byDay = new Map<string, string[]>();
+  for (const { match, day } of matches) byDay.set(day, [...(byDay.get(day) ?? []), match]);
+  const counted = new Map<string, number>();
+  for (const day of [...byDay.keys()].sort()) counted.set(day, await count(byDay.get(day) ?? []));
+  return counted;
+}
+
+/** The sum of a day-by-day count. */
+function total(counted: ReadonlyMap<string, number>): number {
+  return [...counted.values()].reduce((sum, rows) => sum + rows, 0);
 }
 
 /** Delete the day's rows any of the key conditions names, and return how many went. */
@@ -364,18 +391,24 @@ export class BasinStore {
   }
 
   /**
-   * Write one UTC day of history in one transaction, as a backfill commit does on Basin: each record's
-   * `__ingest_ts` is its own time, and with a key, the rows of that day carrying a written key go first. With
-   * an order, a record a read would not keep over a copy of its key already in the day is not written, and that
-   * copy stays. A record outside the day, or one the schema refuses, fails the whole write. A table its sink has
-   * not made yet is Basin's 404. On a stable-stream version each written row carries the backfill column `true`, and
-   * the marker row, whose key columns are `NULL`, never matches a written key.
+   * Write one or more consecutive UTC days of history in one transaction, as a backfill commit does on Basin: each
+   * record's `__ingest_ts` is its own time, and with a key, the rows of those days carrying a written key go first.
+   * With an order, a record a read would not keep over a copy of its key already in those days is not written, and
+   * that copy stays. A record outside the scope, or one the schema refuses, fails the whole write. A table its sink
+   * has not made yet is Basin's 404. On a stable-stream version each written row carries the backfill column `true`,
+   * and the marker row, whose key columns are `NULL`, never matches a written key. A scope of more than one day
+   * reports each day's share in `days`, by the day of each written record.
    */
   async backfillDay(
     target: StoredTable,
     scope: BackfillScope,
     records: readonly Readonly<Record<string, unknown>>[],
-  ): Promise<{ replaced: number; written: number }> {
+  ): Promise<{
+    replaced: number;
+    written: number;
+    days?: { day: string; replaced: number; written: number }[];
+  }> {
+    const { first, last } = scopeDays(scope);
     if (!(await this.hasTable(target.namespace, target.table))) {
       throw new BasinError("not_found", `iceberg table not found "${target.namespace}.${target.table}"`, {
         status: 404,
@@ -435,16 +468,23 @@ export class BasinStore {
                   outrankingCopy(into, inDay, index, match, orderField, records[index], ingestAt[index] as number),
                 ),
               );
-        const written = rows.filter((_, index) => !superseded.has(index));
-        const replaced = await deleteMatching(
-          connection,
-          into,
-          inDay,
-          matches.filter((_, index) => !superseded.has(index)),
+        const kept = rows.flatMap((_, index) => (superseded.has(index) ? [] : [index]));
+        const written = kept.map((index) => rows[index] as string);
+        const dayOf = (index: number) => dayLabel(new Date(ingestAt[index] as number));
+        const replacedByDay = await countByDay(
+          kept.flatMap((index) => (key === undefined ? [] : [{ match: matches[index] as string, day: dayOf(index) }])),
+          (some) => deleteMatching(connection, into, inDay, some),
         );
         if (written.length > 0) await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${written.join(", ")}`);
         await connection.run("COMMIT");
-        return { replaced, written: written.length };
+        const replaced = total(replacedByDay);
+        if (first === last) return { replaced, written: written.length };
+        const writtenByDay = new Map<string, number>();
+        for (const index of kept) writtenByDay.set(dayOf(index), (writtenByDay.get(dayOf(index)) ?? 0) + 1);
+        const days = [...writtenByDay.keys()]
+          .sort()
+          .map((day) => ({ day, replaced: replacedByDay.get(day) ?? 0, written: writtenByDay.get(day) ?? 0 }));
+        return { replaced, written: written.length, days };
       } catch (error) {
         await connection.run("ROLLBACK");
         throw error;
@@ -453,18 +493,20 @@ export class BasinStore {
   }
 
   /**
-   * Clear one UTC day of an older version in one transaction, as a backfill's clear commit does on Basin: the rows of
-   * that day carrying a record's key go, and no record is written. With an order, a key whose copy a read keeps over
-   * the record stays, and the record's index is returned in `outranked`. A version lacking a key column, or a record
-   * whose key value its column cannot hold, matches no row. With `dryRun` the rows are counted and none goes. A table
-   * its sink has not made yet is Basin's 404.
+   * Clear one or more consecutive UTC days of an older version in one transaction, as a backfill's clear commit does
+   * on Basin: the rows of those days carrying a record's key go, and no record is written. With an order, a key whose
+   * copy a read keeps over the record stays, and the record's index is returned in `outranked`. A version lacking a
+   * key column, or a record whose key value its column cannot hold, matches no row. With `dryRun` the rows are counted
+   * and none goes. A table its sink has not made yet is Basin's 404. A scope of more than one day reports each day's
+   * share in `days`, by the day of each record whose key removed a row.
    */
   async clearDay(
     target: StoredTable,
     scope: BackfillScope,
     records: readonly Readonly<Record<string, unknown>>[],
     options: { readonly dryRun?: boolean } = {},
-  ): Promise<{ cleared: number; outranked: number[] }> {
+  ): Promise<{ cleared: number; outranked: number[]; days?: { day: string; cleared: number }[] }> {
+    const { first, last } = scopeDays(scope);
     const key = scope.key;
     if (key === undefined)
       throw new BasinError("refused", "An older version's day is cleared by key, and none was given.");
@@ -494,11 +536,21 @@ export class BasinStore {
                   : [outrankingCopy(into, inDay, index, match, orderField, records[index], at)];
               }),
             );
-      const clearing = matches.filter((match, index): match is string => match !== undefined && !beaten.has(index));
-      const cleared = await (options.dryRun === true
-        ? countMatching(connection, into, inDay, clearing)
-        : deleteMatching(connection, into, inDay, clearing));
-      return { cleared, outranked: [...beaten].sort((a, b) => a - b) };
+      const clearing = matches.flatMap((match, index) => {
+        const at = Date.parse(String(records[index]?.[scope.timeColumn]));
+        return match === undefined || beaten.has(index)
+          ? []
+          : [{ match, day: Number.isNaN(at) ? dayLabel(scope.from) : dayLabel(new Date(at)) }];
+      });
+      const clearedByDay = await countByDay(clearing, (some) =>
+        options.dryRun === true
+          ? countMatching(connection, into, inDay, some)
+          : deleteMatching(connection, into, inDay, some),
+      );
+      const result = { cleared: total(clearedByDay), outranked: [...beaten].sort((a, b) => a - b) };
+      if (first === last) return result;
+      const days = [...clearedByDay.entries()].flatMap(([day, cleared]) => (cleared > 0 ? [{ day, cleared }] : []));
+      return { ...result, days };
     };
     if (options.dryRun === true) return this.#with(run);
     return this.#write(async (connection) => {

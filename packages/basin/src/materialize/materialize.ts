@@ -93,14 +93,39 @@ export interface WindowWrite {
   readonly attempts: number;
 }
 
-/** What clearing one day of an older version did, or would do on a dry run. */
+/** One UTC day's share of a backfill write that spans several, by the day of each written row. */
+export interface BackfillDayWrite {
+  /** The day, `YYYY-MM-DD`. */
+  readonly day: string;
+  /** Rows the day's written keys replaced, on any day of the scope. */
+  readonly replacedRows: number;
+  /** Rows written into the day. */
+  readonly writtenRows: number;
+}
+
+/** What a backfill write did to the newest version's table. */
+export interface BackfillWrite extends WindowWrite {
+  /**
+   * Each day with a written row, oldest first. A scope of more than one day must report it, or the backfill is refused
+   * once the commit has landed. A scope of one day may leave it out, since the totals are that day's.
+   */
+  readonly days?: readonly BackfillDayWrite[];
+}
+
+/** What clearing an older version's days did, or would do on a dry run. */
 export interface DayClear {
-  /** Rows of that day carrying a given row's key, now gone, or that would go on a dry run. */
+  /** Rows of those days carrying a given row's key, now gone, or that would go on a dry run. */
   readonly clearedRows: number;
-  /** The given rows, by index, whose key the day holds a copy of that a read keeps over them. That key's rows stay. */
+  /** The given rows, by index, whose key the days hold a copy of that a read keeps over them. That key's rows stay. */
   readonly outranked: readonly number[];
   /** Commits sent until one landed. 0 on a dry run and when nothing matched. */
   readonly attempts: number;
+  /**
+   * Each day whose given keys removed a row, by the day of each given row, oldest first. A scope of more than one day
+   * that removed a row must report it, or the backfill is refused. A scope of one day may leave it out, since the
+   * totals are that day's.
+   */
+  readonly days?: readonly { readonly day: string; readonly clearedRows: number }[];
 }
 
 /**
@@ -116,22 +141,23 @@ export interface TableWriter {
     records: readonly Readonly<Record<string, unknown>>[],
   ): Promise<WindowWrite>;
   /**
-   * Write one UTC day of history into a table a sink writes. Each row's `__ingest_ts` is its own time, so it
-   * lands in that day. With a key, the rows of that day carrying a given row's key go first. With an order, a
-   * given row a read would not keep over a copy of its key already in the day is not written, and that copy stays.
-   * A version whose table the sink has not made yet is a `not_found`.
+   * Write one or more consecutive UTC days of history into a table a sink writes, in one commit. Each row's
+   * `__ingest_ts` is its own time, so it lands in its own day. With a key, the rows of the scope's days carrying a
+   * given row's key go first. With an order, a given row a read would not keep over a copy of its key already in
+   * those days is not written, and that copy stays. A version whose table the sink has not made yet is a `not_found`.
    */
   backfillDay(
     namespace: string,
     table: string,
     scope: BackfillScope,
     records: readonly Readonly<Record<string, unknown>>[],
-  ): Promise<WindowWrite>;
+  ): Promise<BackfillWrite>;
   /**
-   * Clear one UTC day of an older version of a table a sink writes, after a backfill wrote that day into a newer one:
-   * the rows of that day carrying a given row's key go, and nothing is written. With an order, a key whose copy there
-   * a read keeps over the given row stays, and the row is named in `outranked`. With `dryRun`, the rows are counted
-   * and nothing is committed. A version whose table the sink has not made yet is a `not_found`.
+   * Clear one or more consecutive UTC days of an older version of a table a sink writes, in one commit, after a
+   * backfill wrote them into a newer one: the rows of those days carrying a given row's key go, and nothing is
+   * written. With an order, a key whose copy there a read keeps over the given row stays, and the row is named in
+   * `outranked`. With `dryRun`, the rows are counted and nothing is committed. A version whose table the sink has not
+   * made yet is a `not_found`.
    */
   clearDay(
     namespace: string,

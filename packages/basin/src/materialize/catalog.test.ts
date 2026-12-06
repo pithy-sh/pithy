@@ -236,6 +236,69 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
     });
   });
 
+  it("commits several consecutive days in one commit, and reports each day's share", async () => {
+    const written = await writer().backfillDay(
+      NS,
+      SINK_TABLE,
+      { ...day(NOV_1), to: new Date(NOV_2.getTime() + 86_400_000) },
+      [
+        conversion("e1", "2026-11-01T09:00:00.000Z"),
+        conversion("e2", "2026-11-02T09:00:00.000Z"),
+        conversion("e3", "2026-11-02T10:00:00.000Z"),
+      ],
+    );
+    expect(written).toEqual({
+      replacedRows: 0,
+      writtenRows: 3,
+      attempts: 1,
+      days: [
+        { day: "2026-11-01", replacedRows: 0, writtenRows: 1 },
+        { day: "2026-11-02", replacedRows: 0, writtenRows: 2 },
+      ],
+    });
+    expect(await ids()).toEqual(["e1@2026-11-01", "e2@2026-11-02", "e3@2026-11-02"]);
+    expect(basin.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+  });
+
+  it("reports each day as empty, and commits nothing, when the table already holds a winning copy of every key across several days", async () => {
+    const SESSIONS = "sessions__5e550002";
+    basin.createTable(NS, SESSIONS, [
+      { name: "closed_at", type: "timestamp", required: true },
+      { name: "session_id", type: "string", required: true },
+      { name: "started_at", type: "timestamp", required: true },
+      { name: "tenant_id", type: "string", required: true },
+    ]);
+    const held = (session: string, startedAt: string) => ({
+      __ingest_ts: new Date(startedAt),
+      closed_at: new Date(new Date(startedAt).getTime() + 3_600_000),
+      session_id: session,
+      started_at: new Date(startedAt),
+      tenant_id: "acme",
+    });
+    await basin.append(NS, SESSIONS, [held("s1", "2026-11-01T09:00:00.000Z"), held("s2", "2026-11-02T09:00:00.000Z")]);
+    const posts = basin.requests.filter((request) => request.method === "POST").length;
+    const visit = (session: string, startedAt: string) => ({
+      tenant_id: "acme",
+      session_id: session,
+      started_at: startedAt,
+      closed_at: startedAt,
+    });
+    const written = await writer().backfillDay(
+      NS,
+      SESSIONS,
+      {
+        timeColumn: "started_at",
+        from: NOV_1,
+        to: new Date(NOV_2.getTime() + 86_400_000),
+        key: ["tenant_id", "session_id"],
+        order: "closed_at",
+      },
+      [visit("s1", "2026-11-01T09:00:00.000Z"), visit("s2", "2026-11-02T09:00:00.000Z")],
+    );
+    expect(written).toEqual({ replacedRows: 0, writtenRows: 0, attempts: 0, days: [] });
+    expect(basin.requests.filter((request) => request.method === "POST")).toHaveLength(posts);
+  });
+
   describe("clearDay", () => {
     const OLDER = "conversions__c0de0001";
     const olderRow = (eventId: string, occurredAt: string) => ({
@@ -283,6 +346,32 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
       expect(await olderIds()).toEqual(["e2@2026-11-01T10:00:00.000Z"]);
       const again = await writer().clearDay(NS, OLDER, day(NOV_1), [conversion("e1", "2026-11-01T09:00:00.000Z")]);
       expect(again).toEqual({ clearedRows: 0, outranked: [], attempts: 0 });
+    });
+
+    it("clears several days in one commit, and reports each day's share, on a dry run too", async () => {
+      await basin.append(NS, OLDER, [
+        olderRow("e1", "2026-11-01T09:00:00.000Z"),
+        olderRow("e2", "2026-11-02T10:00:00.000Z"),
+      ]);
+      const twoDays = { ...day(NOV_1), to: new Date(NOV_2.getTime() + 86_400_000) };
+      const records = [conversion("e1", "2026-11-01T09:00:00.000Z"), conversion("e2", "2026-11-02T10:00:00.000Z")];
+      const days = [
+        { day: "2026-11-01", clearedRows: 1 },
+        { day: "2026-11-02", clearedRows: 1 },
+      ];
+      expect(await writer().clearDay(NS, OLDER, twoDays, records, { dryRun: true })).toEqual({
+        clearedRows: 2,
+        outranked: [],
+        attempts: 0,
+        days,
+      });
+      expect(await writer().clearDay(NS, OLDER, twoDays, records)).toEqual({
+        clearedRows: 2,
+        outranked: [],
+        attempts: 1,
+        days,
+      });
+      expect(await olderIds()).toEqual([]);
     });
 
     it("stages again on the fresh snapshot when a commit lands between attempts, and a missing table is a not_found", async () => {
