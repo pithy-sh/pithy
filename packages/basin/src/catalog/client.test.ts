@@ -141,6 +141,28 @@ describe("createCatalogClient", () => {
     );
   });
 
+  it("loads a table whose snapshot id is a 64-bit long, and answers that it exists", async () => {
+    const id = "7349011839017336843";
+    const metadata = {
+      ...loadTableSinkCreated.metadata,
+      snapshots: [{ "snapshot-id": 0, "timestamp-ms": 1_700_000_000_000, summary: { operation: "append" } }],
+    };
+    const body = JSON.stringify({ ...loadTableSinkCreated, metadata }).replace(
+      '"snapshot-id":0',
+      `"snapshot-id":${id}`,
+    );
+    const fake = fakeFetch(CONFIG, {
+      method: "GET",
+      url: `${REST}/${PREFIX}/namespaces/probe/tables/events`,
+      reply: { text: body },
+    });
+    const catalog = client(fake);
+    const loaded = await catalog.loadTable("probe", "events");
+    expect(loaded.snapshots?.[0]?.["timestamp-ms"]).toBe(1_700_000_000_000);
+    expect(loaded.snapshots?.[0]?.summary?.operation).toBe("append");
+    expect(await catalog.tableExists("probe", "events")).toBe(true);
+  });
+
   it("answers whether a table exists, false on 404", async () => {
     const fake = fakeFetch(CONFIG, {
       method: "GET",

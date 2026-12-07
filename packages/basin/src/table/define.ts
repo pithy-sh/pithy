@@ -5,6 +5,7 @@ import type { z } from "zod";
 import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
 import { stableTypeProblem } from "../pipelines/stableSql";
+import { parseDuration } from "./duration";
 import { mapField, sameType, shapeOf, streamFields } from "./fields";
 import { columnFor, toCamelCase, toSnakeCase } from "./naming";
 
@@ -126,6 +127,11 @@ export interface TableOptions<Name extends string, S extends TableSchema> {
    * stream of its own, typed to that version, so a schema change moves the binding to the new stream.
    */
   readonly stream?: StreamMode;
+  /**
+   * How long the table may go without a commit from its sink before `health()` calls it stale: a whole number and
+   * `d`, `h`, `m` or `s`, such as `"2h"`. Without one, the table's age is reported and it is never stale.
+   */
+  readonly staleAfter?: string;
 }
 
 /** How a table's rows reach it: one schema-less stream for life, or a typed stream per version. */
@@ -194,6 +200,8 @@ export interface Table<
   readonly derived: boolean;
   /** How a new version's rows reach it. A version keeps the mode it was minted with until the schema next changes. */
   readonly stream: StreamMode;
+  /** How long, in ms, the table may go without a commit from its sink before `health()` calls it stale. */
+  readonly staleAfter: number | undefined;
   /** The discriminator column and variants of a union table. */
   readonly discriminator:
     | { readonly field: string; readonly column: string; readonly variants: readonly Variant[] }
@@ -266,6 +274,19 @@ function checkMaintenance(name: string, maintenance: TableMaintenance | undefine
   }
 }
 
+/** A table's `staleAfter` in ms, or `undefined` when it declares none. */
+function staleAfterOf(name: string, staleAfter: string | undefined): number | undefined {
+  if (staleAfter === undefined) return undefined;
+  const ms = parseDuration(staleAfter);
+  if (ms === undefined) {
+    throw new BasinError(
+      "invalid_table",
+      `${name}: staleAfter is "${staleAfter}". Basin takes a whole number above 0 and d, h, m or s, such as "2h".`,
+    );
+  }
+  return ms;
+}
+
 /** A snapshot age as Basin Catalog's maintenance API takes one: days, hours, minutes or seconds. */
 const SNAPSHOT_AGE = /^\d+[dhms]$/;
 
@@ -309,6 +330,8 @@ function checkDerived(name: string, options: TableOptions<string, TableSchema>):
   }
   if (options.stream !== undefined)
     throw new BasinError("invalid_table", `${name}: a derived table has no stream, so it takes no stream option.`);
+  if (options.staleAfter !== undefined)
+    throw new BasinError("invalid_table", `${name}: a derived table has no sink, so it takes no staleAfter.`);
   for (const option of ["latestWins", "dedupe"] as const) {
     if (options[option] !== undefined)
       throw new BasinError(
@@ -463,6 +486,7 @@ export function defineTable<
   if (stream !== "stable" && stream !== "fixed")
     throw new BasinError("invalid_table", `${name}: stream is "stable" or "fixed", not "${String(stream)}".`);
   if (!derived && stream === "stable") checkStable(name, fields);
+  const staleAfter = staleAfterOf(name, options.staleAfter);
 
   return {
     kind: "basin-table",
@@ -481,6 +505,7 @@ export function defineTable<
     dedupe: windows.dedupe,
     derived,
     stream,
+    staleAfter,
     discriminator,
   };
 }

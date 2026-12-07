@@ -8,6 +8,7 @@ import { type BackfillScope, dayLabel, partitionDay, scopeDays } from "./filter"
 import { type IcebergTableMetadata, ingestDayField } from "./metadata";
 import { additions } from "./overwrite";
 import { rewriteOf } from "./rowDelete";
+import { BACKFILL_SUMMARY } from "./snapshot";
 import {
   checkFormat,
   currentSchema,
@@ -227,6 +228,7 @@ export async function stageBackfill(options: BackfillStageOptions): Promise<Stag
     writes: [...rewrites, ...additions(schema, spec, records)],
     operation: victims.size > 0 ? "overwrite" : "append",
     timestampMs: (options.now?.() ?? new Date()).getTime(),
+    summary: { [BACKFILL_SUMMARY]: "true" },
   });
   const counts = {
     replacedRows,
@@ -388,6 +390,7 @@ export async function stageDayClear(options: DayClearOptions): Promise<StagedDay
     writes: rewrites,
     operation: rewrites.length > 0 ? "overwrite" : "delete",
     timestampMs: (options.now?.() ?? new Date()).getTime(),
+    summary: { [BACKFILL_SUMMARY]: "true" },
   });
   return { staged, counts, ...share };
 }

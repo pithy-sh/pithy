@@ -20,6 +20,7 @@ import {
   type RowFilter,
   scopeDays,
 } from "../iceberg/filter";
+import { BACKFILL_SUMMARY, type IcebergSnapshot } from "../iceberg/snapshot";
 import type { StreamField } from "../pipelines/client";
 import type { StableVariants } from "../pipelines/stableSql";
 import { DAY } from "../table/define";
@@ -28,6 +29,34 @@ import { createTableSql, INGEST_COLUMN, quoteIdentifier, rowLiterals, sqlLiteral
 import { explainedQuery, explainJson } from "./explain";
 import { engineFailure, QueryRefused } from "./failure";
 import { stableLiterals } from "./stable";
+
+/**
+ * Where each table's snapshots are logged. A namespace starts with a lowercase letter, so this schema never meets one.
+ */
+const SNAPSHOT_LOG = `${quoteIdentifier("_basin")}.${quoteIdentifier("snapshots")}`;
+
+/** One commit to a table, as its snapshot's summary would name it. */
+export interface StoredSnapshot {
+  readonly operation: "append" | "overwrite" | "delete" | "replace";
+  /** Whether a basin backfill made it. */
+  readonly backfill: boolean;
+}
+
+async function logSnapshot(
+  connection: DuckDBConnection,
+  namespace: string,
+  table: string,
+  at: Date,
+  snapshot: StoredSnapshot,
+): Promise<void> {
+  await connection.run(`CREATE SCHEMA IF NOT EXISTS ${quoteIdentifier("_basin")}`);
+  await connection.run(
+    `CREATE TABLE IF NOT EXISTS ${SNAPSHOT_LOG} (namespace VARCHAR NOT NULL, table_name VARCHAR NOT NULL, timestamp_ms BIGINT NOT NULL, operation VARCHAR NOT NULL, backfill BOOLEAN NOT NULL)`,
+  );
+  const statement = await connection.prepare(`INSERT INTO ${SNAPSHOT_LOG} VALUES ($1, $2, $3, $4, $5)`);
+  bindAll(statement, [namespace, table, at.getTime(), snapshot.operation, snapshot.backfill]);
+  await statement.run();
+}
 
 /** How many records one statement of a backfill names. */
 const CHUNK = 500;
@@ -292,9 +321,48 @@ export class BasinStore {
     await this.#write(async (connection) => {
       for (const statement of createTableSql(target.namespace, target.table, target.fields, stable !== undefined))
         await connection.run(statement);
-      await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
+      await connection.run("BEGIN TRANSACTION");
+      try {
+        await connection.run(`INSERT INTO ${into} (${columns}) VALUES ${rows.join(", ")}`);
+        await logSnapshot(connection, target.namespace, target.table, ingestedAt, {
+          operation: "append",
+          backfill: false,
+        });
+        await connection.run("COMMIT");
+      } catch (error) {
+        await connection.run("ROLLBACK");
+        throw error;
+      }
     });
     return { appended: rows.length, dropped };
+  }
+
+  /** Log a commit another writer made to a table: a backfill, a window's replacement, a delete, or compaction. */
+  async recordSnapshot(namespace: string, table: string, at: Date, snapshot: StoredSnapshot): Promise<void> {
+    await this.#write((connection) => logSnapshot(connection, namespace, table, at, snapshot));
+  }
+
+  /**
+   * A table's snapshots, oldest first, as its Iceberg metadata would list them: an id, the commit's time and its
+   * summary. `undefined` when the table is not there.
+   */
+  async snapshots(namespace: string, table: string): Promise<IcebergSnapshot[] | undefined> {
+    if (!(await this.hasTable(namespace, table))) return undefined;
+    return this.#with(async (connection) => {
+      const logged = await connection.runAndReadAll(
+        "SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = '_basin' AND table_name = 'snapshots'",
+      );
+      if (Number(logged.getRowObjects()[0]?.n ?? 0) === 0) return [];
+      const reader = await connection.runAndReadAll(
+        `SELECT timestamp_ms, operation, backfill FROM ${SNAPSHOT_LOG} WHERE namespace = $1 AND table_name = $2 ORDER BY rowid`,
+        [namespace, table],
+      );
+      return reader.getRowObjects().map((row, index) => ({
+        "snapshot-id": index + 1,
+        "timestamp-ms": Number(row.timestamp_ms),
+        summary: { operation: String(row.operation), ...(row.backfill === true ? { [BACKFILL_SUMMARY]: "true" } : {}) },
+      }));
+    });
   }
 
   /**
