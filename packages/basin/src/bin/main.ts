@@ -23,7 +23,7 @@ export interface BinIo {
   readonly load?: (path: string) => Promise<Record<string, unknown>>;
 }
 
-export const USAGE = `Usage: basin sync --tables <module> --versions <file> --bucket <bucket> --prefix <prefix> [--keep-superseded] [--json]
+const SYNC_USAGE = `Usage: basin sync --tables <module> --versions <file> --bucket <bucket> --prefix <prefix> [--repair <table>]... [--keep-superseded] [--json]
 
 Creates what is missing for every table the module exports, mints a version on a schema change, and writes the version manifest.
 
@@ -31,12 +31,18 @@ Creates what is missing for every table the module exports, mints a version on a
   --versions         The manifest file. Read if it exists, written after.
   --bucket           The bucket holding Basin Catalog.
   --prefix           Starts every stream, sink and pipeline name, such as shop_prod.
+  --repair <table>   Delete and recreate the newest version's pipeline and sink, with the current sink token. Repeat it
+                     for more tables. Refused once the version's table exists, unless a repair cut short built it:
+                     then it records the sink and pipeline that repair made.
   --keep-superseded  Keep a superseded version's stream, sink and pipeline. Sync again once writers have moved.
                      A stable-stream table's stream is never retired; this keeps the old pipeline and sink.
   --json             One JSON line on stdout.
 
 Environment: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN (Pipelines Write and Send, Workers R2 Data Catalog Write, Workers R2 SQL Read, Workers R2 Storage Read), and BASIN_CATALOG_TOKEN for the sinks when it differs.
 A sink keeps its token for life: give it an API token that never expires, never an OAuth login.`;
+
+/** Every command's usage, which `basin --help` prints. */
+export const USAGE = SYNC_USAGE;
 
 const VERBS: Record<SyncAction["action"], string> = {
   "create-stream": "Created stream",
@@ -53,6 +59,9 @@ const VERBS: Record<SyncAction["action"], string> = {
   "maintenance-waits-for-table": "Maintenance waits for the first rows of",
   "send-marker": "Sent a marker row to create",
   cutover: "Cut over to",
+  "delete-pipeline": "Deleted pipeline",
+  "delete-sink": "Deleted sink",
+  "repair-version": "Repaired version",
 };
 
 function isTable(value: unknown): value is Table {
@@ -65,18 +74,37 @@ async function readManifest(path: string) {
   return parseManifest(JSON.parse(await readFile(path, "utf8")) as unknown);
 }
 
-/** Run `basin <args>`, returning the exit code. */
+/** Each `basin` command, run with the arguments after its name. */
+const COMMANDS: Readonly<Record<string, (args: readonly string[], io: BinIo) => Promise<number>>> = {
+  sync: runSync,
+};
+
+/** Run `basin <command> <args>`, returning the exit code. */
 export async function main(args: readonly string[], io: BinIo): Promise<number> {
+  const [name, ...rest] = args;
+  const command = name === undefined ? undefined : COMMANDS[name];
+  if (command === undefined) {
+    if (args.includes("--help")) {
+      io.out(USAGE);
+      return 0;
+    }
+    io.err(USAGE);
+    return 2;
+  }
+  return command(rest, io);
+}
+
+async function runSync(args: readonly string[], io: BinIo): Promise<number> {
   let parsed: ReturnType<typeof parse>;
   const parse = () =>
     parseArgs({
       args: [...args],
-      allowPositionals: true,
       options: {
         tables: { type: "string" },
         versions: { type: "string" },
         bucket: { type: "string" },
         prefix: { type: "string" },
+        repair: { type: "string", multiple: true },
         "keep-superseded": { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean" },
@@ -85,17 +113,13 @@ export async function main(args: readonly string[], io: BinIo): Promise<number> 
   try {
     parsed = parse();
   } catch (error) {
-    io.err(`${(error as Error).message}\n\n${USAGE}`);
+    io.err(`${(error as Error).message}\n\n${SYNC_USAGE}`);
     return 2;
   }
-  const { values, positionals } = parsed;
+  const { values } = parsed;
   if (values.help === true) {
-    io.out(USAGE);
+    io.out(SYNC_USAGE);
     return 0;
-  }
-  if (positionals[0] !== "sync" || positionals.length !== 1) {
-    io.err(USAGE);
-    return 2;
   }
   const missing = (["tables", "versions", "bucket", "prefix"] as const).filter((name) => values[name] === undefined);
   const account = io.env.CLOUDFLARE_ACCOUNT_ID;
@@ -106,7 +130,7 @@ export async function main(args: readonly string[], io: BinIo): Promise<number> 
       ...(account === undefined ? ["CLOUDFLARE_ACCOUNT_ID"] : []),
       ...(token === undefined ? ["CLOUDFLARE_API_TOKEN"] : []),
     ];
-    io.err(`Missing ${named.join(", ")}.\n\n${USAGE}`);
+    io.err(`Missing ${named.join(", ")}.\n\n${SYNC_USAGE}`);
     return 2;
   }
 
@@ -130,6 +154,7 @@ export async function main(args: readonly string[], io: BinIo): Promise<number> 
       ...(catalogToken === undefined ? {} : { catalogToken }),
       prefix: values.prefix as string,
       retire: values["keep-superseded"] !== true,
+      ...(values.repair === undefined ? {} : { repair: values.repair }),
     });
     const temporary = `${versionsPath}.tmp`;
     await writeFile(temporary, `${JSON.stringify(result.versions, null, 2)}\n`);

@@ -100,6 +100,55 @@ describe("basin sync", () => {
     expect(account.writes()).toEqual([]);
   });
 
+  it("passes each --repair name through to sync, and prints what the repair did", async () => {
+    const { out, io } = await harness();
+    await main(ARGS, io);
+    const seen: (readonly string[] | undefined)[] = [];
+    out.length = 0;
+    const repairing = {
+      ...io,
+      sync: (options: Parameters<typeof sync>[0]) => {
+        seen.push(options.repair);
+        return io.sync({ ...options, repair: options.repair?.filter((name) => name === "gameEvents") });
+      },
+    };
+    expect(await main([...ARGS, "--repair", "gameEvents", "--repair", "sessions"], repairing)).toBe(0);
+    expect(seen).toEqual([["gameEvents", "sessions"]]);
+    expect(out).toContainEqual(
+      expect.stringMatching(/^Deleted pipeline shop_prod_analytics_game_events__[0-9a-f]{8}_pipeline\.$/),
+    );
+    expect(out).toContainEqual(expect.stringMatching(/^Repaired version game_events__[0-9a-f]{8}\.$/));
+  });
+
+  it("passes no repair when the flag is absent", async () => {
+    const { io } = await harness();
+    const seen: unknown[] = [];
+    await main(ARGS, {
+      ...io,
+      sync: (options: Parameters<typeof sync>[0]) => {
+        seen.push(options.repair);
+        return io.sync(options);
+      },
+    });
+    expect(seen).toEqual([undefined]);
+  });
+
+  it("lists --repair in --help", async () => {
+    const { out, io } = await harness();
+    expect(await main(["--help"], io)).toBe(0);
+    expect(out[0]).toMatch(/--repair <table>/);
+    out.length = 0;
+    expect(await main(["sync", "--help"], io)).toBe(0);
+    expect(out[0]).toMatch(/--repair <table>/);
+  });
+
+  it("refuses an unknown command, and a second positional", async () => {
+    const { err, io } = await harness();
+    expect(await main(["nope"], io)).toBe(2);
+    expect(await main([...ARGS, "extra"], io)).toBe(2);
+    expect(err).toHaveLength(2);
+  });
+
   it("refuses a manifest file that does not validate", async () => {
     const { dir, err, io } = await harness();
     await writeFile(join(dir, "basin.versions.json"), JSON.stringify({ format: 9 }));
