@@ -5,8 +5,12 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import type { CatalogClientOptions } from "../catalog/client";
+import { BasinError } from "../error";
 import { sync } from "../sync/sync";
-import { gameEvents } from "../testing/exampleTables";
+import { DAY, defineTable, HOUR, MINUTE } from "../table/define";
+import { gameEvents, version } from "../testing/exampleTables";
 import { fakeAccount } from "../testing/fakeAccount";
 import { ACCOUNT, BUCKET } from "../testing/probe";
 import { parseManifest } from "../versions/manifest";
@@ -154,5 +158,181 @@ describe("basin sync", () => {
     await writeFile(join(dir, "basin.versions.json"), JSON.stringify({ format: 9 }));
     expect(await main(ARGS, io)).toBe(1);
     expect(err[0]).toContain("The version manifest is not valid");
+  });
+});
+
+describe("basin health", () => {
+  const NOW = new Date("2026-12-02T12:00:00.000Z");
+  const orders = defineTable({
+    name: "orders",
+    namespace: "shop",
+    schema: z.object({ id: z.string().describe("The order."), at: z.date().describe("When.") }).describe("An order."),
+    timeField: "at",
+    staleAfter: "2h",
+  });
+  const audits = defineTable({
+    name: "audits",
+    namespace: "shop",
+    schema: z.object({ id: z.string().describe("The audit."), at: z.date().describe("When.") }).describe("An audit."),
+    timeField: "at",
+  });
+  const versions = {
+    format: 1,
+    tables: {
+      orders: { namespace: "shop", versions: [version("orders__00000001", orders.fields)] },
+      audits: { namespace: "shop", versions: [version("audits__00000001", audits.fields)] },
+    },
+  };
+  const append = (msAgo: number) => [
+    { "snapshot-id": 1, "timestamp-ms": NOW.getTime() - msAgo, summary: { operation: "append" } },
+  ];
+
+  async function healthHarness(tables: Record<string, ReturnType<typeof append> | undefined>) {
+    const { dir, out, err, io } = await harness();
+    await writeFile(join(dir, "basin.versions.json"), JSON.stringify(versions));
+    const readers: CatalogClientOptions[] = [];
+    const healthIo = {
+      ...io,
+      load: async () => ({ orders, audits }),
+      now: () => NOW,
+      snapshots: (options: CatalogClientOptions) => {
+        readers.push(options);
+        return { snapshots: async (_namespace: string, table: string) => tables[table] };
+      },
+    };
+    return { dir, out, err, io: healthIo, readers };
+  }
+
+  const HEALTH = ["health", "--tables", "./tables.ts", "--versions", "basin.versions.json", "--bucket", BUCKET];
+
+  it("prints every table with its last sink commit and age, and exits 0 when none is stale", async () => {
+    const { out, io, readers } = await healthHarness({ orders__00000001: append(HOUR), audits__00000001: undefined });
+    expect(await main(HEALTH, io)).toBe(0);
+    expect(out).toEqual([
+      "Table   Last sink commit          Age  Stale after  State",
+      "orders  2026-12-02T11:00:00.000Z  1h   2h           fresh",
+      "audits  -                         -    -            no table yet",
+      "Nothing stale.",
+    ]);
+    expect(readers).toEqual([{ accountId: ACCOUNT, bucket: BUCKET, token: "edit-token" }]);
+  });
+
+  it("exits 1 and names each stale table when one with a staleAfter is past it", async () => {
+    const { out, io } = await healthHarness({ orders__00000001: append(3 * HOUR), audits__00000001: append(30 * DAY) });
+    expect(await main(HEALTH, io)).toBe(1);
+    expect(out.slice(1)).toEqual([
+      "orders  2026-12-02T09:00:00.000Z  3h   2h           stale",
+      "audits  2026-11-02T12:00:00.000Z  30d  -            fresh",
+      "Stale: orders.",
+    ]);
+  });
+
+  it("says when a table has had no sink commit yet", async () => {
+    const { out, io } = await healthHarness({ orders__00000001: [], audits__00000001: append(MINUTE) });
+    expect(await main(HEALTH, io)).toBe(0);
+    expect(out[1]).toBe("orders  -                         -    2h           no sink commit yet");
+  });
+
+  it("bounds a table whose sink appends were expired by its oldest snapshot, and flags it past staleAfter", async () => {
+    const replace = (msAgo: number) => [
+      { "snapshot-id": 2, "timestamp-ms": NOW.getTime() - msAgo, summary: { operation: "replace" } },
+    ];
+    const { out, io } = await healthHarness({ orders__00000001: replace(DAY), audits__00000001: replace(HOUR) });
+    expect(await main(HEALTH, io)).toBe(1);
+    expect(out).toEqual([
+      "Table   Last sink commit                 Age  Stale after  State",
+      "orders  before 2026-12-01T12:00:00.000Z  1d+  2h           stale",
+      "audits  before 2026-12-02T11:00:00.000Z  1h+  -            no sink commit left",
+      "Stale: orders.",
+    ]);
+  });
+
+  it("prints ok: false with the error's kind and message under --json when a read fails, and exits 1", async () => {
+    const { out, io } = await healthHarness({});
+    const forbidden = new BasinError("auth", "Load shop.orders__00000001 was refused: 403.");
+    const failing = {
+      ...io,
+      snapshots: () => ({
+        snapshots: async () => {
+          throw forbidden;
+        },
+      }),
+    };
+    expect(await main([...HEALTH, "--json"], failing)).toBe(1);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0] as string)).toEqual({
+      ok: false,
+      error: { kind: "auth", message: forbidden.message },
+    });
+  });
+
+  it("prints a failed read's message on stderr without --json, and exits 1", async () => {
+    const { out, err, io } = await healthHarness({});
+    const failing = {
+      ...io,
+      snapshots: () => ({
+        snapshots: async () => {
+          throw new BasinError("auth", "Load shop.orders__00000001 was refused: 403.");
+        },
+      }),
+    };
+    expect(await main(HEALTH, failing)).toBe(1);
+    expect(err[0]).toBe("Load shop.orders__00000001 was refused: 403.");
+    expect(out).toEqual([]);
+  });
+
+  it("prints one JSON line with --json, and exits as the text run does", async () => {
+    const { out, io } = await healthHarness({ orders__00000001: append(3 * HOUR), audits__00000001: undefined });
+    expect(await main([...HEALTH, "--json"], io)).toBe(1);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0] as string)).toEqual({
+      ok: true,
+      stale: ["orders"],
+      tables: [
+        {
+          name: "orders",
+          namespace: "shop",
+          tableName: "orders__00000001",
+          state: "stale",
+          lastAppendAt: "2026-12-02T09:00:00.000Z",
+          ageMs: 3 * HOUR,
+          staleAfterMs: 2 * HOUR,
+          stale: true,
+        },
+        { name: "audits", namespace: "shop", tableName: "audits__00000001", state: "no-table", stale: false },
+      ],
+    });
+  });
+
+  it("reads with BASIN_CATALOG_TOKEN when it is set", async () => {
+    const { io, readers } = await healthHarness({});
+    await main(HEALTH, { ...io, env: { ...env, BASIN_CATALOG_TOKEN: "catalog-token" } });
+    expect(readers[0]?.token).toBe("catalog-token");
+  });
+
+  it("names what is missing and exits 2", async () => {
+    const { err, io } = await healthHarness({});
+    expect(await main(["health", "--tables", "x.ts"], { ...io, env: {} })).toBe(2);
+    expect(err[0]).toMatch(/^Missing --versions, --bucket, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN\./);
+  });
+
+  it("refuses a manifest file that is not there, since sync writes it", async () => {
+    const { err, io } = await healthHarness({});
+    expect(await main([...HEALTH.slice(0, 4), "missing.json", ...HEALTH.slice(5)], io)).toBe(1);
+    expect(err[0]).toBe("missing.json does not exist. Run basin sync first: it writes the manifest.");
+  });
+
+  it("is listed in --help, and answers its own", async () => {
+    const { out, io } = await healthHarness({});
+    expect(await main(["--help"], io)).toBe(0);
+    expect(out[0]).toMatch(/^Usage: basin health /m);
+    expect(out[0]).toMatch(/^Usage: basin sync /m);
+    out.length = 0;
+    expect(await main(["health", "--help"], io)).toBe(0);
+    expect(out[0]).toMatch(/^Usage: basin health /);
+    expect(out[0]).toMatch(/Exits 1 when a table with a staleAfter is stale/);
+    expect(out[0]).toMatch(/Exits 0 when nothing is stale/);
+    expect(out[0]).toMatch(/cannot be read: --json then prints ok: false/);
+    expect(out[0]).toMatch(/Exits 2 on a missing or unknown flag, or a missing environment variable/);
   });
 });

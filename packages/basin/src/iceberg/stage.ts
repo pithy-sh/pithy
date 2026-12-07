@@ -56,6 +56,8 @@ export interface SnapshotChange {
   readonly writes: readonly FileWrite[];
   readonly operation: "append" | "delete" | "overwrite";
   readonly timestampMs: number;
+  /** More summary properties for the snapshot, beside the operation and its counts. */
+  readonly summary?: Readonly<Record<string, string>>;
 }
 
 /** The table's current schema, or `invalid_response` when its metadata names one it does not hold. */
@@ -304,6 +306,7 @@ export async function stageSnapshot(scan: ScannedTable, change: SnapshotChange):
       "added-records": String(addedRecords),
       "deleted-records": String(removedRecords),
       "changed-partition-count": String(partitions.size),
+      ...change.summary,
     },
     writtenFiles,
     priorManifests: scan.priorManifests,

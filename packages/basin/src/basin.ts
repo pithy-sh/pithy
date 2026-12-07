@@ -17,6 +17,7 @@ import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSynta
 import type { z } from "zod";
 import { type BackfillOptions, type BackfillResult, runBackfill } from "./backfill/backfill";
 import { BasinError } from "./error";
+import { type SnapshotReader, type TableHealth, tableHealth } from "./health/health";
 import {
   type Materialization,
   type MaterializeOptions,
@@ -77,7 +78,10 @@ export interface BasinOptions<T extends readonly Table[]> {
    * that declares none refuses every cross-tenant read.
    */
   readonly systemJobs?: SystemJobsOptions;
-  /** The clock `insert()` judges lateness by, `backfill()` refuses a recent row by, and `materialize()` times a run on. */
+  /**
+   * The clock `insert()` judges lateness by, `backfill()` refuses a recent row by, `materialize()` times a run on, and
+   * `health()` measures each table's age on.
+   */
   readonly now?: () => Date;
   /**
    * Where `materialize()` writes a derived table and `backfill()` writes history: `createCatalogWriter()`
@@ -85,6 +89,11 @@ export interface BasinOptions<T extends readonly Table[]> {
    * and inserts, and loads no Iceberg writer.
    */
   readonly writer?: TableWriter;
+  /**
+   * Where `health()` reads each table's snapshots: `createSnapshotReader()` from `src/health/catalog` on Basin, or
+   * `emulator.snapshots` locally.
+   */
+  readonly snapshots?: SnapshotReader;
 }
 
 /** A query's rows, with what it cost. */
@@ -129,6 +138,14 @@ export interface Basin<T extends readonly Table[]> {
     rows: readonly InputOf<T, N>[],
     options?: BackfillOptions,
   ): Promise<BackfillResult>;
+  /**
+   * Report, for every table a sink writes, when its sink last committed and how long ago, from the snapshots of the
+   * newest version's table. Compaction's `replace` and a backfill's commits do not count. A table older than its
+   * `staleAfter` is stale; one without a `staleAfter` never is. When snapshot expiration has removed every sink append,
+   * the oldest snapshot left bounds the last one, and a table past `staleAfter` by that bound is stale too. A table with
+   * no table yet, or no snapshot yet, says so in place of an age. A derived table has no sink and is left out.
+   */
+  health(): Promise<TableHealth[]>;
 }
 
 /**
@@ -284,6 +301,20 @@ export function createBasin<const T extends readonly Table[]>(options: BasinOpti
         rows,
         backfillOptions,
       );
+    },
+    async health() {
+      if (options.snapshots === undefined) {
+        throw new BasinError(
+          "refused",
+          "health() reads each table's snapshots, and no snapshot reader was given. Pass createBasin({ snapshots: createSnapshotReader(…) }), or emulator.snapshots locally.",
+        );
+      }
+      return tableHealth({
+        tables: options.tables,
+        versions: options.versions,
+        snapshots: options.snapshots,
+        ...(options.now === undefined ? {} : { now: options.now }),
+      });
     },
     async materialize(definition, materializeOptions) {
       const missing = [...definition.tables, materializeOptions.into].find((table) => byName.get(table.name) !== table);

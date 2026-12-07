@@ -6,6 +6,7 @@ import { z } from "zod";
 import { BasinError } from "../error";
 import { parseWritableTable, type WritableTable } from "../iceberg/metadata";
 import type { IcebergTableSpec } from "../iceberg/schema";
+import { IcebergSnapshot } from "../iceberg/snapshot";
 import { CLOUDFLARE_API } from "../pipelines/client";
 import { callCloudflare, callIceberg, type RestOptions } from "../rest/http";
 
@@ -64,6 +65,14 @@ const PartitionField = z.looseObject({
   name: z.string(),
 });
 
+/**
+ * A snapshot as a plain `JSON.parse` decodes it. A snapshot id is a random 64-bit long, which arrives as an unsafe
+ * number here, so its id is not held to `.int()`. A caller that needs the exact id loads with `loadWritableTable`.
+ */
+const LoadedSnapshot = IcebergSnapshot.extend({
+  "snapshot-id": z.number().describe("The snapshot's id, inexact past 2^53."),
+});
+
 /** The parts of an Iceberg table's metadata this package reads. */
 export const TableMetadata = z
   .looseObject({
@@ -85,6 +94,7 @@ export const TableMetadata = z
         }),
       )
       .describe("Every schema the table has had."),
+    snapshots: z.array(LoadedSnapshot).optional().describe("Every snapshot the table still has."),
   })
   .describe("An Iceberg table's metadata.");
 export type TableMetadata = z.infer<typeof TableMetadata>;

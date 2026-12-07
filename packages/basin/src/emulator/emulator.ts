@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { Kysely } from "kysely";
 import type { RowDeleter } from "../delete/deletes";
 import { BasinError } from "../error";
+import type { SnapshotReader } from "../health/health";
 import type { TableWriter } from "../materialize/materialize";
 import type { Table } from "../table/define";
 import { EMPTY_MANIFEST, parseManifest, type VersionManifest } from "../versions/manifest";
@@ -86,6 +87,12 @@ export interface BasinEmulator {
    * each row's `__ingest_ts` as its own time, then clears those days' written keys from each older version in one more.
    */
   readonly writer: TableWriter;
+  /**
+   * Each table's snapshots, as `createSnapshotReader` reads them on Basin: pass it to `createBasin({ snapshots })`.
+   * Every landing of rows is an `append`, and every commit the writer or the deleter makes is logged beside it, a
+   * backfill's marked as one.
+   */
+  readonly snapshots: SnapshotReader;
   /** A Kysely instance over the same tables, compiled by `kysely-duckdb`, with `kysely-basin`'s guards. */
   kysely<DB>(options?: LocalDbOptions): Kysely<DB>;
   /** Stop listening and close the files. An ephemeral directory is removed. */
@@ -226,18 +233,27 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
     deleter: {
       async deleteRows(namespace, table, filter) {
         const deletedRows = await store.deleteRows(namespace, table, filter);
+        if (deletedRows > 0)
+          await store.recordSnapshot(namespace, table, now(), { operation: "delete", backfill: false });
         return { deletedRows, deletedFiles: 0, rewrittenFiles: 0, attempts: deletedRows > 0 ? 1 : 0 };
       },
     },
     writer: {
       async replaceWindow(namespace, table, scope, records) {
-        const { replaced, written } = await store.replaceWindow(versionTable(namespace, table), scope, records, now());
+        const at = now();
+        const { replaced, written } = await store.replaceWindow(versionTable(namespace, table), scope, records, at);
+        if (replaced + written > 0)
+          await store.recordSnapshot(namespace, table, at, { operation: "overwrite", backfill: false });
         return { replacedRows: replaced, writtenRows: written, attempts: replaced + written > 0 ? 1 : 0 };
       },
       async backfillDay(namespace, table, scope, records) {
         const target = versionTable(namespace, table);
         if (options.backfillMakesTables === true) await store.createTable(target);
         const { replaced, written, days } = await store.backfillDay(target, scope, records);
+        if (replaced + written > 0) {
+          const operation = replaced > 0 ? "overwrite" : "append";
+          await store.recordSnapshot(namespace, table, now(), { operation, backfill: true });
+        }
         return {
           replacedRows: replaced,
           writtenRows: written,
@@ -252,6 +268,8 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
         const { cleared, outranked, days } = await store.clearDay(versionTable(namespace, table), scope, records, {
           dryRun,
         });
+        if (!dryRun && cleared > 0)
+          await store.recordSnapshot(namespace, table, now(), { operation: "delete", backfill: true });
         return {
           clearedRows: cleared,
           outranked,
@@ -259,6 +277,9 @@ export async function startBasinEmulator(options: EmulatorOptions = {}): Promise
           ...(days === undefined ? {} : { days: days.map((day) => ({ day: day.day, clearedRows: day.cleared })) }),
         };
       },
+    },
+    snapshots: {
+      snapshots: (namespace, table) => store.snapshots(namespace, table),
     },
     kysely(localOptions) {
       return createLocalDb(store, localOptions);
