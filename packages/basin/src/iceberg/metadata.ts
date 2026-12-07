@@ -4,9 +4,7 @@
 import type { buildSnapshotUpdate } from "icebird/src/write/snapshot.js";
 import { z } from "zod";
 import { validate } from "../rest/http";
-
-/** An Iceberg `long`: a number, or a bigint once it passes 2^53 and was decoded losslessly. */
-const Long = z.union([z.number().int(), z.bigint()]);
+import { IcebergSnapshot, Long } from "./snapshot";
 
 /** One column of an Iceberg schema. */
 const IcebergField = z
@@ -58,17 +56,7 @@ export const IcebergTableMetadata = z
       .describe("Every partition spec the table has had."),
     "current-snapshot-id": Long.nullable().optional().describe("The snapshot `main` points at, absent before any."),
     "last-sequence-number": Long.optional().describe("The sequence number of the newest snapshot."),
-    snapshots: z
-      .array(
-        z
-          .looseObject({
-            "snapshot-id": Long.describe("The snapshot's id."),
-            "manifest-list": z.string().optional().describe("The Avro file listing the snapshot's manifests."),
-          })
-          .describe("One snapshot."),
-      )
-      .optional()
-      .describe("Every snapshot the table still has."),
+    snapshots: z.array(IcebergSnapshot).optional().describe("Every snapshot the table still has."),
     refs: z
       .record(
         z.string(),

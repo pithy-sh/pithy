@@ -962,6 +962,44 @@ describe("createBasin backfill", () => {
   });
 });
 
+describe("createBasin health", () => {
+  const now = new Date("2026-12-02T12:00:00.000Z");
+
+  it("reports each sink-fed table from the snapshots of the version its sink writes, on the Basin's clock", async () => {
+    const read: string[] = [];
+    const basin = createBasin({
+      tables: [conversions, pageViews],
+      versions: manifest,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "t" },
+      now: () => now,
+      snapshots: {
+        async snapshots(namespace, table) {
+          read.push(`${namespace}.${table}`);
+          if (table !== "conversions__c0de0002") return undefined;
+          return [{ "snapshot-id": 1, "timestamp-ms": now.getTime() - 90_000, summary: { operation: "append" } }];
+        },
+      },
+    });
+    const report = await basin.health();
+    expect(read).toEqual(["analytics.conversions__c0de0002", "analytics.page_views__11111111"]);
+    expect(report.map(({ name, state, ageMs }) => ({ name, state, ageMs }))).toEqual([
+      { name: "conversions", state: "fresh", ageMs: 90_000 },
+      { name: "pageViews", state: "no-table", ageMs: undefined },
+    ]);
+  });
+
+  it("refuses a run with no snapshot reader", async () => {
+    const basin = createBasin({
+      tables: [conversions],
+      versions: manifest,
+      sql: { accountId: ACCOUNT, bucket: BUCKET, token: "t" },
+    });
+    await expect(basin.health()).rejects.toThrow(
+      "health() reads each table's snapshots, and no snapshot reader was given. Pass createBasin({ snapshots: createSnapshotReader(…) }), or emulator.snapshots locally.",
+    );
+  });
+});
+
 describe("a table with no rows yet", () => {
   const when = new Date("2026-11-01T10:00:00.000Z");
   /** Both tables synced, and only page views' table created, as a sink creates one with its first rows. */

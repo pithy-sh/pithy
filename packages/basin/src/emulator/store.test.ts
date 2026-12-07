@@ -465,3 +465,39 @@ describe("BasinStore.clearDay", () => {
     await expect(store.clearDay(target, day(undefined), [])).rejects.toThrow(/by key/);
   });
 });
+
+describe("BasinStore snapshots", () => {
+  it("has none for a table that is not there, and none for a table made empty", async () => {
+    expect(await store.snapshots("analytics", target.table)).toBeUndefined();
+    await store.createTable(target);
+    expect(await store.snapshots("analytics", target.table)).toEqual([]);
+  });
+
+  it("records an append for each landing that keeps a row, at its ingest time, and none when every row drops", async () => {
+    await store.append(target, [{ page: "/a", views: 1, occurred_at: at.toISOString() }], at);
+    await store.append(target, [{ page: 7 }], new Date(at.getTime() + 60_000));
+    const later = new Date(at.getTime() + 120_000);
+    await store.append(target, [{ page: "/b", views: 2, occurred_at: at.toISOString() }], later);
+    expect(await store.snapshots("analytics", target.table)).toEqual([
+      { "snapshot-id": 1, "timestamp-ms": at.getTime(), summary: { operation: "append" } },
+      { "snapshot-id": 2, "timestamp-ms": later.getTime(), summary: { operation: "append" } },
+    ]);
+  });
+
+  it("records a commit another writer made, with a backfill's marker when it is one", async () => {
+    await store.createTable(target);
+    await store.recordSnapshot("analytics", target.table, at, { operation: "overwrite", backfill: true });
+    await store.recordSnapshot("analytics", target.table, at, { operation: "replace", backfill: false });
+    expect(await store.snapshots("analytics", target.table)).toEqual([
+      { "snapshot-id": 1, "timestamp-ms": at.getTime(), summary: { operation: "overwrite", "basin.backfill": "true" } },
+      { "snapshot-id": 2, "timestamp-ms": at.getTime(), summary: { operation: "replace" } },
+    ]);
+  });
+
+  it("keeps them across a reopen, beside the rows", async () => {
+    await store.append(target, [{ page: "/a", views: 1, occurred_at: at.toISOString() }], at);
+    store.close();
+    store = await BasinStore.open(join(dir, "local.duckdb"));
+    expect(await store.snapshots("analytics", target.table)).toHaveLength(1);
+  });
+});

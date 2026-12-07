@@ -272,6 +272,50 @@ describe("defineTable", () => {
     }
   });
 
+  it("takes staleAfter as a duration, held in ms, and none by default", () => {
+    const table = (staleAfter?: string) =>
+      defineTable({
+        name: "pageViews",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        ...(staleAfter === undefined ? {} : { staleAfter }),
+      });
+    expect(table("2h").staleAfter).toBe(2 * HOUR);
+    expect(table("30m").staleAfter).toBe(30 * MINUTE);
+    expect(table().staleAfter).toBeUndefined();
+  });
+
+  it("refuses a malformed staleAfter at definition time", () => {
+    for (const staleAfter of ["2", "0h", "1.5h", "2 hours", "1w", ""]) {
+      const define = () =>
+        defineTable({
+          name: "pageViews",
+          namespace: "analytics",
+          schema: PageView,
+          timeField: "occurredAt",
+          staleAfter,
+        });
+      expect(define).toThrow(BasinError);
+      expect(define).toThrow(
+        `pageViews: staleAfter is "${staleAfter}". Basin takes a whole number above 0 and d, h, m or s, such as "2h".`,
+      );
+    }
+  });
+
+  it("refuses staleAfter on a derived table, which has no sink", () => {
+    expect(() =>
+      defineTable({
+        name: "rollup",
+        namespace: "analytics",
+        schema: PageView,
+        timeField: "occurredAt",
+        derived: true,
+        staleAfter: "1d",
+      }),
+    ).toThrow("rollup: a derived table has no sink, so it takes no staleAfter.");
+  });
+
   it("refuses a namespace or a name Basin cannot carry", () => {
     expect(() =>
       defineTable({ name: "pageViews", namespace: "Analytics", schema: PageView, timeField: "occurredAt" }),

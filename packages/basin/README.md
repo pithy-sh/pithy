@@ -59,7 +59,7 @@ Set `BASIN_CATALOG_TOKEN` as well when the sinks should write the catalog with a
 
 The token is an API token, made in the Cloudflare dashboard. Wrangler's OAuth login carries no Basin SQL scope, so a query run on it is refused, the read-back of a schema change's marker row among them. Every query needs an API token with Workers R2 SQL Read and Workers R2 Storage Read, `BASIN_SQL_TOKEN` in the Worker below included.
 
-**The sink token is permanent.** A sink keeps the token it was created with for life, and Cloudflare never lets it change. A token that expires or is revoked stops the sink committing, with no error anywhere: the table just stops growing. So the sink token, `BASIN_CATALOG_TOKEN` or else `CLOUDFLARE_API_TOKEN`, must be an API token that never expires. Never a short-lived one, and never an OAuth login such as `wrangler login`. Before it creates a sink, `sync()` asks Cloudflare whether the token is active, through `GET /accounts/{account_id}/tokens/verify` and then `GET /user/tokens/verify`, and refuses one that neither reports active or that carries an expiry date. A sync that creates no sink does not ask. A sync given its own `pipelines` client skips the check, since that client may hand each sink a token of its own; `verifySinkToken: true` turns it back on, and `false` turns it off. `verifySinkToken()` in `src/sync/sinkToken` is the same check on its own. A sink already created with the wrong token can be [repaired](#repairing-a-sink) while its table does not exist yet.
+**The sink token is permanent.** A sink keeps the token it was created with for life, and Cloudflare never lets it change. A token that expires or is revoked stops the sink committing, with no error anywhere: the table just stops growing. So the sink token, `BASIN_CATALOG_TOKEN` or else `CLOUDFLARE_API_TOKEN`, must be an API token that never expires. Never a short-lived one, and never an OAuth login such as `wrangler login`. Before it creates a sink, `sync()` asks Cloudflare whether the token is active, through `GET /accounts/{account_id}/tokens/verify` and then `GET /user/tokens/verify`, and refuses one that neither reports active or that carries an expiry date. A sync that creates no sink does not ask. A sync given its own `pipelines` client skips the check, since that client may hand each sink a token of its own; `verifySinkToken: true` turns it back on, and `false` turns it off. `verifySinkToken()` in `src/sync/sinkToken` is the same check on its own. A sink already created with the wrong token can be [repaired](#repairing-a-sink) while its table does not exist yet. [`basin health`](#watching-a-sink) shows a table whose sink has gone quiet.
 
 A table that sets `maintenance.compaction`, or `maintenance.snapshotExpiration` other than `false`, needs the catalog set up for it first, and `sync()` does not do that. Compaction and snapshot expiration both run with the catalog's maintenance credential: without one stored, neither ever runs, even while the catalog and the table both report it enabled. Store it with `storeCredential()` on the catalog client (`POST /accounts/{account}/r2-catalog/{bucket}/credential`). It has a sink token's lifetime rule: the catalog keeps the token it stores, so it must be an API token that does not expire. A table's snapshot expiration also needs it on for the whole catalog: turn it on with `setCatalogMaintenance()` (`POST /accounts/{account}/r2-catalog/{bucket}/maintenance-configs`). Before it creates anything, `sync()` reads the catalog once and refuses when either is missing, naming each table and both calls. A sync with no table setting either reads nothing for it. `@pithy-sh/lakehouse`'s `pithy lakehouse sync` stores the credential and turns catalog maintenance on itself.
 
@@ -224,6 +224,51 @@ It refuses, with a `refused` `BasinError`, and before it deletes anything for an
 - any table in `tables`, repaired or not, that moved namespace.
 
 Then it runs [the sink token check](#a-worker-that-defines-syncs-writes-and-queries-a-table) before it deletes anything, so a dead token is never replaced with another one. It runs even when `sync()` is given its own `pipelines` client; only `verifySinkToken: false` skips it. Each table's pipeline and sink are deleted in its turn among `tables`, just before they are created again, so a table is without them only between the two. A refusal on a table ahead of it deletes nothing for it. A refusal on a table after it leaves its new sink and pipeline running, while no manifest is returned, and the manifest you hold still records the deleted ids. The same call meets the same refusal again, so fix the refusing table, or leave it out of `tables`, then repair again. While the version's table does not exist, a sink or pipeline it finds under the version's name is deleted and made again. Once the new sink has committed and created the table, which the marker row on a stable stream or the first live row on a fixed one brings about, nothing is deleted or made: when neither recorded id is live and a sink and a pipeline stand under the version's names, the repair records their ids and lists only `repair-version`. A sync without `repair` trusts the manifest and never finds them.
+
+### Watching a sink
+
+A sink that stops committing raises no error anywhere: its table just stops growing. `basin health` reports when each table's sink last committed, and flags a table that has gone quiet for longer than it declares it may:
+
+```sh
+CLOUDFLARE_ACCOUNT_ID=… BASIN_CATALOG_TOKEN=… \
+  basin health --tables ./tables.ts --versions ./basin.versions.json --bucket analytics
+```
+
+```
+Table        Last sink commit          Age     Stale after  State
+pageViews    2026-12-02T11:58:41.000Z  1m 19s  2h           fresh
+gameEvents   2026-12-02T08:12:09.000Z  3h 47m  2h           stale
+conversions  -                         -       -            no sink commit yet
+Stale: gameEvents.
+```
+
+It exits 1 when a table with a `staleAfter` is stale, and 0 otherwise, so a cron or CI job can alert on it. When nothing is stale, the last line reads `Nothing stale.` `--json` prints one line, `{ ok, stale, tables }`, and exits the same way. A failure to read exits 1, with `ok: false` under `--json`. A missing flag or environment variable exits 2, and a missing manifest is refused: run `basin sync` first.
+
+- **The signal is the table.** Each Iceberg snapshot carries its `timestamp-ms` and an `operation`. It reads them from the table's load through Basin Catalog, with `BASIN_CATALOG_TOKEN`, or else `CLOUDFLARE_API_TOKEN`: Workers R2 Data Catalog Read is enough, so the sink token is too. The manifest is read, never written.
+- **The table read is the one the sink writes:** the newest version's, on a stable stream or a fixed one. A derived table has no sink and is left out.
+- **Only the sink's appends count.** Compaction commits `replace` snapshots, so the newest snapshot of any kind would show a stopped sink as alive after each compaction. [A backfill](#k-backfilling-history) marks each of its commits with the summary property `basin.backfill: "true"`, and the report skips those too, along with every `overwrite` and `delete`.
+- **`staleAfter` is a duration on the table:** a whole number above 0 and `d`, `h`, `m` or `s`, such as `"2h"`. `defineTable` refuses anything else, and refuses it on a derived table. A table without one reports its age and is never stale, so a table that gets few rows is not flagged.
+- **A table with nothing to measure says so.** `no table yet` means the sink has made no table, and `no sink commit yet` means the table exists with no snapshot at all. Neither is stale.
+- **Snapshot expiration can remove every sink commit.** Basin keeps the current snapshot, so once a compaction `replace`, a delete or a backfill lands after the sink's last append, snapshot expiration (`maintenance.snapshotExpiration`) can drop every append and keep only that. The sink's last append was then no later than the oldest snapshot left, and the report shows `before` that time with its age as a lower bound, such as `1d+`. Past `staleAfter` the table is stale. Within it, or without one, it reads `no sink commit left`. On Basin, this is the usual way a table loses every sink append.
+
+A sink commits only when rows arrive, so a quiet hour with no traffic looks the same as a stopped sink. Set `staleAfter` above the longest gap your traffic leaves, and above the sink's roll interval: at the 60-second roll `sync()` sets by default, rows took 95 to 130 seconds to become queryable when measured, which is Cloudflare's timing and not a promise.
+
+`basin.health()` returns the same report per table: `name`, `namespace`, `tableName`, `state` (`fresh`, `stale`, `no-table` or `no-append`), `lastAppendAt`, `lastAppendBefore` (set when no sink append is left: the oldest snapshot's time), `ageMs` (a lower bound when only `lastAppendBefore` is known), `staleAfterMs` and `stale`. Give `createBasin` a snapshot reader, and its `now` measures each age:
+
+```ts
+import { createBasin } from "@pithy-sh/basin/src/basin";
+import { createSnapshotReader } from "@pithy-sh/basin/src/health/catalog";
+
+const basin = createBasin({
+  tables: [pageViews, gameEvents],
+  versions,
+  sql: { accountId, bucket: "analytics", token: sqlToken },
+  snapshots: createSnapshotReader({ accountId, bucket: "analytics", token: catalogToken }),
+});
+const stale = (await basin.health()).filter((table) => table.stale);
+```
+
+`tableHealth()` in `src/health/health` is the same report without a Basin. Locally, pass `snapshots: emulator.snapshots`.
 
 ## Reads
 
@@ -793,6 +838,7 @@ const day = await basin.db
 - **It replaces the day in older versions.** Reads union every version, and a day backfilled before a schema change is held by the version that was newest then. So after each commit into the newest version, a commit to each older version removes its days' rows carrying a written key, copy-on-write and staged again on a moving snapshot like the first, adding no row there. A plain read of the day then returns one copy of each key, the newest values, and an aggregate over it counts each row once. On a `latestWins` table a key an older version holds a copy of that a read keeps over the given row is not written, its copies stay, and the row counts in `rowsSuperseded`. A version lacking a key column holds no copy of a key, a version whose table the sink never made holds none, and a day no older version holds takes no commit there. Each day reports `olderRows` and, in `olderVersions`, each older version that lost rows; `olderRowsReplaced` is the total. The newest version's commit lands first, so a failure partway leaves that day counted twice, never lost, and names the older version: rerun to settle it. Each version reads only the days being committed, so no other day is touched. A row from earlier today is that day too: an older version's copy of its key that its sink landed before the cutover goes like any backfilled one, and every live row of another key stays.
 - **A dry run writes nothing.** `{ dryRun: true }` reports the rows per day, the version they would go to, and in `olderRows` and `olderVersions` the rows each older version would lose, reading those days and committing nothing. A table at one version, or an append, needs no writer for it; one with an older version does.
 - **A failure says what landed.** Commits land one at a time, so a failure partway names the days of the commit that failed and the days already committed, and a failed older-version commit or read names that version. A dry run that fails says nothing landed. On a keyed table rerun the whole batch; on an append, rerun only the days that did not land. `BasinError.retryable` is true, and the message says `retryable`, for an edge failure, a rate limit, no answer, and a table that moved under every attempt. `BasinError.mayHaveLanded` is set when a commit Basin answered with a 5xx, or did not answer at all, may have landed and no load of the table after it could say whether it did. Then the message says the day may have landed in place of `No day was committed`: on an append, read the day before you rerun it. It is false on every other failure.
+- **It marks its commits.** Each commit, into the newest version or clearing an older one, carries the snapshot summary property `basin.backfill: "true"`, so [`basin health`](#watching-a-sink) never counts it as the sink's.
 - **JSON in.** `rowFromJson(table, value)` from `src/backfill/backfill` turns the ISO timestamps of a row read from JSON, such as a line of an NDJSON export, into the `Date`s the Zod object takes.
 
 The write token needs Workers R2 Data Catalog Write and Workers R2 Storage Write, as for a [rollup](#i-a-daily-rollup-from-a-cron-trigger); the runtime's query token keeps Workers R2 Storage Read. `createBasin` never imports icebird; only `createCatalogWriter` does, and in a Worker it needs the hysnappy alias a [delete](#in-a-worker) needs.
@@ -873,9 +919,10 @@ The test is [example H](#h-the-emulator-under-vitest-workers). `sql` is `{ accou
 - `deleter` makes each deletion example D makes on Basin: pass it as `createDeletes({ deleter: emulator.deleter })`. Rows go at once.
 - `sync(tables)` creates a derived table at once, with no stream, as Basin Catalog does, and `writer` replaces a window of it in one transaction: pass it as `createBasin({ writer: emulator.writer })` and `materialize()` runs as example I runs on Basin.
 - `backfill()` through the same `writer` stores each row's `__ingest_ts` as its own time and replaces a keyed day in one transaction, keeping a latest-wins copy a read prefers, then clears that day's written keys from each older version in one more, as example K runs on Basin. Like Basin, it refuses a version whose table no row has created yet.
+- `snapshots` logs each table's commits as Basin's snapshots list them: every landing of rows, through the ingest route or a `stream()` binding, is an `append` at its ingest time, and each commit `writer` or `deleter` makes is logged beside it, a backfill's marked `basin.backfill: "true"`. Pass it as `createBasin({ snapshots: emulator.snapshots })`, and [`health()`](#watching-a-sink) reports locally as it does on Basin. It never compacts, so there is no `replace`.
 - `kysely<DB>()` is the local leg: a Kysely instance over the same DuckDB, compiled by `kysely-duckdb`, with `kysely-basin`'s guards installed, so it refuses what the Basin dialect refuses. Pass it `systemJobs` as `createBasin` takes them, and a query naming one with `.$systemJob(name)` is relaxed by the same rule. `kysely-basin`'s `inList`, `dateTrunc` and `bool` return the same rows on both legs. A query DuckDB refuses is thrown as a `BasinError` of the kind the SQL route's answer would be.
 
-It is not Iceberg. There are no data files, no snapshots and no partitions, so a delete removes rows at once and leaves nothing to expire. `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
+It is not Iceberg. There are no data files and no partitions, and its snapshots are a log of commits with nothing behind them, so a delete removes rows at once and leaves nothing to expire. `bytes_scanned` is always 0, and DuckDB's own planner answers what Basin's would. A query DuckDB runs and Basin refuses for a reason the guard does not know is caught only against the real service.
 
 ## The clients
 
@@ -886,6 +933,7 @@ Each is plain `fetch`, injectable for tests, with every response parsed by Zod. 
 - `createPipelinesClient()` (`src/pipelines/client`): streams, typed or schema-less, `basin-catalog` sinks and pipelines. `stablePipelineSql()` (`src/pipelines/stableSql`) generates a stable-stream version's pipeline SQL.
 - `createCutoverProbe()` (`src/sync/cutover`): what `sync()` sends each marker row through, over HTTP ingest, and what a cutover looks for its marker with, over Basin SQL. Pass your own as `cutover`.
 - `createCatalogWriter()` (`src/materialize/catalog`): the writer `materialize()` and `backfill()` commit through.
+- `createSnapshotReader()` (`src/health/catalog`): each table's snapshots, from its load, for [`health()`](#watching-a-sink).
 
 The Iceberg write path is `src/iceberg/`, on icebird, pinned to an exact version since its writes are marked experimental. `commitWithRetry()` (`src/iceberg/commit`) loads a table, has a `stage` function write its Parquet and manifests against the current snapshot, and commits through Basin Catalog asserting that snapshot, staging again on the fresh one when the table moved. `createR2Storage()` (`src/iceberg/storage`) reads and writes the table's files with the vended credentials. `stageRowDelete()` (`src/iceberg/rowDelete`) is the stage a delete runs, `stageOverwrite()` (`src/iceberg/overwrite`) the one `materialize()` runs and `stageBackfill()` (`src/iceberg/backfill`) the one each commit of a backfill runs, with `stageDayClear()` beside it clearing those days from an older version, all copy-on-write over one snapshot builder (`src/iceberg/stage`).
 

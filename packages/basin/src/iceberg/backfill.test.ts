@@ -7,6 +7,7 @@ import { type MemoryBasin, memoryBasin } from "../testing/memoryBasin";
 import { keyOf, stageBackfill, stageDayClear } from "./backfill";
 import { type BackfillScope, partitionDay } from "./filter";
 import type { IcebergTableMetadata } from "./metadata";
+import { BACKFILL_SUMMARY } from "./snapshot";
 import { liveEntries, scanTable } from "./stage";
 import type { IcebergStorage } from "./storage";
 
@@ -77,9 +78,13 @@ const stored = async () =>
 /** How many snapshots the table has, one per commit. */
 const snapshots = () => basin.metadata(NS, TABLE).snapshots?.length ?? 0;
 
-function operation(metadata: IcebergTableMetadata): unknown {
+function summary(metadata: IcebergTableMetadata): Record<string, string> | undefined {
   const current = metadata.snapshots?.find((snapshot) => snapshot["snapshot-id"] === metadata["current-snapshot-id"]);
-  return (current as { summary?: { operation?: string } } | undefined)?.summary?.operation;
+  return (current as { summary?: Record<string, string> } | undefined)?.summary;
+}
+
+function operation(metadata: IcebergTableMetadata): unknown {
+  return summary(metadata)?.operation;
 }
 
 /** The ingest day of every live data file, as a date. */
@@ -103,6 +108,15 @@ describe("keyOf", () => {
 });
 
 describe("stageBackfill", () => {
+  it("marks every snapshot it stages as a backfill's, which a sink's append never carries", async () => {
+    await basin.append(NS, TABLE, [landed("acme", "e0", at(NOV_1, 8), at(NOV_1, 8))]);
+    expect(summary(basin.metadata(NS, TABLE))?.[BACKFILL_SUMMARY]).toBeUndefined();
+    await backfill(day(NOV_1, "append"), [record("acme", "e1", at(NOV_1, 9))]);
+    expect(summary(basin.metadata(NS, TABLE))).toMatchObject({ operation: "append", [BACKFILL_SUMMARY]: "true" });
+    await backfill(day(NOV_1), [record("acme", "e1", at(NOV_1, 9), "purchase")]);
+    expect(summary(basin.metadata(NS, TABLE))).toMatchObject({ operation: "overwrite", [BACKFILL_SUMMARY]: "true" });
+  });
+
   it("sets each row's __ingest_ts to its own time, so it lands in its own day's partition", async () => {
     const staged = await backfill(day(NOV_1), [
       record("acme", "e1", at(NOV_1, 9)),
@@ -432,6 +446,7 @@ describe("stageDayClear", () => {
     expect(cleared.counts).toEqual({ clearedRows: 1, outranked: [], deletedFiles: 1, rewrittenFiles: 0 });
     expect(await stored()).toEqual([]);
     expect(operation(basin.metadata(NS, TABLE))).toBe("delete");
+    expect(summary(basin.metadata(NS, TABLE))?.[BACKFILL_SUMMARY]).toBe("true");
   });
 
   it("on a dry run counts the same rows and stages nothing", async () => {
