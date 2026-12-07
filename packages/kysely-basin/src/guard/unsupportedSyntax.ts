@@ -235,6 +235,57 @@ interface Frame {
   readonly distinctOn: boolean;
   /** The clause the tokens at this depth are in, as far as the guard tracks one. */
   clause: "FROM" | "OTHER" | undefined;
+  /** Whether the tokens at this depth are a condition: in `WHERE`, `HAVING` or `ON`, or an expression inside one. */
+  predicate: boolean;
+  /** Whether the tokens at this depth are a select list, or an expression inside one. */
+  selectList: boolean;
+  /** How many `CASE` expressions are open at this depth. */
+  cases: number;
+  /** Whether this group is an expression inside a `CASE` of a select list. */
+  inSelectCase: boolean;
+  /** Whether this group is, or sits inside, a subquery written in a condition. */
+  inPredicateSubquery: boolean;
+}
+
+/** Words that start a clause which is no condition, at the depth they appear. */
+const NOT_PREDICATE = new Set([...CLAUSES, "FROM", "JOIN"].filter((word) => word !== "WHERE" && word !== "HAVING"));
+
+/**
+ * A clause word that sits inside an expression rather than starting a clause: the `FROM` of
+ * `IS [NOT] DISTINCT FROM` or of `EXTRACT(… FROM …)`, and the `GROUP` of `WITHIN GROUP`.
+ */
+function continuesExpression(word: string, previous: string | undefined, before: string | undefined): boolean {
+  if (word === "FROM") return previous === "DISTINCT" || FROM_FUNCTIONS.has(before ?? "");
+  return word === "GROUP" && previous === "WITHIN";
+}
+
+/** The frame a `(` at `open` pushes inside `parent`: a subquery starts afresh, an expression inherits its place. */
+function frameAt(tokens: readonly Token[], open: number, parent: Frame): Frame {
+  const paren = tokens[open]?.text === "(";
+  const previous = tokens[open - 1];
+  const opened = {
+    first: paren ? wordOf(tokens[open + 1]) : undefined,
+    before: paren ? wordOf(previous) : undefined,
+    distinctOn: paren && wordOf(previous) === "ON" && wordOf(tokens[open - 2]) === "DISTINCT",
+    clause: undefined,
+    cases: 0,
+  };
+  if (paren && holdsSubquery(tokens, open)) {
+    return {
+      ...opened,
+      predicate: false,
+      selectList: false,
+      inSelectCase: false,
+      inPredicateSubquery: parent.inPredicateSubquery || parent.predicate,
+    };
+  }
+  return {
+    ...opened,
+    predicate: parent.predicate,
+    selectList: parent.selectList,
+    inSelectCase: parent.inSelectCase || (parent.selectList && parent.cases > 0),
+    inPredicateSubquery: parent.inPredicateSubquery,
+  };
 }
 
 /**
@@ -384,7 +435,19 @@ export class UnsupportedSyntaxPlugin implements KyselyPlugin {
       );
     }
 
-    const frames: Frame[] = [{ first: statement, before: undefined, distinctOn: false, clause: undefined }];
+    const frames: Frame[] = [
+      {
+        first: statement,
+        before: undefined,
+        distinctOn: false,
+        clause: undefined,
+        predicate: false,
+        selectList: false,
+        cases: 0,
+        inSelectCase: false,
+        inPredicateSubquery: false,
+      },
+    ];
     let closed: Frame | undefined;
     let namesTable = false;
 
@@ -403,13 +466,7 @@ export class UnsupportedSyntaxPlugin implements KyselyPlugin {
 
       if (token.type === "punct") {
         if (OPENERS.has(token.text)) {
-          const paren = token.text === "(";
-          frames.push({
-            first: paren ? wordOf(next) : undefined,
-            before: paren ? wordOf(previous) : undefined,
-            distinctOn: paren && wordOf(previous) === "ON" && wordOf(tokens[i - 2]) === "DISTINCT",
-            clause: undefined,
-          });
+          frames.push(frameAt(tokens, i, frame));
         } else if (CLOSERS.has(token.text)) {
           if (frames.length > 1) closed = frames.pop();
         } else if (token.text === ";" && tokens.slice(i + 1).some((later) => later.text !== ";")) {
@@ -470,7 +527,30 @@ export class UnsupportedSyntaxPlugin implements KyselyPlugin {
       ) {
         refuse("MATERIALIZED CTE", "Basin SQL does not run a MATERIALIZED CTE. Write the CTE as name AS (…).");
       }
-      if (word === "IN") checkInList(tokens, i + 1);
+      if (word === "IN") {
+        checkInList(tokens, i + 1);
+        if ((frame.inSelectCase || (frame.selectList && frame.cases > 0)) && holdsSubquery(tokens, i + 1)) {
+          refuse(
+            "IN (subquery) in a select-list CASE",
+            "Basin SQL fails on IN (subquery) inside a CASE in the select list. Left join the subquery's distinct keys and test the joined column for NULL in the CASE.",
+          );
+        }
+      }
+      if (word === "OVER" && frame.inPredicateSubquery) {
+        refuse(
+          "window in a predicate subquery",
+          "Basin SQL refuses a window function inside a subquery in WHERE, HAVING or ON. Move the windowed query into a top-level CTE and read the CTE from the subquery.",
+        );
+      }
+      if (word === "CASE") frame.cases += 1;
+      else if (word === "END" && frame.cases > 0) frame.cases -= 1;
+      if (word === "WHERE" || word === "HAVING" || (word === "ON" && wordOf(previous) !== "DISTINCT")) {
+        frame.predicate = true;
+        frame.selectList = false;
+      } else if (NOT_PREDICATE.has(word) && !continuesExpression(word, wordOf(previous), frame.before)) {
+        frame.predicate = false;
+        frame.selectList = word === "SELECT";
+      }
       if (word === "RECURSIVE" && wordOf(previous) === "WITH") {
         refuse("WITH RECURSIVE", "Basin SQL does not run WITH RECURSIVE. Use a CTE that does not reference itself.");
       }

@@ -819,3 +819,174 @@ describe("UnsupportedSyntaxPlugin on another dialect", () => {
     expect(await plugin.transformResult({ result, queryId: { queryId: "q" } })).toBe(result);
   });
 });
+
+describe("UnsupportedSyntaxPlugin on where a window and IN (subquery) may sit", () => {
+  const BOUNDS = "tenant_id = 'a' AND ts >= TIMESTAMP '2026-11-01T00:00:00.000Z'";
+  const Q = "QUALIFY row_number() OVER (PARTITION BY tenant_id, key_id ORDER BY closed_at DESC, __ingest_ts DESC) = 1";
+  const WINDOWED = `SELECT key_id FROM (SELECT * FROM probe.s WHERE ${BOUNDS}) s ${Q}`;
+
+  describe("refuses a window inside a subquery in a predicate, naming a top-level CTE as the fix", () => {
+    it.each([
+      [
+        "the minimal shape",
+        `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id IN (SELECT key_id FROM probe.s WHERE ${BOUNDS} ${Q})`,
+      ],
+      ["IN over a windowed derived table", `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id IN (${WINDOWED})`],
+      [
+        "NOT IN on a non-null column",
+        `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND id NOT IN (SELECT id FROM probe.s ${Q})`,
+      ],
+      ["an uncorrelated EXISTS", `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND EXISTS (${WINDOWED})`],
+      ["IN with LIMIT", `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id IN (${WINDOWED} LIMIT 10)`],
+      [
+        "a scalar subquery in WHERE",
+        `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id <> (SELECT max(key_id) FROM (${WINDOWED}) w)`,
+      ],
+      [
+        "HAVING",
+        `SELECT kind, count(*) FROM probe.e WHERE ${BOUNDS} GROUP BY kind HAVING max(key_id) IN (${WINDOWED})`,
+      ],
+      [
+        "JOIN … ON",
+        `SELECT count(*) FROM probe.e a JOIN probe.e b ON a.id = b.id AND a.key_id IN (${WINDOWED}) WHERE a.${BOUNDS}`,
+      ],
+      [
+        "IN nested inside a FROM derived table",
+        `SELECT count(*) FROM (SELECT * FROM probe.e WHERE ${BOUNDS} AND key_id IN (${WINDOWED})) d`,
+      ],
+      [
+        "a CTE defined inside the IN subquery",
+        `SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id IN (WITH w AS (${WINDOWED}) SELECT key_id FROM w)`,
+      ],
+      [
+        "IN inside a parenthesized predicate",
+        `SELECT count(*) FROM probe.e WHERE (${BOUNDS} AND (key_id IN (${WINDOWED})))`,
+      ],
+      [
+        "a window in the select list of an IN subquery",
+        `SELECT count(*) FROM probe.e WHERE key_id IN (SELECT max(key_id) OVER () FROM probe.s)`,
+      ],
+      [
+        "IN after an IS DISTINCT FROM term",
+        `SELECT count(*) FROM probe.e WHERE a IS DISTINCT FROM b AND key_id IN (${WINDOWED})`,
+      ],
+      [
+        "IN after an IS NOT DISTINCT FROM term",
+        `SELECT count(*) FROM probe.e WHERE a IS NOT DISTINCT FROM b AND key_id IN (${WINDOWED})`,
+      ],
+      [
+        "HAVING IN after a WITHIN GROUP aggregate",
+        `SELECT kind FROM probe.e GROUP BY kind HAVING percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 1 AND max(key_id) IN (${WINDOWED})`,
+      ],
+    ])("%s", (_label, text) => {
+      const error = probeRefusal(text);
+      expect(error.construct).toBe("window in a predicate subquery");
+      expect(error.message).toContain("top-level CTE");
+    });
+  });
+
+  it("refuses one written with the query builder", () => {
+    const error = refusal(
+      db
+        .selectFrom("events")
+        .select("kind")
+        .where("session_id", "in", (eb) =>
+          eb
+            .selectFrom("sessions")
+            .select("session_id")
+            .modifyEnd(qualify(sql`row_number() over (partition by session_id order by started_at desc) = 1`)),
+        ),
+    );
+    expect(error.construct).toBe("window in a predicate subquery");
+  });
+
+  it("refuses IN (subquery) inside a CASE in the select list, naming a left join as the fix", () => {
+    for (const text of [
+      "SELECT CASE WHEN key_id IN (SELECT key_id FROM probe.s) THEN 1 ELSE 0 END AS hit FROM probe.e",
+      "SELECT sum(CASE WHEN (key_id IN (SELECT key_id FROM probe.s)) THEN 1 ELSE 0 END) AS hits FROM probe.e",
+      "SELECT CASE WHEN id NOT IN (SELECT id FROM probe.s) THEN 1 END AS miss FROM probe.e",
+      "SELECT CASE WHEN a IS DISTINCT FROM b AND key_id IN (SELECT key_id FROM probe.s) THEN 1 END AS hit FROM probe.e",
+    ]) {
+      const error = probeRefusal(text);
+      expect(error.construct, text).toBe("IN (subquery) in a select-list CASE");
+      expect(error.message, text).toMatch(/left join/i);
+    }
+  });
+
+  it("refuses NOT IN (subquery) over a CTE against a nullable column, the shape Basin refuses", () => {
+    expectProbeRefused(
+      `WITH s AS (${WINDOWED}) SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id NOT IN (SELECT key_id FROM s)`,
+      "NOT IN",
+    );
+  });
+
+  describe("passes what Basin accepts", () => {
+    it.each([
+      ["top-level QUALIFY", `SELECT key_id FROM probe.s WHERE ${BOUNDS} ${Q}`],
+      [
+        "a window in the select list",
+        "SELECT id, row_number() OVER (PARTITION BY key_id ORDER BY ts) AS n FROM probe.s",
+      ],
+      [
+        "a scalar subquery with a window in the select list",
+        `SELECT (SELECT max(key_id) FROM (${WINDOWED}) w) AS m FROM probe.e`,
+      ],
+      ["QUALIFY in a FROM derived table", `SELECT count(*) FROM (${WINDOWED}) w`],
+      [
+        "two windowed derived tables joined",
+        `SELECT count(*) FROM (${WINDOWED}) a JOIN (${WINDOWED}) b ON a.key_id = b.key_id`,
+      ],
+      [
+        "a windowed derived table under LEFT JOIN",
+        `SELECT count(*) FROM probe.e e LEFT JOIN (${WINDOWED}) w ON w.key_id = e.key_id WHERE e.${BOUNDS}`,
+      ],
+      [
+        "a windowed outer query with a plain IN subquery",
+        `SELECT key_id FROM probe.s WHERE key_id IN (SELECT key_id FROM probe.e WHERE ${BOUNDS}) ${Q}`,
+      ],
+      [
+        "a semi-join",
+        `SELECT count(*) FROM probe.e e JOIN (SELECT DISTINCT key_id FROM (${WINDOWED}) w) k ON k.key_id = e.key_id`,
+      ],
+      [
+        "QUALIFY in a top-level CTE referenced twice",
+        `WITH s AS (${WINDOWED}) SELECT count(*) FROM s a JOIN s b ON a.key_id = b.key_id`,
+      ],
+      [
+        "a top-level windowed CTE read from inside IN",
+        `WITH s AS (${WINDOWED}) SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND key_id IN (SELECT key_id FROM s)`,
+      ],
+      [
+        "a top-level windowed CTE read from inside EXISTS",
+        `WITH s AS (${WINDOWED}) SELECT count(*) FROM probe.e WHERE ${BOUNDS} AND EXISTS (SELECT 1 FROM s)`,
+      ],
+      [
+        "a top-level windowed CTE read from a scalar WHERE subquery",
+        `WITH s AS (${WINDOWED}) SELECT count(*) FROM probe.e WHERE key_id <> (SELECT max(key_id) FROM s)`,
+      ],
+      ["QUALIFY over UNION ALL", `SELECT key_id FROM (SELECT * FROM probe.s UNION ALL SELECT * FROM probe.s) s ${Q}`],
+      [
+        "a latest-wins written with first_value inside IN",
+        `SELECT count(*) FROM probe.e WHERE key_id IN (SELECT first_value(key_id ORDER BY closed_at DESC, __ingest_ts DESC) FROM probe.s GROUP BY tenant_id, key_id)`,
+      ],
+      [
+        "a dedupe written as a GROUP BY inside IN",
+        `SELECT count(*) FROM probe.e WHERE key_id IN (SELECT key_id FROM probe.s GROUP BY tenant_id, key_id)`,
+      ],
+      [
+        "IN (list) inside a select-list CASE",
+        "SELECT CASE WHEN key_id IN (1, 2) THEN 1 ELSE 0 END AS hit FROM probe.e",
+      ],
+      [
+        "IN (subquery) after a select-list CASE has ended",
+        "SELECT CASE WHEN n > 1 THEN 1 END AS big FROM probe.e WHERE key_id IN (SELECT key_id FROM probe.s)",
+      ],
+      [
+        "a CASE in WHERE testing a plain column",
+        "SELECT id FROM probe.e WHERE CASE WHEN n > 1 THEN true ELSE false END",
+      ],
+    ])("%s", (_label, text) => {
+      expectProbePassed(text);
+    });
+  });
+});

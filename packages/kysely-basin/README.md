@@ -115,6 +115,8 @@ The compiler never emits SQL Basin refuses. `explain()` compiles to `EXPLAIN …
 | A nested or parenthesized join | 40003 `nested JOINs are not supported` | `nested join` |
 | `LATERAL`, `LATERAL VIEW`, `CROSS APPLY`, `OUTER APPLY` | 40003 `LATERAL derived tables are not supported` | `LATERAL` |
 | `NOT IN (subquery)` against a column not in `nonNullableColumns` | 40003 `NOT IN subqueries are not supported when the join column may contain NULLs` | `NOT IN` |
+| A window function (`OVER`) inside a subquery in a condition: `IN`, `NOT IN`, `EXISTS`, or a scalar subquery in `WHERE`, `HAVING` or `JOIN … ON`, a `WITH` nested in one included. Move it to a top-level CTE | 40003 `window functions (OVER clause) are not supported` | `window in a predicate subquery` |
+| `IN (subquery)` inside a `CASE` in the select list. Left join the subquery's distinct keys and test the joined column | `Physical plan does not support logical expression InSubquery` | `IN (subquery) in a select-list CASE` |
 | A query naming no table (`SELECT 1`, `selectNoFrom()`) | 40003 `query must reference at least one table` | `no table` |
 | A second statement after `;` | 40003 `expected a single SQL statement, got 2 instead` | `second statement` |
 | `WITH RECURSIVE` (`withRecursive()`) | 40003 `recursive CTEs (WITH RECURSIVE) are not supported` | `WITH RECURSIVE` |
@@ -154,6 +156,8 @@ The guard refuses none of these. Each ran on Basin.
 - `DISTINCT`, `DISTINCT ON (…)`, `func(DISTINCT …)`.
 - `GROUPING SETS`, `ROLLUP`, `CUBE`, `GROUP BY ALL`, `GROUP BY 1` and `ORDER BY 2` ordinals, `HAVING` without `GROUP BY`.
 - Inline window functions with frames (`ROWS BETWEEN 1 PRECEDING AND CURRENT ROW`), and `QUALIFY`.
+- A window or `QUALIFY` at the top level, in a `FROM` or `JOIN` derived table, in a select-list scalar subquery, over a `UNION ALL`, and in a top-level CTE read from inside `IN`, `EXISTS` or a scalar subquery in `WHERE`.
+- A latest-wins or dedupe written without a window inside `IN`: `first_value(… ORDER BY …)` with `GROUP BY`, or a plain `GROUP BY`.
 - `FILTER (WHERE …)` on aggregates, `PERCENTILE_CONT … WITHIN GROUP`, `STRING_AGG(… ORDER BY …)`, `ARRAY_AGG`, `median`, `CASE` inside aggregates.
 - `::` casts, `CAST`, `TRY_CAST`, `INTERVAL '1 day'`, `now()`.
 - `LIKE … ESCAPE`, `ILIKE`, `SIMILAR TO`, `~`.
