@@ -950,7 +950,7 @@ A query result is `{ request_id, schema, rows, metrics }` and nothing more. A co
 | `not_found` | HTTP 404: a table, namespace or resource that is not there. |
 | `auth` | HTTP 401 or 403. |
 | `rate_limited` | HTTP 429: a request over a rate Basin sets, such as a table's commit rate. A table commit retries it, waiting at least the `Retry-After` Basin sent, which `BasinError.retryAfterMs` carries. The SQL client does not retry it: it throws it, with `retryAfterMs` when Basin sent `Retry-After`, for the caller to wait out. `BasinError.retryable` is true for it. |
-| `edge` | Error `80001` or a 5xx. The SQL client and a table commit retry it, and `BasinError.retryable` is true for it, and for a failed `materialize()` run or `backfill()` day that a rate limit, no answer or a moving table stopped. |
+| `edge` | Error `80001` or a 5xx. The SQL client and a table commit retry it, a table commit waiting at least any `Retry-After` Basin sent, and `BasinError.retryable` is true for it, and for a failed `materialize()` run or `backfill()` day that a rate limit, no answer or a moving table stopped. |
 | `rejected` | Any other 4xx. |
 | `invalid_response` | A body that failed validation. |
 | `too_large` | A result past the byte guard. |

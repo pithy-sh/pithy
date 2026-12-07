@@ -205,10 +205,10 @@ export function cloudflareFailure(
 /**
  * Call a Cloudflare v4 API and return its `result`, validated by `schema`.
  *
- * A failure Cloudflare reports is thrown as a {@link BasinError} classified on its message and status.
- * A body that is not JSON, not an envelope, or whose `result` the schema refuses is thrown as
- * `invalid_response`, so nothing unvalidated reaches the caller. A `204` has no body and returns `null`
- * through the schema.
+ * A failure Cloudflare reports is thrown as a {@link BasinError} classified on its message and status,
+ * and so is a failed status whose body is not an envelope. A `2xx` body that is not JSON, not an envelope,
+ * or whose `result` the schema refuses is thrown as `invalid_response`, so nothing unvalidated reaches the
+ * caller. A `204` has no body and returns `null` through the schema.
  */
 export async function callCloudflare<T extends z.ZodType>(
   options: RestOptions,
