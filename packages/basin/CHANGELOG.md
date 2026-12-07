@@ -1,5 +1,33 @@
 # @pithy-sh/basin
 
+## 0.3.0
+
+### Minor Changes
+
+- [#1147](https://github.com/pithy-sh/pithy/pull/1147) [`3bbe5bf`](https://github.com/pithy-sh/pithy/commit/3bbe5bf7fef0f1bd42a9f1ad45e19a1956e4906f) Thanks [@kingmesal](https://github.com/kingmesal)! - A table commit that Basin rate-limits or fails on its side is retried with backoff, like a conflict, so a backfill no longer dies on the first one. A rate limit is a new `rate_limited` error kind, and it is retryable.
+
+- [#1140](https://github.com/pithy-sh/pithy/pull/1140) [`aaa1df3`](https://github.com/pithy-sh/pithy/commit/aaa1df34c2d373bfe45a4c9ac9853f4fb895e2a7) Thanks [@kingmesal](https://github.com/kingmesal)! - `backfill()` takes `daysPerCommit` to write several consecutive days in one catalog commit, so a long history backfills in a fraction of the time.
+  
+  A `writer` of your own must answer `days` for a commit of several days. A backfill that gets only totals for one is refused, since its result could not say what each day took.
+
+- [#1146](https://github.com/pithy-sh/pithy/pull/1146) [`a786147`](https://github.com/pithy-sh/pithy/commit/a7861471c435a301a2ee38ffbe8ee5dbf353e5cd) Thanks [@kingmesal](https://github.com/kingmesal)! - `basin health` and `basin.health()` report when each table last received a commit from its sink, and flag a table older than its `staleAfter`, so a sink that stops shows up.
+
+- [#1136](https://github.com/pithy-sh/pithy/pull/1136) [`be132fe`](https://github.com/pithy-sh/pithy/commit/be132fe323bb36920b9127a87c904924b3e9351b) Thanks [@kingmesal](https://github.com/kingmesal)! - `sync()` checks catalog maintenance before it creates anything, and refuses a table that sets compaction or snapshot expiration while the catalog has no maintenance credential, or expiration while the catalog has it off, naming the calls that fix it. Compaction never ran without that credential.
+
+- [#1139](https://github.com/pithy-sh/pithy/pull/1139) [`2314586`](https://github.com/pithy-sh/pithy/commit/2314586379d1ce97517895778207d278e43d1558) Thanks [@kingmesal](https://github.com/kingmesal)! - `sync()` sends a marker row into each new stable-stream table so its sink commits and the table exists, so a backfill into a quiet table no longer waits on live traffic.
+
+- [#1143](https://github.com/pithy-sh/pithy/pull/1143) [`6489d04`](https://github.com/pithy-sh/pithy/commit/6489d046da0577ed9e3ed4b52cac9e5fe0bf4a2b) Thanks [@kingmesal](https://github.com/kingmesal)! - `sync({ repair })` and `basin sync --repair` rebuild a table's sink and pipeline while its Iceberg table does not exist yet, keeping the manifest, so a sink created with the wrong token can be replaced.
+
+### Patch Changes
+
+- [#1137](https://github.com/pithy-sh/pithy/pull/1137) [`fead530`](https://github.com/pithy-sh/pithy/commit/fead53050b36071ae45d678b90333bf4a9c09a58) Thanks [@kingmesal](https://github.com/kingmesal)! - The `Catalog.id` description no longer calls it the Iceberg REST prefix, and the README says a Wrangler login cannot query Basin SQL, so a query needs an API token.
+
+- [#1138](https://github.com/pithy-sh/pithy/pull/1138) [`facbab0`](https://github.com/pithy-sh/pithy/commit/facbab0cd89c13e50c32eecc9712675a596689a8) Thanks [@kingmesal](https://github.com/kingmesal)! - `sync()` refuses a token that is not an active API token before it creates a sink, because a sink keeps its token for life and a short-lived one stops it committing without an error.
+
+- [#1144](https://github.com/pithy-sh/pithy/pull/1144) [`6d55f73`](https://github.com/pithy-sh/pithy/commit/6d55f731f408beaf2608deb58a44799bb39a26ce) Thanks [@kingmesal](https://github.com/kingmesal)! - A latest-wins or deduped table read inside an `IN`, `EXISTS` or scalar subquery in `WHERE`, `HAVING` or `ON` now works: `@pithy-sh/basin` moves its window to a top-level CTE, where Basin SQL accepts it.
+- Updated dependencies [[`6d55f73`](https://github.com/pithy-sh/pithy/commit/6d55f731f408beaf2608deb58a44799bb39a26ce)]:
+  - kysely-basin@0.3.1
+
 ## 0.2.1
 
 ### Patch Changes

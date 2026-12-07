@@ -1,5 +1,14 @@
 # @pithy-sh/lakehouse
 
+## 0.2.1
+
+### Patch Changes
+
+- [#1141](https://github.com/pithy-sh/pithy/pull/1141) [`a35b4b1`](https://github.com/pithy-sh/pithy/commit/a35b4b1a9c73fd530d35109946fe69dab88c1c09) Thanks [@kingmesal](https://github.com/kingmesal)! - `pithy seed` says to wait for the marker row `pithy lakehouse sync` sends, not for a recent row, when a table has no storage yet.
+- Updated dependencies [[`3bbe5bf`](https://github.com/pithy-sh/pithy/commit/3bbe5bf7fef0f1bd42a9f1ad45e19a1956e4906f), [`aaa1df3`](https://github.com/pithy-sh/pithy/commit/aaa1df34c2d373bfe45a4c9ac9853f4fb895e2a7), [`fead530`](https://github.com/pithy-sh/pithy/commit/fead53050b36071ae45d678b90333bf4a9c09a58), [`a786147`](https://github.com/pithy-sh/pithy/commit/a7861471c435a301a2ee38ffbe8ee5dbf353e5cd), [`be132fe`](https://github.com/pithy-sh/pithy/commit/be132fe323bb36920b9127a87c904924b3e9351b), [`2314586`](https://github.com/pithy-sh/pithy/commit/2314586379d1ce97517895778207d278e43d1558), [`6489d04`](https://github.com/pithy-sh/pithy/commit/6489d046da0577ed9e3ed4b52cac9e5fe0bf4a2b), [`facbab0`](https://github.com/pithy-sh/pithy/commit/facbab0cd89c13e50c32eecc9712675a596689a8), [`6d55f73`](https://github.com/pithy-sh/pithy/commit/6d55f731f408beaf2608deb58a44799bb39a26ce), [`6d55f73`](https://github.com/pithy-sh/pithy/commit/6d55f731f408beaf2608deb58a44799bb39a26ce)]:
+  - @pithy-sh/basin@0.3.0
+  - kysely-basin@0.3.1
+
 ## 0.2.0
 
 ### Minor Changes

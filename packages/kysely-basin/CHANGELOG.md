@@ -1,5 +1,11 @@
 # kysely-basin
 
+## 0.3.1
+
+### Patch Changes
+
+- [#1144](https://github.com/pithy-sh/pithy/pull/1144) [`6d55f73`](https://github.com/pithy-sh/pithy/commit/6d55f731f408beaf2608deb58a44799bb39a26ce) Thanks [@kingmesal](https://github.com/kingmesal)! - The guard now refuses a window function inside a predicate subquery, and `IN (subquery)` inside a `CASE` in the select list, as Basin SQL does, so the emulator fails where Basin would.
+
 ## 0.3.0
 
 ### Minor Changes
