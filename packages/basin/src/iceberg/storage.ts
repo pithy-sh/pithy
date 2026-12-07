@@ -5,7 +5,7 @@ import { urlResolver } from "icebird/src/fetch.js";
 import { signRequest } from "icebird/src/sigv4.js";
 import type { buildSnapshotUpdate } from "icebird/src/write/snapshot.js";
 import { BasinError, classifyFailure } from "../error";
-import type { Fetch } from "../rest/http";
+import { type Fetch, retryAfterOf } from "../rest/http";
 import type { StorageConfig } from "./metadata";
 
 /** Where icebird reads and writes a table's files: data files, manifests and manifest lists. */
@@ -33,7 +33,8 @@ export function objectUrl(endpoint: string, path: string): string {
  * A table's files on R2, through R2's S3 API with the credentials Basin Catalog vended, every request
  * signed with SigV4 and sent through the given fetch.
  *
- * Every failure is a {@link BasinError}: a status classified as any other is, and no answer as `network`.
+ * Every failure is a {@link BasinError}: a status classified as any other is, carrying `Retry-After` when R2 sent
+ * one, and no answer as `network`.
  * A delete of an object already gone counts as done.
  */
 export function createR2Storage(options: R2StorageOptions): IcebergStorage {
@@ -62,9 +63,7 @@ export function createR2Storage(options: R2StorageOptions): IcebergStorage {
       throw new BasinError(
         classifyFailure(response.status, ""),
         `${method} ${path} failed with HTTP ${response.status}.`,
-        {
-          status: response.status,
-        },
+        { status: response.status, ...retryAfterOf(response) },
       );
     }
     return response;

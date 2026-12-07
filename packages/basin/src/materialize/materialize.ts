@@ -183,12 +183,15 @@ export interface MaterializeContext {
   readonly now: () => Date;
 }
 
-/** Failure kinds a later run can get past: Basin's edge, no answer, and a table that moved under every commit. */
-const TRANSIENT = new Set(["edge", "network", "conflict"]);
+/**
+ * Failure kinds a later run can get past: Basin's edge, a rate limit, no answer, and a table that moved under every
+ * commit.
+ */
+const TRANSIENT = new Set(["edge", "rate_limited", "network", "conflict"]);
 
 /**
  * A failure restated for a run: what failed, and whether running the same window again can succeed.
- * Basin's `80001` and a 5xx are retryable; a query Basin or the guard refused is final. `partial` says
+ * Basin's `80001`, a 5xx and a 429 are retryable; a query Basin or the guard refused is final. `partial` says
  * what a write that failed partway left behind.
  */
 export function runFailure(name: string, step: "query" | "write", error: unknown, partial?: string): BasinError {
@@ -205,6 +208,8 @@ export function runFailure(name: string, step: "query" | "write", error: unknown
         ...(error.code === undefined ? {} : { code: error.code }),
         ...(error.sql === undefined ? {} : { sql: error.sql }),
         ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
+        ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
+        mayHaveLanded: error.mayHaveLanded,
       },
     );
   }

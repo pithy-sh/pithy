@@ -6,7 +6,7 @@ import { z } from "zod";
 import { BasinError } from "../error";
 import { fakeFetch } from "../testing/fakeFetch";
 import { catalogGet, sinkFailures, tableExpiryRefused } from "../testing/probe";
-import { callCloudflare, callIceberg } from "./http";
+import { callCloudflare, callIceberg, retryAfterMs } from "./http";
 
 const URL = "https://api.example.test/thing";
 const Result = z.object({ name: z.string() });
@@ -19,6 +19,30 @@ async function failure(promise: Promise<unknown>): Promise<BasinError> {
   expect(error).toBeInstanceOf(BasinError);
   return error as BasinError;
 }
+
+const limited = (body: string, retryAfter?: string) => async () =>
+  new Response(body, { status: 429, headers: retryAfter === undefined ? {} : { "retry-after": retryAfter } });
+
+describe("retryAfterMs", () => {
+  const NOW = Date.parse("2026-11-02T12:00:00Z");
+
+  it("reads a number of seconds", () => {
+    expect(retryAfterMs("2", NOW)).toBe(2000);
+    expect(retryAfterMs(" 0 ", NOW)).toBe(0);
+  });
+
+  it("reads an HTTP date as the wait until it, and a date already past as no wait", () => {
+    expect(retryAfterMs("Mon, 02 Nov 2026 12:00:03 GMT", NOW)).toBe(3000);
+    expect(retryAfterMs("Mon, 02 Nov 2026 11:59:00 GMT", NOW)).toBe(0);
+  });
+
+  it("reads no header, or one it cannot parse, as none", () => {
+    expect(retryAfterMs(null, NOW)).toBeUndefined();
+    expect(retryAfterMs("soon", NOW)).toBeUndefined();
+    expect(retryAfterMs("-1", NOW)).toBeUndefined();
+    expect(retryAfterMs("1.5", NOW)).toBeUndefined();
+  });
+});
 
 describe("callCloudflare", () => {
   it("returns the validated result and sends the bearer token and JSON body", async () => {
@@ -118,6 +142,22 @@ describe("callCloudflare", () => {
     expect(error.status).toBe(502);
   });
 
+  it("throws a 429 as rate_limited, carrying Retry-After, from an envelope or a body that is not one", async () => {
+    const envelope = JSON.stringify({ success: false, errors: [{ code: 10000, message: "Rate limited" }] });
+    const error = await failure(
+      callCloudflare({ token: "t", fetch: limited(envelope, "3") }, { method: "GET", url: URL }, Result, "Thing"),
+    );
+    expect(error).toMatchObject({ kind: "rate_limited", status: 429, retryAfterMs: 3000, retryable: true });
+    const bare = await failure(
+      callCloudflare({ token: "t", fetch: limited("Too Many Requests") }, { method: "GET", url: URL }, Result, "Thing"),
+    );
+    expect(bare).toMatchObject({ kind: "rate_limited", status: 429, retryAfterMs: undefined });
+    const unwrapped = await failure(
+      callCloudflare({ token: "t", fetch: limited("{}", "1") }, { method: "GET", url: URL }, Result, "Thing"),
+    );
+    expect(unwrapped).toMatchObject({ kind: "rate_limited", retryAfterMs: 1000 });
+  });
+
   it("turns a network failure into kind network, without the query string", async () => {
     const error = await failure(
       callCloudflare(
@@ -140,6 +180,33 @@ describe("callCloudflare", () => {
 });
 
 describe("callIceberg", () => {
+  const broken = (status: number) => async () =>
+    new Response(new ReadableStream({ start: (controller) => controller.error(new Error("connection reset")) }), {
+      status,
+      headers: { "retry-after": "1" },
+    });
+
+  it("throws a success whose body broke off as kind network, keeping its status, without the query string", async () => {
+    const error = await failure(
+      callIceberg(
+        { token: "t", fetch: broken(200) },
+        { method: "POST", url: `${URL}?secret=1` },
+        z.unknown(),
+        "Commit",
+      ),
+    );
+    expect(error).toMatchObject({ kind: "network", status: 200 });
+    expect(error.message).toContain("could not be read");
+    expect(error.message).not.toContain("secret");
+  });
+
+  it("classifies a failure whose body broke off on its status", async () => {
+    const error = await failure(
+      callIceberg({ token: "t", fetch: broken(429) }, { method: "POST", url: URL }, z.unknown(), "Commit"),
+    );
+    expect(error).toMatchObject({ kind: "rate_limited", status: 429, retryAfterMs: 1000 });
+  });
+
   it("returns the bare document, validated", async () => {
     const fake = fakeFetch({ method: "GET", url: URL, reply: { json: { overrides: { prefix: "p" } } } });
     const result = await callIceberg(
@@ -186,6 +253,22 @@ describe("callIceberg", () => {
       callIceberg({ token: "t", fetch: fake.fetch }, { method: "POST", url: URL, body: {} }, z.unknown(), "Commit"),
     );
     expect(error).toMatchObject({ kind: "rejected", status: 409 });
+  });
+
+  it("throws a rate-limited commit as rate_limited, carrying Retry-After", async () => {
+    const body = JSON.stringify({
+      error: { message: "Rate limit exceeded: too many commits to this table or view", code: 429 },
+    });
+    const error = await failure(
+      callIceberg(
+        { token: "t", fetch: limited(body, "2") },
+        { method: "POST", url: URL, body: {} },
+        z.unknown(),
+        "Commit",
+      ),
+    );
+    expect(error).toMatchObject({ kind: "rate_limited", status: 429, retryAfterMs: 2000, retryable: true });
+    expect(error.message).toBe("Commit failed: Rate limit exceeded: too many commits to this table or view");
   });
 
   it("sends an encoded body as it is, and decodes the answer with the decoder it is given", async () => {

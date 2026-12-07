@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { BasinError } from "../error";
 import type { BackfillScope } from "../iceberg/filter";
+import { createCatalogWriter } from "../materialize/catalog";
 import type { DayClear, TableWriter } from "../materialize/materialize";
+import type { Fetch } from "../rest/http";
 import { DAY, defineTable, HOUR } from "../table/define";
 import {
   conversions,
@@ -16,6 +18,8 @@ import {
   sessions,
   version,
 } from "../testing/exampleTables";
+import { memoryBasin } from "../testing/memoryBasin";
+import { ACCOUNT, BUCKET } from "../testing/probe";
 import type { VersionManifest } from "../versions/manifest";
 import { type BackfillContext, rowFromJson, runBackfill } from "./backfill";
 
@@ -297,6 +301,19 @@ describe("runBackfill", () => {
       /the commit for 2026-11-02 failed, retryable\. 1 of 2 days were committed, through 2026-11-01\. A rerun replaces what landed/,
     );
 
+    const limited = recordingWriter(
+      () =>
+        new BasinError("rate_limited", "a commit failed on every one of 5 attempts. Rate limit exceeded.", {
+          status: 429,
+          retryAfterMs: 1000,
+        }),
+    );
+    const throttled = (await runBackfill(context(limited.writer), conversions, [conversion("e1", at(1, 9))]).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(throttled).toMatchObject({ kind: "rate_limited", retryable: true, status: 429, retryAfterMs: 1000 });
+    expect(throttled.message).toMatch(/the commit for 2026-11-01 failed, retryable\. No day was committed\./);
+
     const append = recordingWriter(() => new BasinError("auth", "no.", { status: 403 }));
     const appended = (await runBackfill(
       context(append.writer),
@@ -306,6 +323,80 @@ describe("runBackfill", () => {
     ).catch((error: unknown) => error)) as BasinError;
     expect(appended).toMatchObject({ kind: "auth", retryable: false });
     expect(appended.message).toMatch(/final\. No day was committed\. This table appends/);
+  });
+
+  it("does not say a day was left uncommitted when its commit may have landed", async () => {
+    const unseen = recordingWriter(
+      () =>
+        new BasinError("edge", "a commit failed on every one of 5 attempts, and may have landed.", {
+          status: 500,
+          mayHaveLanded: true,
+        }),
+    );
+    const failure = (await runBackfill(
+      context(unseen.writer),
+      gameEvents,
+      [{ playerId: "p1", score: 1, mode: null, occurredAt: at(1, 9) }],
+      { append: true },
+    ).catch((error: unknown) => error)) as BasinError;
+    expect(failure).toMatchObject({ kind: "edge", retryable: true, status: 500, mayHaveLanded: true });
+    expect(failure.message).not.toMatch(/No day was committed/);
+    expect(failure.message).toMatch(
+      /the commit for 2026-11-01 failed, retryable, and may have landed\. No earlier day was committed\. This table appends, so a rerun writes the committed days again: read 2026-11-01 to see whether it landed before you rerun it\./,
+    );
+
+    const keyed = recordingWriter(() => new BasinError("edge", "no answer.", { status: 500, mayHaveLanded: true }));
+    const replaced = (await runBackfill(context(keyed.writer), conversions, [conversion("e1", at(1, 9))]).catch(
+      (error: unknown) => error,
+    )) as BasinError;
+    expect(replaced.message).toMatch(
+      /failed, retryable, and may have landed\. No earlier day was committed\. A rerun replaces what landed/,
+    );
+  });
+
+  it("says an appended day may have landed when its commit got no answer and no load after it could look", async () => {
+    const GAME_TABLE = "game_events__9c2d9999";
+    const basin = memoryBasin();
+    basin.createTable("analytics", GAME_TABLE, [
+      { name: "mode", type: "string" },
+      { name: "occurred_at", type: "timestamp", required: true },
+      { name: "player_id", type: "string", required: true },
+      { name: "score", type: "long" },
+    ]);
+    let committed = false;
+    const fetch: Fetch = async (url, init) => {
+      if (committed && init?.method === "GET" && url.includes("/tables/")) throw new TypeError("fetch failed");
+      const answer = await basin.fetch(url, init);
+      if (init?.method !== "POST") return answer;
+      committed = true;
+      throw new TypeError("fetch failed");
+    };
+    const writer = createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "t",
+      fetch,
+      sleep: async () => {},
+    });
+    const games: VersionManifest = {
+      ...manifest,
+      tables: {
+        ...manifest.tables,
+        gameEvents: { namespace: "analytics", versions: [version(GAME_TABLE, gameEvents.fields)] },
+      },
+    };
+    const failure = (await runBackfill(
+      context(writer, games),
+      gameEvents,
+      [{ playerId: "p1", score: 1, mode: null, occurredAt: at(1, 9) }],
+      { append: true },
+    ).catch((error: unknown) => error)) as BasinError;
+    expect(basin.commits).toEqual({ applied: 1, refused: 0 });
+    expect(failure).toMatchObject({ kind: "network", retryable: true, mayHaveLanded: true });
+    expect(failure.message).not.toMatch(/No day was committed/);
+    expect(failure.message).toMatch(
+      /the commit for 2026-11-01 failed, retryable, and may have landed\. No earlier day was committed\. This table appends, so a rerun writes the committed days again: read 2026-11-01 to see whether it landed before you rerun it\./,
+    );
   });
 
   it("refuses a newest version whose table the sink has not made yet, naming the way out", async () => {

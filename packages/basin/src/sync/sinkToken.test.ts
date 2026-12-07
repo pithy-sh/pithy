@@ -107,7 +107,7 @@ describe("verifySinkToken", () => {
     ] as const) {
       const fake = account(accountReply, userReply);
       const error = await refusal(verifySinkToken({ accountId: ACCOUNT, token: "t", fetch: fake.fetch }));
-      expect(error.kind).toBe("rejected");
+      expect(error.kind).toBe("rate_limited");
       expect(error.status).toBe(429);
       expect(error.message).not.toContain("not an active API token");
     }

@@ -144,6 +144,32 @@ describe("createSqlClient", () => {
     expect(fake.requests).toHaveLength(1);
   });
 
+  it("never retries a rate limit: a query's retries are edge failures and no answer only", async () => {
+    const fake = fakeFetch({
+      method: "POST",
+      url: URL,
+      reply: { status: 429, json: { ...sqlFailures.parser.body, errors: [{ code: 10000, message: "Rate limited" }] } },
+    });
+    expect(await failure(client(fake.fetch).query("SELECT id FROM t LIMIT 1"))).toMatchObject({ kind: "rate_limited" });
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it("carries a rate limit's Retry-After, with the SQL, whether or not the body is an envelope", async () => {
+    const bodies = [
+      JSON.stringify({ ...sqlFailures.parser.body, errors: [{ code: 10000, message: "Rate limited" }] }),
+      "<html/>",
+    ];
+    for (const body of bodies) {
+      const fetch = async () => new Response(body, { status: 429, headers: { "retry-after": "30" } });
+      expect(await failure(client(fetch).query("SELECT id FROM t LIMIT 1"))).toMatchObject({
+        kind: "rate_limited",
+        status: 429,
+        retryAfterMs: 30_000,
+        sql: "SELECT id FROM t LIMIT 1",
+      });
+    }
+  });
+
   it("holds queries to the concurrency cap", async () => {
     let inFlight = 0;
     let peak = 0;

@@ -41,6 +41,11 @@ describe("classifyFailure", () => {
     expect(classifyFailure(503, "unavailable")).toBe("edge");
   });
 
+  it("reads a 429 as a rate limit, whatever its message", () => {
+    expect(classifyFailure(429, "Rate limit exceeded: too many commits to this table or view")).toBe("rate_limited");
+    expect(classifyFailure(429, "")).toBe("rate_limited");
+  });
+
   it("reads 401 and 403 as a refused token", () => {
     expect(classifyFailure(401, "Authentication error")).toBe("auth");
     expect(classifyFailure(403, "Unauthorized to access requested resource", 9109)).toBe("auth");
@@ -48,8 +53,9 @@ describe("classifyFailure", () => {
 });
 
 describe("BasinError", () => {
-  it("is retryable only as an edge failure", () => {
+  it("is retryable only as an edge failure or a rate limit", () => {
     expect(new BasinError("edge", "x").retryable).toBe(true);
+    expect(new BasinError("rate_limited", "x").retryable).toBe(true);
     expect(new BasinError("query", "x").retryable).toBe(false);
     expect(new BasinError("conflict", "x").retryable).toBe(false);
   });
@@ -73,6 +79,16 @@ describe("BasinError", () => {
     });
     expect(error.cause).toBe(cause);
     expect(error.partial).toBeUndefined();
+    expect(error.retryAfterMs).toBeUndefined();
+    expect(error.mayHaveLanded).toBe(false);
+  });
+
+  it("carries that a commit may have landed", () => {
+    expect(new BasinError("edge", "no answer", { status: 500, mayHaveLanded: true }).mayHaveLanded).toBe(true);
+  });
+
+  it("carries the wait a rate limit asked for", () => {
+    expect(new BasinError("rate_limited", "slow down", { status: 429, retryAfterMs: 2000 }).retryAfterMs).toBe(2000);
   });
 
   it("carries where a split insert stood when one of its requests failed", () => {

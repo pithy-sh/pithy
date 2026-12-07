@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { BasinError, classifyFailure } from "../error";
-import { type Fetch, send } from "../rest/http";
+import { type Fetch, retryAfterOf, send } from "../rest/http";
 import { createSqlClient, type SqlClient } from "../sql/client";
 import { MINUTE } from "../table/define";
 import { MARKER_COLUMN } from "../table/naming";
@@ -50,7 +50,7 @@ export function createCutoverProbe(options: CutoverProbeOptions): CutoverProbe {
         throw new BasinError(
           classifyFailure(response.status, ""),
           `The marker row could not be sent: ingest answered HTTP ${response.status}.`,
-          { status: response.status },
+          { status: response.status, ...retryAfterOf(response) },
         );
       }
     },

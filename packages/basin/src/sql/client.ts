@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: MIT
 
 import { BasinError } from "../error";
-import { CloudflareEnvelope, envelopeFailure, parseJson, type RestOptions, send, validate } from "../rest/http";
+import {
+  CloudflareEnvelope,
+  cloudflareFailure,
+  envelopeFailure,
+  parseJson,
+  type RestOptions,
+  send,
+  validate,
+} from "../rest/http";
 import { type QueryColumn, type QueryMetrics, QueryResultBody } from "./result";
 
 /** The Basin SQL endpoint. */
@@ -174,6 +182,7 @@ export function createSqlClient(options: SqlClientOptions): SqlClient {
       ...(signal === undefined ? {} : { signal }),
     });
     const text = await readGuarded(response, maxBytes, sql);
+    if (!response.ok) throw cloudflareFailure(response, text, "Basin SQL", { sql });
     const body = parseJson(text, response.status, "Basin SQL");
     const envelope = CloudflareEnvelope.safeParse(body);
     if (!envelope.success) {
@@ -186,14 +195,7 @@ export function createSqlClient(options: SqlClientOptions): SqlClient {
         },
       );
     }
-    if (!response.ok || !envelope.data.success) {
-      const failure = envelopeFailure(response.status, envelope.data.errors, "Basin SQL");
-      throw new BasinError(failure.kind, failure.message, {
-        status: response.status,
-        ...(failure.code === undefined ? {} : { code: failure.code }),
-        sql,
-      });
-    }
+    if (!envelope.data.success) throw envelopeFailure(response.status, envelope.data.errors, "Basin SQL", { sql });
     const result = validate(QueryResultBody, envelope.data.result, response.status, "Basin SQL");
     return {
       requestId: result.request_id,
@@ -218,7 +220,9 @@ export function createSqlClient(options: SqlClientOptions): SqlClient {
             await options.cache?.set(sql, result);
             return result;
           } catch (error) {
-            const retryable = error instanceof BasinError && (error.retryable || error.kind === "network");
+            // An edge failure and no answer are retried here. A rate limit is thrown with Basin's `Retry-After`, for the caller to wait out.
+            const retryable =
+              error instanceof BasinError && ((error.kind === "edge" && error.retryable) || error.kind === "network");
             if (!retryable || attempt >= attempts || signal?.aborted === true) throw error;
             await sleep(Math.min(maxDelay, baseDelay * 2 ** (attempt - 1)));
           }

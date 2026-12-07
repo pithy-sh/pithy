@@ -43,6 +43,15 @@ describe("createCutoverProbe", () => {
     await expect(probe.send("https://s1.ingest.cloudflare.com", {})).rejects.toMatchObject({ kind: "auth" });
   });
 
+  it("carries a rate limit's Retry-After on a marker ingest refused", async () => {
+    const fetch = async () => new Response("", { status: 429, headers: { "retry-after": "5" } });
+    const probe = createCutoverProbe({ accountId: ACCOUNT, bucket: BUCKET, token: "t", fetch });
+    await expect(probe.send("https://s1.ingest.cloudflare.com", {})).rejects.toMatchObject({
+      kind: "rate_limited",
+      retryAfterMs: 5000,
+    });
+  });
+
   it("looks for the marker in a version's table, and reads a table not there yet as not landed", async () => {
     const fake = fakeFetch(
       { method: "POST", url: SQL, reply: { json: count(1) } },

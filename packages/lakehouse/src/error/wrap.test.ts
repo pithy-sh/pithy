@@ -24,6 +24,7 @@ describe("toLakehouseError", () => {
     not_found: "lakehouse/not_synced",
     auth: "core/upstream_failed",
     edge: "core/upstream_failed",
+    rate_limited: "core/upstream_failed",
     rejected: "core/upstream_failed",
     invalid_response: "core/upstream_failed",
     network: "core/upstream_failed",
