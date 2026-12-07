@@ -141,6 +141,25 @@ describe("createCatalogClient", () => {
     );
   });
 
+  it("sends the config GET again after one that failed, and keeps the prefix once it answers", async () => {
+    let configs = 0;
+    const fake = fakeFetch(
+      {
+        ...CONFIG,
+        reply: () => {
+          configs += 1;
+          return configs === 1 ? { status: 503, text: "unavailable" } : { json: icebergConfig };
+        },
+      },
+      { method: "GET", url: `${REST}/${PREFIX}/namespaces/probe/tables/events`, reply: { json: loadTableSinkCreated } },
+    );
+    const catalog = client(fake);
+    await expect(catalog.loadTable("probe", "events")).rejects.toMatchObject({ kind: "edge", status: 503 });
+    await catalog.loadTable("probe", "events");
+    await catalog.loadTable("probe", "events");
+    expect(configs).toBe(2);
+  });
+
   it("answers whether a table exists, false on 404", async () => {
     const fake = fakeFetch(CONFIG, {
       method: "GET",

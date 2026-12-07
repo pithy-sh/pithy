@@ -83,6 +83,15 @@ describe("createR2Storage", () => {
     expect(await failure(Promise.resolve(writer?.finish()))).toMatchObject({ kind: "auth", status: 403 });
   });
 
+  it("throws a 429 as rate_limited, carrying Retry-After, and a 5xx as edge", async () => {
+    const read = async (fetch: () => Promise<Response>) =>
+      (await createR2Storage({ config: vendedConfig, fetch }).reader("s3://b/k", 2)).slice(0);
+    const limiting = async () => new Response("<Error/>", { status: 429, headers: { "retry-after": "4" } });
+    expect(await failure(read(limiting))).toMatchObject({ kind: "rate_limited", status: 429, retryAfterMs: 4000 });
+    const failing = async () => new Response("<Error/>", { status: 500 });
+    expect(await failure(read(failing))).toMatchObject({ kind: "edge", status: 500, retryAfterMs: undefined });
+  });
+
   it("throws a request that got no answer as network, naming the object and nothing secret", async () => {
     const fetch = async () => {
       throw new TypeError("connection reset");

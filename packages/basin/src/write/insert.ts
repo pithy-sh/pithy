@@ -3,7 +3,7 @@
 
 import { z } from "zod";
 import { BasinError, classifyFailure } from "../error";
-import { type Fetch, parseJson, type RestOptions, send, validate } from "../rest/http";
+import { type Fetch, parseJson, type RestOptions, retryAfterOf, send, validate } from "../rest/http";
 import type { Table } from "../table/define";
 import { encodeValue } from "../table/fields";
 import type { TableVersion } from "../versions/manifest";
@@ -142,7 +142,7 @@ async function sendRequest(
     const failure = new BasinError(
       classifyFailure(response.status, ""),
       `Ingest to ${name} failed with HTTP ${response.status}.`,
-      { status: response.status },
+      { status: response.status, ...retryAfterOf(response) },
     );
     const refused = response.status >= 400 && response.status < 500;
     return { failure, outcome: refused ? "refused" : "unknown" };
@@ -177,6 +177,7 @@ function partialFailure<Row>(
       ...(failure.status === undefined ? {} : { status: failure.status }),
       ...(failure.code === undefined ? {} : { code: failure.code }),
       ...(failure.requestId === undefined ? {} : { requestId: failure.requestId }),
+      ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
       cause: failure,
       retryable: false,
       partial,

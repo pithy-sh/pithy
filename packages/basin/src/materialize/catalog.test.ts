@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createBasin } from "../basin";
 import type { IcebergTableMetadata } from "../iceberg/metadata";
+import type { Fetch } from "../rest/http";
 import type { SqlClient } from "../sql/client";
 import { dailyPageRollup, manifest, pageViews, pageViewsDaily } from "../testing/exampleTables";
 import { type MemoryBasin, memoryBasin } from "../testing/memoryBasin";
@@ -183,16 +184,49 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
       .map((row) => `${row.event_id}@${(row.__ingest_ts as Date).toISOString().slice(0, 10)}`)
       .sort();
 
+  const SINK_COLUMNS = [
+    { name: "event_id", type: "string", required: true },
+    { name: "goal", type: "string", required: true },
+    { name: "occurred_at", type: "timestamp", required: true },
+    { name: "revenue", type: "double" },
+    { name: "session_id", type: "string", required: true },
+    { name: "tenant_id", type: "string", required: true },
+  ];
+
   beforeEach(() => {
-    basin.createTable(NS, SINK_TABLE, [
-      { name: "event_id", type: "string", required: true },
-      { name: "goal", type: "string", required: true },
-      { name: "occurred_at", type: "timestamp", required: true },
-      { name: "revenue", type: "double" },
-      { name: "session_id", type: "string", required: true },
-      { name: "tenant_id", type: "string", required: true },
-    ]);
+    basin.createTable(NS, SINK_TABLE, SINK_COLUMNS);
   });
+
+  /**
+   * A writer whose first commit is answered 500 and lands only when the next one is sent. Between the two, the
+   * writer loads and stages against `seen`, a copy of the table a sink has added rows to, so the second attempt
+   * stages other counts and is refused, and the third finds the first commit's snapshot.
+   */
+  function landingLate(seen: MemoryBasin) {
+    let held: { url: string; init: RequestInit | undefined } | undefined;
+    let posts = 0;
+    const fetch: Fetch = async (url, init) => {
+      if (init?.method !== "POST") return (posts === 1 ? seen : basin).fetch(url, init);
+      posts += 1;
+      if (posts === 1) {
+        held = { url, init };
+        return new Response("<html>500 Internal Server Error</html>", { status: 500 });
+      }
+      if (held !== undefined) {
+        await basin.fetch(held.url, held.init);
+        held = undefined;
+      }
+      return basin.fetch(url, init);
+    };
+    return createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "t",
+      fetch,
+      sleep: async () => {},
+      now: () => RAN,
+    });
+  }
 
   it("commits one day through the Iceberg REST catalog, never a pipeline, into that day's partition", async () => {
     const written = await writer().backfillDay(NS, SINK_TABLE, day(NOV_1), [
@@ -222,6 +256,92 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
     expect(await ids()).toEqual(["e1@2026-11-01", "live-1@2026-11-02", "live-2@2026-11-02"]);
     const parquet = [...basin.objects.keys()].filter((key) => key.endsWith(".parquet"));
     expect(parquet).toHaveLength(3);
+  });
+
+  it.each([
+    ["a keyed day", KEY],
+    ["an appended day", undefined],
+  ])("leaves one copy of %s when its commit landed and Basin answered 500, then retried", async (_, key) => {
+    await basin.append(NS, SINK_TABLE, [live("live-1")]);
+    let failed = false;
+    const fetch: Fetch = async (url, init) => {
+      const answer = await basin.fetch(url, init);
+      if (init?.method !== "POST" || failed) return answer;
+      failed = true;
+      return new Response("<html>500 Internal Server Error</html>", { status: 500 });
+    };
+    const flaky = createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "t",
+      fetch,
+      sleep: async () => {},
+      now: () => RAN,
+    });
+    const written = await flaky.backfillDay(NS, SINK_TABLE, { ...day(NOV_1), key }, [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+      conversion("e2", "2026-11-01T10:00:00.000Z"),
+    ]);
+    expect(failed).toBe(true);
+    expect(written).toEqual({ replacedRows: 0, writtenRows: 2, attempts: 1 });
+    expect(basin.commits).toEqual({ applied: 1, refused: 0 });
+    expect(await ids()).toEqual(["e1@2026-11-01", "e2@2026-11-01", "live-1@2026-11-02"]);
+  });
+
+  it("leaves one copy of each day when a commit of several days landed and Basin answered 500, then retried", async () => {
+    let failed = false;
+    const fetch: Fetch = async (url, init) => {
+      const answer = await basin.fetch(url, init);
+      if (init?.method !== "POST" || failed) return answer;
+      failed = true;
+      return new Response("<html>500 Internal Server Error</html>", { status: 500 });
+    };
+    const flaky = createCatalogWriter({
+      accountId: ACCOUNT,
+      bucket: BUCKET,
+      token: "t",
+      fetch,
+      sleep: async () => {},
+      now: () => RAN,
+    });
+    const twoDays = { ...day(NOV_1), to: new Date(NOV_2.getTime() + 86_400_000) };
+    const written = await flaky.backfillDay(NS, SINK_TABLE, twoDays, [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+      conversion("e2", "2026-11-02T10:00:00.000Z"),
+    ]);
+    expect(written).toEqual({
+      replacedRows: 0,
+      writtenRows: 2,
+      attempts: 1,
+      days: [
+        { day: "2026-11-01", replacedRows: 0, writtenRows: 1 },
+        { day: "2026-11-02", replacedRows: 0, writtenRows: 1 },
+      ],
+    });
+    expect(await ids()).toEqual(["e1@2026-11-01", "e2@2026-11-02"]);
+  });
+
+  it("reports each day of the commit that landed late, not of a later attempt that staged other counts", async () => {
+    const seen = memoryBasin();
+    seen.createTable(NS, SINK_TABLE, SINK_COLUMNS);
+    await seen.append(NS, SINK_TABLE, [live("e2")]);
+    const twoDays = { ...day(NOV_1), to: new Date(NOV_2.getTime() + 86_400_000) };
+    const written = await landingLate(seen).backfillDay(NS, SINK_TABLE, twoDays, [
+      conversion("e1", "2026-11-01T09:00:00.000Z"),
+      conversion("e2", "2026-11-02T10:00:00.000Z"),
+    ]);
+    expect(seen.commits).toEqual({ applied: 0, refused: 0 });
+    expect(basin.commits).toEqual({ applied: 1, refused: 1 });
+    expect(written).toEqual({
+      replacedRows: 0,
+      writtenRows: 2,
+      attempts: 1,
+      days: [
+        { day: "2026-11-01", replacedRows: 0, writtenRows: 1 },
+        { day: "2026-11-02", replacedRows: 0, writtenRows: 1 },
+      ],
+    });
+    expect(await ids()).toEqual(["e1@2026-11-01", "e2@2026-11-02"]);
   });
 
   it("replaces by key on a rerun, leaving one copy, and a table that does not exist is a not_found", async () => {
@@ -378,6 +498,66 @@ describe("createCatalogWriter under backfill, against Basin Catalog in memory", 
         days,
       });
       expect(await olderIds()).toEqual([]);
+    });
+
+    it("reports the outranked rows and each day of the clear that landed late, not of a later attempt that staged other counts", async () => {
+      const SESSIONS = "sessions__5e550001";
+      const columns = [
+        { name: "closed_at", type: "timestamp", required: true },
+        { name: "session_id", type: "string", required: true },
+        { name: "started_at", type: "timestamp", required: true },
+        { name: "tenant_id", type: "string", required: true },
+      ];
+      const held = (session: string, startedAt: string, closedAt: string) => ({
+        __ingest_ts: new Date(startedAt),
+        closed_at: new Date(closedAt),
+        session_id: session,
+        started_at: new Date(startedAt),
+        tenant_id: "acme",
+      });
+      const copies = [
+        held("s1", "2026-11-01T09:00:00.000Z", "2026-11-01T10:00:00.000Z"),
+        held("s2", "2026-11-02T09:00:00.000Z", "2026-11-02T10:00:00.000Z"),
+      ];
+      basin.createTable(NS, SESSIONS, columns);
+      await basin.append(NS, SESSIONS, copies);
+      const seen = memoryBasin();
+      seen.createTable(NS, SESSIONS, columns);
+      await seen.append(NS, SESSIONS, copies);
+      await seen.append(NS, SESSIONS, [held("s2", "2026-11-02T09:00:00.000Z", "2026-11-02T23:00:00.000Z")]);
+      const visit = (session: string, startedAt: string, closedAt: string) => ({
+        tenant_id: "acme",
+        session_id: session,
+        started_at: startedAt,
+        closed_at: closedAt,
+      });
+      const cleared = await landingLate(seen).clearDay(
+        NS,
+        SESSIONS,
+        {
+          timeColumn: "started_at",
+          from: NOV_1,
+          to: new Date(NOV_2.getTime() + 86_400_000),
+          key: ["tenant_id", "session_id"],
+          order: "closed_at",
+        },
+        [
+          visit("s1", "2026-11-01T09:00:00.000Z", "2026-11-01T12:00:00.000Z"),
+          visit("s2", "2026-11-02T09:00:00.000Z", "2026-11-02T12:00:00.000Z"),
+        ],
+      );
+      expect(seen.commits).toEqual({ applied: 0, refused: 0 });
+      expect(basin.commits).toEqual({ applied: 1, refused: 1 });
+      expect(cleared).toEqual({
+        clearedRows: 2,
+        outranked: [],
+        attempts: 1,
+        days: [
+          { day: "2026-11-01", clearedRows: 1 },
+          { day: "2026-11-02", clearedRows: 1 },
+        ],
+      });
+      expect(await basin.rows(NS, SESSIONS)).toEqual([]);
     });
 
     it("stages again on the fresh snapshot when a commit lands between attempts, and a missing table is a not_found", async () => {

@@ -184,7 +184,8 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
   let prefix: Promise<string> | undefined;
 
   const resolvePrefix = () => {
-    prefix ??= callIceberg(
+    if (prefix !== undefined) return prefix;
+    const pending = callIceberg(
       options,
       { method: "GET", url: `${rest}/config?warehouse=${encodeURIComponent(warehouse)}` },
       IcebergConfig,
@@ -194,7 +195,12 @@ export function createCatalogClient(options: CatalogClientOptions): CatalogClien
       if (found === undefined) throw new BasinError("invalid_response", "Catalog config named no prefix.");
       return found;
     });
-    return prefix;
+    // A failed GET is not kept, so the next call sends it again.
+    prefix = pending;
+    pending.catch(() => {
+      if (prefix === pending) prefix = undefined;
+    });
+    return pending;
   };
   const tableUrl = async (namespace: string, table: string) =>
     `${rest}/${await resolvePrefix()}/namespaces/${encodeURIComponent(namespace)}/tables/${encodeURIComponent(table)}`;

@@ -368,7 +368,7 @@ describe("materialize", () => {
     });
   });
 
-  it("marks a commit conflict and a write with no answer retryable, and a refused write final", async () => {
+  it("marks a commit conflict, a rate limit and a write with no answer retryable, and a refused write final", async () => {
     const { client } = answering([rollupRow("/", 1)]);
     const conflict = await failure(
       basinWith(client, recordingWriter(new BasinError("conflict", "moved", { status: 409 })).writer).materialize(
@@ -385,6 +385,14 @@ describe("materialize", () => {
       }),
     );
     expect(network.retryable).toBe(true);
+    const limited = await failure(
+      basinWith(
+        client,
+        recordingWriter(new BasinError("rate_limited", "slow down", { status: 429 })).writer,
+      ).materialize(dailyPageRollup, { into: pageViewsDaily, params }),
+    );
+    expect(limited.retryable).toBe(true);
+    expect(limited.message).toContain("the write failed, retryable");
     const auth = await failure(
       basinWith(client, recordingWriter(new BasinError("auth", "no", { status: 403 })).writer).materialize(
         dailyPageRollup,

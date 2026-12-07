@@ -41,17 +41,19 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
     ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
   });
 
+  /** Commit a window write, returning its counts and, for a backfill of several days, each day's share. */
   async function commit(
     namespace: string,
     table: string,
-    stage: CommitOptions<{ replacedRows: number; writtenRows: number }>["stage"],
-  ): Promise<WindowWrite> {
+    stage: CommitOptions<{ replacedRows: number; writtenRows: number; days?: BackfillWrite["days"] }>["stage"],
+  ): Promise<WindowWrite & Pick<BackfillWrite, "days">> {
     const committed = await commitWithRetry({ ...retry(namespace, table), stage });
     const counts = committed.result;
     return {
       replacedRows: counts?.replacedRows ?? 0,
       writtenRows: counts?.writtenRows ?? 0,
       attempts: counts === undefined ? 0 : committed.attempts,
+      ...(counts?.days === undefined ? {} : { days: counts.days }),
     };
   }
 
@@ -63,15 +65,18 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
         return staged === undefined ? undefined : { staged: staged.staged, result: staged.counts };
       }),
     async backfillDay(namespace, table, scope, records): Promise<BackfillWrite> {
-      let days: BackfillWrite["days"];
+      // The days ride on the staged result, so they are the ones of the attempt that landed.
       const written = await commit(namespace, table, async ({ metadata, storage }) => {
         const staged = await stageBackfill({ metadata, storage, scope, records, ...now });
-        days = staged?.days;
-        return staged === undefined ? undefined : { staged: staged.staged, result: staged.counts };
+        if (staged === undefined) return undefined;
+        const result = staged.days === undefined ? staged.counts : { ...staged.counts, days: staged.days };
+        return { staged: staged.staged, result };
       });
       // A scope of several days always reports its days, even when the newest copies outranked every row.
-      if (days === undefined && dayLabel(scope.from) !== dayLabel(new Date(scope.to.getTime() - 1))) days = [];
-      return days === undefined ? written : { ...written, days };
+      if (written.days === undefined && dayLabel(scope.from) !== dayLabel(new Date(scope.to.getTime() - 1))) {
+        return { ...written, days: [] };
+      }
+      return written;
     },
     async clearDay(namespace, table, scope, records, clearOptions): Promise<DayClear> {
       if (clearOptions?.dryRun === true) {
@@ -84,19 +89,25 @@ export function createCatalogWriter(options: CatalogWriterOptions): TableWriter 
           ...(days === undefined ? {} : { days }),
         };
       }
-      let outranked: readonly number[] = [];
-      let days: DayClear["days"];
+      // What the last staging read, for a clear with nothing to commit; the result of the attempt that landed otherwise.
+      let read: { readonly outranked: readonly number[]; readonly days: DayClear["days"] } = {
+        outranked: [],
+        days: undefined,
+      };
       const committed = await commitWithRetry({
         ...retry(namespace, table),
         stage: async ({ metadata, storage }) => {
           const cleared = await stageDayClear({ metadata, storage, scope, records, ...now });
-          outranked = cleared.counts.outranked;
-          days = cleared.days;
-          return cleared.staged === undefined ? undefined : { staged: cleared.staged, result: cleared.counts };
+          read = { outranked: cleared.counts.outranked, days: cleared.days };
+          return cleared.staged === undefined
+            ? undefined
+            : { staged: cleared.staged, result: { counts: cleared.counts, days: cleared.days } };
         },
       });
+      const outranked = committed.result?.counts.outranked ?? read.outranked;
+      const days = committed.result === undefined ? read.days : committed.result.days;
       return {
-        clearedRows: committed.result?.clearedRows ?? 0,
+        clearedRows: committed.result?.counts.clearedRows ?? 0,
         outranked,
         attempts: committed.result === undefined ? 0 : committed.attempts,
         ...(days === undefined ? {} : { days }),

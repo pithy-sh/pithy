@@ -8,8 +8,10 @@
  * - `query`: Basin's parser or planner refused it. Its message starts `invalid query:`.
  * - `not_found`: a table, namespace, bucket or resource that does not exist. HTTP 404.
  * - `auth`: the token was refused. HTTP 401 or 403.
+ * - `rate_limited`: Basin refused the request as over a rate it sets, HTTP 429, such as a table's commit rate. Worth
+ *   retrying, after at least the wait in {@link BasinError.retryAfterMs} when Basin sent one.
  * - `rejected`: any other request Basin refused, HTTP 4xx.
- * - `edge`: Basin failed on its side, HTTP 5xx or error `80001`. The only kind worth retrying.
+ * - `edge`: Basin failed on its side, HTTP 5xx or error `80001`. Worth retrying.
  * - `invalid_response`: Basin answered with a body this package could not validate.
  * - `too_large`: a query's response passed the byte guard and was cut off.
  * - `invalid_row`: a row its table's Zod object refuses, caught before anything was sent.
@@ -23,6 +25,7 @@ export type BasinErrorKind =
   | "query"
   | "not_found"
   | "auth"
+  | "rate_limited"
   | "rejected"
   | "edge"
   | "invalid_response"
@@ -62,6 +65,10 @@ export interface BasinErrorOptions {
   readonly retryable?: boolean;
   /** Where a split HTTP insert stood when one of its requests failed. */
   readonly partial?: PartialInsert;
+  /** The wait Basin asked for in `Retry-After` before a request is sent again, in milliseconds. */
+  readonly retryAfterMs?: number;
+  /** Whether a write this failure answered may have been applied all the same. */
+  readonly mayHaveLanded?: boolean;
 }
 
 /**
@@ -77,6 +84,14 @@ export class BasinError extends Error {
   readonly code: number | undefined;
   readonly sql: string | undefined;
   readonly requestId: string | undefined;
+  /** The wait Basin asked for in `Retry-After` before a request is sent again, in milliseconds, when it sent one. */
+  readonly retryAfterMs: number | undefined;
+  /**
+   * True when a table commit Basin answered with a 5xx, or did not answer at all (no answer, or a success whose body
+   * could not be read), may have landed, and no load of the table after it could say whether it did. Read the table
+   * before sending it again: on an append, a second send writes its rows twice. False on every other failure.
+   */
+  readonly mayHaveLanded: boolean;
   /**
    * Set when an HTTP insert sent as more than one request failed part-way: the rows committed, the rows whose outcome
    * is unknown, and the rows never sent. Send `notSent` again, and decide about `unknown`, which only a dedupe key makes
@@ -97,17 +112,22 @@ export class BasinError extends Error {
     this.code = options.code;
     this.sql = options.sql;
     this.requestId = options.requestId;
+    this.retryAfterMs = options.retryAfterMs;
+    this.mayHaveLanded = options.mayHaveLanded ?? false;
     this.#partial = options.partial;
     this.#retryable = options.retryable;
   }
 
-  /** Whether sending the same request again can succeed: an edge failure can, unless the error says otherwise. */
+  /**
+   * Whether sending the same request again can succeed: an edge failure or a rate limit can, unless the error says
+   * otherwise.
+   */
   get retryable(): boolean {
-    return this.#retryable ?? this.kind === "edge";
+    return this.#retryable ?? (this.kind === "edge" || this.kind === "rate_limited");
   }
 }
 
-/** Basin's documented code for an edge failure, which is the one failure worth retrying. */
+/** Basin's documented code for an edge failure, which is worth retrying. */
 export const EDGE_FAILURE_CODE = 80001;
 
 /**
@@ -125,6 +145,7 @@ export function classifyFailure(status: number, message: string, code?: number):
   if (code === EDGE_FAILURE_CODE) return "edge";
   if (status === 404) return "not_found";
   if (status === 401 || status === 403) return "auth";
+  if (status === 429) return "rate_limited";
   if (status >= 500) return "edge";
   return "rejected";
 }

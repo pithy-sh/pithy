@@ -88,6 +88,30 @@ export async function send(options: RestOptions, request: RestRequest): Promise<
   }
 }
 
+/**
+ * Read a response's body, turning a body that broke off into a {@link BasinError}: classified on the status when it
+ * failed, and `network` when it succeeded, since the answer was never read.
+ */
+async function readBody(response: Response, request: RestRequest, what: string): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error) {
+    if (request.signal?.aborted === true) throw error;
+    if (!response.ok) {
+      throw new BasinError(classifyFailure(response.status, ""), `${what} failed with HTTP ${response.status}.`, {
+        status: response.status,
+        cause: error,
+        ...retryAfterOf(response),
+      });
+    }
+    throw new BasinError(
+      "network",
+      `${request.method} ${redactUrl(request.url)} answered ${response.status}, and its body could not be read.`,
+      { status: response.status, cause: error },
+    );
+  }
+}
+
 /** A URL without its query string, for messages. */
 function redactUrl(url: string): string {
   const at = url.indexOf("?");
@@ -122,14 +146,59 @@ export function parseJson(
   }
 }
 
+/**
+ * The wait a `Retry-After` header asks for, in milliseconds: a whole number of seconds, or an HTTP date, a past one
+ * being no wait. `undefined` for no header, or one that is neither.
+ */
+export function retryAfterMs(header: string | null, now: number = Date.now()): number | undefined {
+  if (header === null) return undefined;
+  const value = header.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  if (!/[a-z]/i.test(value)) return undefined;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+}
+
+/** A failed response's `Retry-After`, as the {@link BasinError} option that carries it, or nothing. */
+export function retryAfterOf(response: Response): { readonly retryAfterMs?: number } {
+  const wait = retryAfterMs(response.headers.get("retry-after"));
+  return wait === undefined ? {} : { retryAfterMs: wait };
+}
+
 /** The {@link BasinError} for a failure Cloudflare reported in its envelope. */
-export function envelopeFailure(status: number, failures: readonly CloudflareFailure[], what: string): BasinError {
+export function envelopeFailure(
+  status: number,
+  failures: readonly CloudflareFailure[],
+  what: string,
+  options: { readonly retryAfterMs?: number; readonly sql?: string } = {},
+): BasinError {
   const first = failures[0];
   const message = first?.message ?? `HTTP ${status}`;
   const kind: BasinErrorKind = classifyFailure(status, message, first?.code);
   return new BasinError(kind, `${what} failed: ${message}`, {
     status,
     ...(first === undefined ? {} : { code: first.code }),
+    ...options,
+  });
+}
+
+/**
+ * The {@link BasinError} for a failed status from a v4 API: the envelope's failure when the body is one, otherwise
+ * classified on the status alone, so an edge's HTML error page is still an `edge` failure. Either carries the
+ * response's `Retry-After`.
+ */
+export function cloudflareFailure(
+  response: Response,
+  text: string,
+  what: string,
+  options: { readonly sql?: string } = {},
+): BasinError {
+  const extra = { ...options, ...retryAfterOf(response) };
+  const envelope = CloudflareEnvelope.safeParse(safeJson(text));
+  if (envelope.success) return envelopeFailure(response.status, envelope.data.errors, what, extra);
+  return new BasinError(classifyFailure(response.status, ""), `${what} failed with HTTP ${response.status}.`, {
+    status: response.status,
+    ...extra,
   });
 }
 
@@ -158,19 +227,16 @@ export async function callCloudflarePage<T extends z.ZodType>(
   what: string,
 ): Promise<{ result: z.output<T>; resultInfo: unknown }> {
   const response = await send(options, request);
-  const text = await response.text();
+  const text = await readBody(response, request, what);
   if (response.status === 204 || (response.ok && text.trim() === "")) {
     return { result: validate(schema, null, response.status, what), resultInfo: undefined };
   }
 
+  if (!response.ok) throw cloudflareFailure(response, text, what);
+
   const body = parseJson(text, response.status, what);
   const envelope = CloudflareEnvelope.safeParse(body);
   if (!envelope.success) {
-    if (!response.ok) {
-      throw new BasinError(classifyFailure(response.status, ""), `${what} failed with HTTP ${response.status}.`, {
-        status: response.status,
-      });
-    }
     throw new BasinError(
       "invalid_response",
       `${what} answered with an unexpected body: ${describeIssues(envelope.error)}.`,
@@ -179,7 +245,7 @@ export async function callCloudflarePage<T extends z.ZodType>(
       },
     );
   }
-  if (!response.ok || !envelope.data.success) throw envelopeFailure(response.status, envelope.data.errors, what);
+  if (!envelope.data.success) throw envelopeFailure(response.status, envelope.data.errors, what);
   return {
     result: validate(schema, envelope.data.result, response.status, what),
     resultInfo: (envelope.data as Record<string, unknown>).result_info,
@@ -201,12 +267,13 @@ export async function callIceberg<T extends z.ZodType>(
   decode?: (text: string) => unknown,
 ): Promise<z.output<T>> {
   const response = await send(options, request);
-  const text = await response.text();
+  const text = await readBody(response, request, what);
   if (!response.ok) {
     const failure = text.trim() === "" ? undefined : IcebergFailure.safeParse(safeJson(text));
     const message = failure?.success === true ? failure.data.error.message : `HTTP ${response.status}`;
     throw new BasinError(classifyFailure(response.status, message), `${what} failed: ${message}`, {
       status: response.status,
+      ...retryAfterOf(response),
     });
   }
   if (text.trim() === "") return validate(schema, null, response.status, what);

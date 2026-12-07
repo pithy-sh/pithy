@@ -256,6 +256,15 @@ describe("insertRows, when a request of a split batch fails", () => {
     expect(error.message).toContain("3 rows were committed, 0 are unknown and 7 were not sent");
   });
 
+  it("carries a rate limit's Retry-After, on one request and on a split batch", async () => {
+    const limited = () => new Response("", { status: 429, headers: { "retry-after": "7" } });
+    const single = insertRows(pageViews, newest, [view(now)], { token: "t", fetch: async () => limited() }, now);
+    await expect(single).rejects.toMatchObject({ kind: "rate_limited", retryAfterMs: 7000 });
+    const error = await failure(failingAt(2, limited));
+    expect(error).toMatchObject({ kind: "rate_limited", retryAfterMs: 7000 });
+    expect(error.partial?.notSent).toEqual([...second, ...rest]);
+  });
+
   it("reports a timed-out request's rows as unknown, never as committed or not sent", async () => {
     const error = await failure(
       failingAt(2, () => {

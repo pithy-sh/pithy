@@ -92,8 +92,11 @@ export interface BackfillContext {
   readonly now: () => Date;
 }
 
-/** Failure kinds a rerun can get past: Basin's edge, no answer, and a table that moved under every commit. */
-const TRANSIENT = new Set(["edge", "network", "conflict"]);
+/**
+ * Failure kinds a rerun can get past: Basin's edge, a rate limit, no answer, and a table that moved under every
+ * commit.
+ */
+const TRANSIENT = new Set(["edge", "rate_limited", "network", "conflict"]);
 
 function refused(
   name: string,
@@ -571,6 +574,8 @@ function restated(error: unknown, message: string, retryable: boolean): BasinErr
       ...(error.status === undefined ? {} : { status: error.status }),
       ...(error.code === undefined ? {} : { code: error.code }),
       ...(error.requestId === undefined ? {} : { requestId: error.requestId }),
+      ...(error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs }),
+      mayHaveLanded: error.mayHaveLanded,
     });
   }
   return new BasinError("refused", message, { retryable: false, cause: error });
@@ -586,13 +591,16 @@ function dayFailure(
   keyed: boolean,
   error: unknown,
 ): BasinError {
+  const uncertain = error instanceof BasinError && error.mayHaveLanded;
   const committed =
     done.length === 0
-      ? "No day was committed."
+      ? `No ${uncertain ? "earlier " : ""}day was committed.`
       : `${done.length} of ${total} days were committed, through ${done.at(-1)?.day}.`;
   const rerun = keyed
     ? "A rerun replaces what landed, so it leaves one copy."
-    : "This table appends, so a rerun writes the committed days again: rerun only the days that did not land.";
+    : uncertain
+      ? `This table appends, so a rerun writes the committed days again: read ${spanOf(days)} to see whether it landed before you rerun it.`
+      : "This table appends, so a rerun writes the committed days again: rerun only the days that did not land.";
   if (error instanceof BasinError && error.kind === "not_found") {
     return new BasinError(
       "refused",
@@ -602,6 +610,6 @@ function dayFailure(
   }
   const retryable = error instanceof BasinError && TRANSIENT.has(error.kind);
   const message =
-    `backfill ${name}: the commit for ${spanOf(days)} failed, ${retryable ? "retryable" : "final"}. ${committed} ${rerun} ${error instanceof Error ? error.message : ""}`.trim();
+    `backfill ${name}: the commit for ${spanOf(days)} failed, ${retryable ? "retryable" : "final"}${uncertain ? ", and may have landed" : ""}. ${committed} ${rerun} ${error instanceof Error ? error.message : ""}`.trim();
   return restated(error, message, retryable);
 }
