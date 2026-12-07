@@ -1063,3 +1063,368 @@ describe("sync, verifying the sink token", () => {
     expect(verify(derived)).toEqual([]);
   });
 });
+
+describe("sync, repairing a write path", () => {
+  const verify = (account: ReturnType<typeof fakeAccount>) =>
+    account.requests.filter((request) => request.url.endsWith("/tokens/verify"));
+  const invalid = {
+    status: 401,
+    json: { success: false, errors: [{ code: 1000, message: "Invalid API Token" }], messages: [], result: null },
+  };
+  const refuseEverywhere = (account: ReturnType<typeof fakeAccount>) =>
+    account.on(
+      { method: "GET", url: `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/tokens/verify`, reply: invalid },
+      { method: "GET", url: "https://api.cloudflare.com/client/v4/user/tokens/verify", reply: invalid },
+    );
+  const deletes = (account: ReturnType<typeof fakeAccount>) =>
+    account.writes().filter((request) => request.method === "DELETE");
+
+  it("deletes the pipeline, then the sink, recreates both with the current token, and keeps the manifest entry", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1], undefined, { catalogToken: "old-token" });
+    const before = first.versions.tables.gameEvents?.versions[0];
+    const repaired = await run(account, [gameEventsV1], first.versions, {
+      catalogToken: "new-token",
+      repair: ["gameEvents"],
+      now: () => new Date("2026-12-09T00:00:00.000Z"),
+    });
+    const resources = resourceNames("shop_prod", gameEventsV1, before?.schemaHash ?? "");
+    expect(repaired.actions).toEqual([
+      { table: "gameEvents", action: "delete-pipeline", name: resources.pipeline },
+      { table: "gameEvents", action: "delete-sink", name: resources.sink },
+      { table: "gameEvents", action: "create-sink", name: resources.sink },
+      { table: "gameEvents", action: "create-pipeline", name: resources.pipeline },
+      { table: "gameEvents", action: "repair-version", name: before?.tableName },
+    ]);
+    expect(deletes(account).map((request) => request.url)).toEqual([
+      expect.stringMatching(new RegExp(`/pipelines/${before?.pipelineId}$`)),
+      expect.stringMatching(new RegExp(`/sinks/${before?.sinkId}$`)),
+    ]);
+    const [after] = repaired.versions.tables.gameEvents?.versions ?? [];
+    expect(repaired.versions.tables.gameEvents?.versions).toHaveLength(1);
+    expect(after).toEqual({
+      ...before,
+      sinkId: expect.any(String),
+      pipelineId: expect.any(String),
+    });
+    expect(after?.sinkId).not.toBe(before?.sinkId);
+    expect(after?.pipelineId).not.toBe(before?.pipelineId);
+    expect([...account.sinks.keys()]).toEqual([after?.sinkId]);
+    expect([...account.pipelines.keys()]).toEqual([after?.pipelineId]);
+    const sinks = posted(account, "/sinks") as { config: { credentials?: unknown; token?: unknown } }[];
+    expect(JSON.stringify(sinks.at(-1))).toContain("new-token");
+    expect(JSON.stringify(sinks.at(-1))).not.toContain("old-token");
+  });
+
+  it("keeps a stable-stream table's shared stream, and sends a marker so the new sink creates the table", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [stableV1]);
+    const before = first.versions.tables.gameEvents?.versions[0];
+    const streamWrites = () => account.writes().filter((request) => request.url.includes("/streams"));
+    const streamsBefore = streamWrites().length;
+    const repaired = await run(account, [stableV1], first.versions, { repair: ["gameEvents"] });
+    expect(repaired.actions.map((action) => action.action)).toEqual([
+      "delete-pipeline",
+      "delete-sink",
+      "create-sink",
+      "create-pipeline",
+      "send-marker",
+      "repair-version",
+    ]);
+    expect(streamWrites()).toHaveLength(streamsBefore);
+    expect([...account.streams.keys()]).toEqual([before?.streamId]);
+    const [after] = repaired.versions.tables.gameEvents?.versions ?? [];
+    expect(after).toMatchObject({
+      schemaHash: before?.schemaHash,
+      tableName: before?.tableName,
+      streamName: before?.streamName,
+      streamId: before?.streamId,
+      endpoint: before?.endpoint,
+      createdAt: before?.createdAt,
+      stream: "stable",
+    });
+    expect(after?.sinkId).not.toBe(before?.sinkId);
+    expect(after?.pipelineId).not.toBe(before?.pipelineId);
+  });
+
+  it("deletes a leftover sink and pipeline found by name, so a repair cut short is finished by running it again", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    await run(account, [gameEventsV1], first.versions, { repair: ["gameEvents"] });
+    const again = await run(account, [gameEventsV1], first.versions, { repair: ["gameEvents"] });
+    expect(again.actions.map((action) => action.action)).toEqual([
+      "delete-pipeline",
+      "delete-sink",
+      "create-sink",
+      "create-pipeline",
+      "repair-version",
+    ]);
+    expect(account.sinks.size).toBe(1);
+    expect(account.pipelines.size).toBe(1);
+  });
+
+  it("repairs only the newest version, and leaves an earlier live version's sink, pipeline and manifest entry alone", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    const second = await run(account, [gameEventsV2], first.versions, { retire: false });
+    const [v1, v2] = second.versions.tables.gameEvents?.versions ?? [];
+    expect(v1?.sinkId).not.toBeNull();
+    expect(account.tables.has(`analytics.${v2?.tableName}`)).toBe(false);
+    const repaired = await run(account, [gameEventsV2], second.versions, { retire: false, repair: ["gameEvents"] });
+    const resources = resourceNames("shop_prod", gameEventsV2, v2?.schemaHash ?? "");
+    expect(repaired.actions).toEqual([
+      { table: "gameEvents", action: "delete-pipeline", name: resources.pipeline },
+      { table: "gameEvents", action: "delete-sink", name: resources.sink },
+      { table: "gameEvents", action: "create-sink", name: resources.sink },
+      { table: "gameEvents", action: "create-pipeline", name: resources.pipeline },
+      { table: "gameEvents", action: "repair-version", name: v2?.tableName },
+    ]);
+    expect(deletes(account).map((request) => request.url)).toEqual([
+      expect.stringMatching(new RegExp(`/pipelines/${v2?.pipelineId}$`)),
+      expect.stringMatching(new RegExp(`/sinks/${v2?.sinkId}$`)),
+    ]);
+    const [v1After, v2After] = repaired.versions.tables.gameEvents?.versions ?? [];
+    expect(repaired.versions.tables.gameEvents?.versions).toHaveLength(2);
+    expect(JSON.stringify(v1After)).toBe(JSON.stringify(v1));
+    expect(v2After).toEqual({ ...v2, sinkId: expect.any(String), pipelineId: expect.any(String) });
+    expect(v2After?.sinkId).not.toBe(v2?.sinkId);
+    expect(v2After?.pipelineId).not.toBe(v2?.pipelineId);
+    expect([...account.sinks.keys()].sort()).toEqual([v1?.sinkId, v2After?.sinkId].sort());
+    expect([...account.pipelines.keys()].sort()).toEqual([v1?.pipelineId, v2After?.pipelineId].sort());
+  });
+
+  it("refuses a table whose Iceberg table exists, with a BasinError, and deletes nothing", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    const before = account.writes().length;
+    const error = await run(account, [gameEventsV1], first.versions, { repair: ["gameEvents"] }).catch(
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(BasinError);
+    expect(error).toMatchObject({ kind: "refused" });
+    expect((error as BasinError).message).toMatch(/a sink cannot write to an existing table/);
+    expect((error as BasinError).message).toMatch(/schema change mints a new version/);
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("refuses an unknown table, a derived table, and a table with no version yet, before anything is deleted", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1, pageViewsDaily]);
+    const before = account.writes().length;
+    const cases: [readonly Table[], string, RegExp][] = [
+      [[gameEventsV1, pageViewsDaily], "nope", /nope matches no table/],
+      [[gameEventsV1, pageViewsDaily], "pageViewsDaily", /pageViewsDaily is derived/],
+      [[gameEventsV1, pageViewsDaily, sessions], "sessions", /sessions has no version/],
+    ];
+    for (const [tables, name, message] of cases) {
+      const error = await run(account, tables, first.versions, { repair: ["gameEvents", name] }).catch(
+        (thrown: unknown) => thrown,
+      );
+      expect(error).toBeInstanceOf(BasinError);
+      expect(error).toMatchObject({ kind: "refused" });
+      expect((error as BasinError).message).toMatch(message);
+      expect(account.writes()).toHaveLength(before);
+    }
+  });
+
+  it("refuses a table whose schema changed, since the sync mints a new version instead", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    const before = account.writes().length;
+    await expect(run(account, [gameEventsV2], first.versions, { repair: ["gameEvents"] })).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(/schema changed/),
+    });
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("makes every refusal, for any table, before it deletes anything for any table", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1]);
+    account.land();
+    const second = await run(account, [gameEventsV1, interactions], first.versions);
+    account.tables.clear();
+    account.tables.add(`analytics.${second.versions.tables.interactions?.versions[0]?.tableName}`);
+    const before = account.writes().length;
+    await expect(
+      run(account, [gameEventsV1, interactions], second.versions, { repair: ["gameEvents", "interactions"] }),
+    ).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(/^Cannot repair interactions: .* exists/),
+    });
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("refuses a repaired table that moved namespace, before anything is deleted", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    const before = account.writes().length;
+    const moved = defineTable({ name: "gameEvents", namespace: "games", schema: V1, timeField: "occurredAt" });
+    await expect(run(account, [moved], first.versions, { repair: ["gameEvents"] })).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(/moved from namespace analytics to games/),
+    });
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("refuses another table that moved namespace, before anything is deleted", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1, interactions]);
+    const before = account.writes().length;
+    const moved = defineTable({ ...interactionsOptions, namespace: "games" });
+    await expect(run(account, [gameEventsV1, moved], first.versions, { repair: ["gameEvents"] })).rejects.toMatchObject(
+      { kind: "refused", message: expect.stringMatching(/^interactions moved from namespace/) },
+    );
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("deletes nothing when a table ahead of the repaired one is refused", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [interactions, gameEventsV1]);
+    const interactionsTable = first.versions.tables.interactions?.versions[0]?.tableName;
+    account.tables.add(`analytics.${interactionsTable}`);
+    const { loadTableTwoSpecs } = await import("../testing/probe");
+    account.on({
+      method: "GET",
+      url: new RegExp(`/namespaces/analytics/tables/${interactionsTable}$`),
+      reply: { json: loadTableTwoSpecs },
+    });
+    const before = account.writes().length;
+    await expect(
+      run(account, [interactions, gameEventsV1], first.versions, { repair: ["gameEvents"] }),
+    ).rejects.toMatchObject({ kind: "refused", message: expect.stringContaining("2 partition specs") });
+    expect(deletes(account)).toEqual([]);
+    expect(account.writes()).toHaveLength(before);
+  });
+
+  it("leaves the repaired table a sink and pipeline under its own names when a later table is refused", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1, interactions]);
+    const before = first.versions.tables.gameEvents?.versions[0];
+    const interactionsTable = first.versions.tables.interactions?.versions[0]?.tableName;
+    account.tables.add(`analytics.${interactionsTable}`);
+    const { loadTableTwoSpecs } = await import("../testing/probe");
+    account.on({
+      method: "GET",
+      url: new RegExp(`/namespaces/analytics/tables/${interactionsTable}$`),
+      reply: { json: loadTableTwoSpecs },
+    });
+    await expect(
+      run(account, [gameEventsV1, interactions], first.versions, { repair: ["gameEvents"] }),
+    ).rejects.toMatchObject({ kind: "refused", message: expect.stringContaining("2 partition specs") });
+    const resources = resourceNames("shop_prod", gameEventsV1, before?.schemaHash ?? "");
+    const sinkNames = [...account.sinks.values()].map((sink) => sink.name);
+    const pipelineNames = [...account.pipelines.values()].map((pipeline) => pipeline.name);
+    expect(sinkNames).toContain(resources.sink);
+    expect(pipelineNames).toContain(resources.pipeline);
+    expect(account.sinks.has(before?.sinkId ?? "")).toBe(false);
+    const again = await run(account, [gameEventsV1], first.versions, { repair: ["gameEvents"] });
+    expect(again.actions.map((action) => action.action)).toEqual([
+      "delete-pipeline",
+      "delete-sink",
+      "create-sink",
+      "create-pipeline",
+      "repair-version",
+    ]);
+  });
+
+  const cutShortThenLanded = async (gameEventsTable: Table) => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsTable, interactions]);
+    const interactionsTable = first.versions.tables.interactions?.versions[0]?.tableName;
+    account.tables.add(`analytics.${interactionsTable}`);
+    const { loadTableTwoSpecs } = await import("../testing/probe");
+    account.on({
+      method: "GET",
+      url: new RegExp(`/namespaces/analytics/tables/${interactionsTable}$`),
+      reply: { json: loadTableTwoSpecs },
+    });
+    await expect(
+      run(account, [gameEventsTable, interactions], first.versions, { repair: ["gameEvents"] }),
+    ).rejects.toMatchObject({ kind: "refused", message: expect.stringContaining("2 partition specs") });
+    account.tables.add(`analytics.${first.versions.tables.gameEvents?.versions[0]?.tableName}`);
+    return { account, first };
+  };
+
+  for (const [label, table] of [
+    ["a stable-stream", stableV1],
+    ["a fixed", gameEventsV1],
+  ] as const) {
+    it(`records the live sink and pipeline of a repair cut short after the new sink created ${label} table`, async () => {
+      const { account, first } = await cutShortThenLanded(table);
+      const before = first.versions.tables.gameEvents?.versions[0];
+      const sinks = [...account.sinks.keys()];
+      const pipelines = [...account.pipelines.keys()];
+      const writes = account.writes().length;
+      const again = await run(account, [table], first.versions, { repair: ["gameEvents"] });
+      expect(again.actions).toEqual([{ table: "gameEvents", action: "repair-version", name: before?.tableName }]);
+      expect(account.writes()).toHaveLength(writes);
+      const [after] = again.versions.tables.gameEvents?.versions ?? [];
+      expect(after).toEqual({ ...before, sinkId: expect.any(String), pipelineId: expect.any(String) });
+      expect(sinks).toContain(after?.sinkId);
+      expect(pipelines).toContain(after?.pipelineId);
+      expect(after?.sinkId).not.toBe(before?.sinkId);
+      expect(after?.pipelineId).not.toBe(before?.pipelineId);
+    });
+  }
+
+  it("still refuses an existing table whose recorded sink or pipeline is live", async () => {
+    const { account, first } = await cutShortThenLanded(gameEventsV1);
+    const before = first.versions.tables.gameEvents?.versions[0];
+    const [live] = account.sinks.keys();
+    const manifest = structuredClone(first.versions);
+    const entry = manifest.tables.gameEvents;
+    if (entry === undefined || before === undefined) throw new Error("no gameEvents version");
+    entry.versions = [{ ...before, sinkId: live ?? null }];
+    await expect(run(account, [gameEventsV1], manifest, { repair: ["gameEvents"] })).rejects.toMatchObject({
+      kind: "refused",
+      message: expect.stringMatching(/a sink cannot write to an existing table/),
+    });
+  });
+
+  it("skips the token check on a repair given verifySinkToken: false", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1], undefined, { verifySinkToken: false });
+    refuseEverywhere(account);
+    const repaired = await run(account, [gameEventsV1], first.versions, {
+      repair: ["gameEvents"],
+      verifySinkToken: false,
+    });
+    expect(verify(account)).toEqual([]);
+    expect(repaired.actions.map((action) => action.action)).toContain("repair-version");
+  });
+
+  it("checks the sink token before any deletion, even with an injected pipelines client", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    refuseEverywhere(account);
+    const before = account.writes().length;
+    const pipelines = createPipelinesClient({ accountId: ACCOUNT, token: "edit-token", fetch: account.fetch });
+    await expect(
+      run(account, [gameEventsV1], first.versions, { pipelines, repair: ["gameEvents"] }),
+    ).rejects.toMatchObject({ kind: "refused", message: expect.stringContaining("not an active API token") });
+    expect(account.writes()).toHaveLength(before);
+    expect(verify(account).length).toBeGreaterThan(1);
+  });
+
+  it("verifies the token once, ahead of the first deletion", async () => {
+    const account = fakeAccount();
+    const first = await run(account, [gameEventsV1], undefined, { verifySinkToken: false });
+    await run(account, [gameEventsV1], first.versions, { repair: ["gameEvents"], catalogToken: "sink-token" });
+    const checks = verify(account);
+    expect(checks).toHaveLength(1);
+    expect(checks[0]?.headers.authorization).toBe("Bearer sink-token");
+    const firstDelete = account.requests.findIndex((request) => request.method === "DELETE");
+    expect(account.requests.indexOf(checks[0] as (typeof account.requests)[number])).toBeLessThan(firstDelete);
+  });
+
+  it("does nothing more than a sync for an empty repair list", async () => {
+    const account = fakeAccount();
+    const first = await run(account);
+    account.land();
+    const again = await run(account, [gameEventsV1], first.versions, { repair: [] });
+    expect(again.actions).toEqual([]);
+  });
+});

@@ -58,7 +58,10 @@ export interface SyncAction {
     | "set-maintenance"
     | "maintenance-waits-for-table"
     | "send-marker"
-    | "cutover";
+    | "cutover"
+    | "delete-pipeline"
+    | "delete-sink"
+    | "repair-version";
   /** The resource or table it acted on. */
   readonly name: string;
 }
@@ -90,9 +93,19 @@ export interface SyncOptions {
   readonly catalogToken?: string;
   /**
    * Whether the sink token is verified active, with no expiry, before the first sink is created. Default true, unless
-   * `pipelines` is injected: an injected client may give each sink a token of its own.
+   * `pipelines` is injected: an injected client may give each sink a token of its own. A repair verifies it whatever
+   * the client, unless this is false, since it deletes a write path before it creates the next.
    */
   readonly verifySinkToken?: boolean;
+  /**
+   * Tables, by name, whose newest version gets a new pipeline and sink, made with the current sink token. Each is
+   * refused, before anything is deleted for any of them, when it names no table in `tables`, a derived table, a table
+   * with no version, a schema that changed since its newest version, or a version whose table exists, since a sink
+   * cannot write to an existing table. A version whose table exists while neither recorded id is live, and a sink and
+   * pipeline stand under its names, is a repair cut short: their ids are recorded, and nothing is deleted or made. The
+   * manifest entry keeps its name, hash, stream and `createdAt`.
+   */
+  readonly repair?: readonly string[];
   /**
    * Starts the name of every stream, sink and pipeline, which share one account-wide namespace. Use one
    * per app and environment, such as `shop_prod`. Lowercase letters, digits and underscores.
@@ -278,6 +291,11 @@ interface Remote {
  * the pipeline and its status, with both pipelines kept. A table whose newest version has a typed stream of its own
  * keeps it until its schema next changes, which moves it onto a stable stream.
  *
+ * `repair` names tables whose newest version, its table not yet created, gets a new pipeline and sink. Every name is
+ * checked, then the sink token, before any pipeline or sink is deleted. Each repaired table's pipeline and sink are
+ * deleted in its turn among `tables`, just before they are created again. A repair cut short after its new sink
+ * created the table is finished by recording the ids of the sink and pipeline it finds under the version's names.
+ *
  * A derived table gets no stream, sink or pipeline. Its version's table is created at once through Basin
  * Catalog, partitioned `day(<time column>)`, and its manifest entry has no write path to name: only
  * `materialize()` writes it.
@@ -315,8 +333,8 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
   };
 
   let sinkTokenVerified: Promise<void> | undefined;
-  const verifySink = () => {
-    if (!(options.verifySinkToken ?? options.pipelines === undefined)) return;
+  const verifySink = (repairing = false) => {
+    if (!(options.verifySinkToken ?? (repairing || options.pipelines === undefined))) return;
     sinkTokenVerified ??= verifySinkToken({
       accountId: options.accountId,
       token: options.catalogToken ?? options.token,
@@ -347,7 +365,10 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
     readonly resource: { sink: string; pipeline: string };
     readonly previous: TableVersion | undefined;
     readonly createdAt: string;
-    /** Whether this run mints the version, rather than finishing the write path of one the manifest holds. */
+    /**
+     * Whether a marker row is sent for a version with no live one before it: this run mints it, or repairs it, rather
+     * than finishing the write path of one the manifest holds.
+     */
     readonly mint: boolean;
   }): Promise<TableVersion> => {
     const { table, tableName, resource, previous } = input;
@@ -443,15 +464,94 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
 
   for (const table of options.tables) {
     const entry = manifest.tables[table.name];
-    const hash = await manifestHash(table, entry?.versions.at(-1));
-    const tableName = versionTableName(table.tableName, hash);
-    const resource = resourceNames(options.prefix, table, hash);
-    if (entry !== undefined && entry.namespace !== table.namespace) {
+    if (entry !== undefined && entry.namespace !== table.namespace)
       throw new BasinError(
         "refused",
         `${table.name} moved from namespace ${entry.namespace} to ${table.namespace}. A table cannot move.`,
       );
+  }
+
+  const repairing = new Set(options.repair ?? []);
+  const repairs: {
+    table: Table;
+    version: TableVersion;
+    resource: ReturnType<typeof resourceNames>;
+    /** Whether a repair cut short already built the write path, and only its ids are recorded. */
+    adopt: boolean;
+  }[] = [];
+  for (const name of repairing) {
+    const table = options.tables.find((candidate) => candidate.name === name);
+    if (table === undefined) throw new BasinError("refused", `Cannot repair ${name}: ${name} matches no table.`);
+    if (table.derived)
+      throw new BasinError("refused", `Cannot repair ${name}: ${name} is derived, and has no sink or pipeline.`);
+    const entry = manifest.tables[name];
+    const version = entry?.versions.at(-1);
+    if (entry === undefined || version === undefined || version.streamId === null)
+      throw new BasinError(
+        "refused",
+        `Cannot repair ${name}: ${name} has no version with a write path. Sync it first.`,
+      );
+    if ((await manifestHash(table, version)) !== version.schemaHash)
+      throw new BasinError(
+        "refused",
+        `Cannot repair ${name}: its schema changed since ${version.tableName}. Sync without repair to mint a new version.`,
+      );
+    const resource = resourceNames(options.prefix, table, version.schemaHash);
+    let adopt = false;
+    if (await catalog.tableExists(table.namespace, version.tableName)) {
+      const found = await loadRemote();
+      const recordedLive =
+        found.sinks.some((sink) => sink.id === version.sinkId) ||
+        found.pipelines.some((pipeline) => pipeline.id === version.pipelineId);
+      const builtByRepair =
+        found.sinks.some((sink) => sink.name === resource.sink) &&
+        found.pipelines.some((pipeline) => pipeline.name === resource.pipeline);
+      if (recordedLive || !builtByRepair)
+        throw new BasinError(
+          "refused",
+          `Cannot repair ${name}: ${table.namespace}.${version.tableName} exists, and a sink cannot write to an existing table. A schema change mints a new version.`,
+        );
+      adopt = true;
     }
+    repairs.push({ table, version, resource, adopt });
+  }
+  if (repairs.length > 0) await verifySink(true);
+
+  /**
+   * Delete a repaired version's pipeline and sink, found by id or by name, just before the main loop recreates them.
+   * An adopted repair deletes nothing: the main loop finds its sink and pipeline by name and records their ids.
+   */
+  const clearRepair = async ({ table, version, resource, adopt }: (typeof repairs)[number]) => {
+    const found = await loadRemote();
+    for (const pipeline of found.pipelines.filter(
+      (candidate) => !adopt && (candidate.id === version.pipelineId || candidate.name === resource.pipeline),
+    )) {
+      await pipelines.deletePipeline(pipeline.id);
+      found.pipelines = found.pipelines.filter((candidate) => candidate.id !== pipeline.id);
+      actions.push({ table: table.name, action: "delete-pipeline", name: pipeline.name });
+    }
+    for (const sink of found.sinks.filter(
+      (candidate) => !adopt && (candidate.id === version.sinkId || candidate.name === resource.sink),
+    )) {
+      await pipelines.deleteSink(sink.id);
+      found.sinks = found.sinks.filter((candidate) => candidate.id !== sink.id);
+      actions.push({ table: table.name, action: "delete-sink", name: sink.name });
+    }
+    const entry = manifest.tables[table.name];
+    if (entry !== undefined)
+      manifest.tables[table.name] = {
+        ...entry,
+        versions: [...entry.versions.slice(0, -1), { ...version, sinkId: null, pipelineId: null }],
+      };
+  };
+
+  for (const table of options.tables) {
+    const repair = repairs.find((candidate) => candidate.table === table);
+    if (repair !== undefined) await clearRepair(repair);
+    const entry = manifest.tables[table.name];
+    const hash = await manifestHash(table, entry?.versions.at(-1));
+    const tableName = versionTableName(table.tableName, hash);
+    const resource = resourceNames(options.prefix, table, hash);
     const newest = entry?.versions.at(-1);
     const current = newest?.schemaHash === hash ? newest : undefined;
     const earlier = current === undefined ? entry?.versions.find((version) => version.schemaHash === hash) : undefined;
@@ -497,11 +597,13 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
         resource,
         previous: current === undefined ? entry?.versions.at(-1) : undefined,
         createdAt: current?.createdAt ?? now().toISOString(),
-        mint: current === undefined,
+        mint: current === undefined || (repair !== undefined && !repair.adopt),
       });
       const kept = (entry?.versions ?? []).filter((version) => version.schemaHash !== hash);
       manifest.tables[table.name] = { namespace: table.namespace, versions: [...kept, live] };
       if (current === undefined) actions.push({ table: table.name, action: "mint-version", name: tableName });
+      else if (repairing.has(table.name))
+        actions.push({ table: table.name, action: "repair-version", name: tableName });
     } else if (
       current === undefined ||
       current.streamId === null ||
@@ -565,6 +667,7 @@ export async function sync(options: SyncOptions): Promise<SyncResult> {
           namespace: table.namespace,
           versions: [...(entry?.versions.slice(0, -1) ?? []), live],
         };
+        if (repairing.has(table.name)) actions.push({ table: table.name, action: "repair-version", name: tableName });
       }
     }
 
