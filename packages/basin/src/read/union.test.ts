@@ -2,14 +2,17 @@
 // SPDX-License-Identifier: MIT
 
 import {
+  AliasNode,
   BinaryOperationNode,
   CamelCasePlugin,
   ColumnNode,
   createQueryId,
+  IdentifierNode,
   Kysely,
   type OperationNode,
   OperatorNode,
   ReferenceNode,
+  SelectionNode,
   SelectQueryNode,
   sql,
   TableNode,
@@ -18,8 +21,11 @@ import {
 } from "kysely";
 import { BasinDialect } from "kysely-basin";
 import { BasinQueryCompiler } from "kysely-basin/src/compiler";
+import { BasinSqlError } from "kysely-basin/src/error";
+import { UnsupportedSyntaxPlugin } from "kysely-basin/src/guard/unsupportedSyntax";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
+import { BasinError } from "../error";
 import { defineTable, type Table } from "../table/define";
 import {
   conversions,
@@ -33,7 +39,7 @@ import {
 } from "../testing/exampleTables";
 import type { VersionManifest } from "../versions/manifest";
 import { readTargets } from "./targets";
-import { type ReadTarget, VersionUnionPlugin, windowBounds } from "./union";
+import { hoistWindows, type ReadTarget, VersionUnionPlugin, windowBounds } from "./union";
 
 type Loose = Record<string, Record<string, unknown>>;
 
@@ -771,6 +777,47 @@ describe("a table with no version present", () => {
     expect(compiler.compileQuery(again as typeof compiled.query, compiled.queryId).sql).toContain("where false");
     expect(plugin.rewriteAgain(createQueryId())).toBeUndefined();
   });
+
+  it("hoists a window read inside IN again when it rewrites against what is missing now", () => {
+    const missing: string[] = [];
+    const plugin = new VersionUnionPlugin({
+      targets: readTargets([pageViews, sessions], manifest),
+      isMissing: (name) => missing.includes(name),
+    });
+    const compiler = new BasinQueryCompiler();
+    const kysely = new Kysely<Loose>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [new CamelCasePlugin(), plugin],
+    });
+    const compiled = kysely
+      .selectFrom("pageViews as p")
+      .select("p.page")
+      .where("p.tenantId", "=", "acme")
+      .where((eb) =>
+        eb(
+          "p.sessionId",
+          "in",
+          eb
+            .selectFrom("sessions as s")
+            .select("s.sessionId")
+            .where("s.tenantId", "=", "acme")
+            .where("s.startedAt", ">=", from),
+        ),
+      )
+      .compile();
+    expect(compiled.sql.startsWith(`with "__basin_w1" as (`)).toBe(true);
+    expect(compiled.sql).toContain("sessions__5e550001");
+    missing.push("sessions__5e550001");
+    const again = compiler.compileQuery(
+      plugin.rewriteAgain(compiled.queryId) as typeof compiled.query,
+      compiled.queryId,
+    ).sql;
+    expect(again.startsWith(`with "__basin_w1" as (`)).toBe(true);
+    expect(again).not.toContain("sessions__5e550001");
+    expect(again).toContain("sessions__5e550002");
+    expect(count(again, "qualify ")).toBe(1);
+    expect(again).toContain(`"p"."session_id" in (select "s"."session_id" from "__basin_w1" as "s"`);
+  });
 });
 
 describe("windowBounds", () => {
@@ -1012,5 +1059,406 @@ describe("a stable-stream table", () => {
     const [older, newer] = text.split(" union all ");
     expect(older).not.toContain("__basin_marker");
     expect(newer).toContain(`"game_events"."__basin_marker" is NULL`);
+  });
+});
+
+describe("a latest-wins or deduped read inside a predicate subquery", () => {
+  const windows = () => db([pageViews, sessions, conversions]);
+  const kysely = windows();
+  const guarded = () =>
+    new Kysely<Loose>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [
+        new CamelCasePlugin(),
+        new VersionUnionPlugin({ targets: readTargets([pageViews, sessions, conversions], manifest) }),
+        new UnsupportedSyntaxPlugin(),
+      ],
+    });
+  const latest = (kysely: Kysely<Loose>) =>
+    kysely
+      .selectFrom("sessions as s")
+      .select("s.sessionId")
+      .where("s.tenantId", "=", "acme")
+      .where("s.startedAt", ">=", from)
+      .where("s.startedAt", "<", to);
+  const views = (on: Kysely<Loose> = kysely) =>
+    on
+      .selectFrom("pageViews as p")
+      .where("p.tenantId", "=", "acme")
+      .where("p.occurredAt", ">=", from)
+      .where("p.occurredAt", "<", to);
+
+  /** The text of the generated CTE `name`, and what follows the WITH. */
+  function split(text: string, names: readonly string[]): { ctes: string[]; rest: string } {
+    expect(text.startsWith(`with "${names[0]}" as (`)).toBe(true);
+    const ctes: string[] = [];
+    let at = 5;
+    for (const name of names) {
+      const open = text.indexOf(`"${name}" as (`, at) + `"${name}" as (`.length;
+      let depth = 1;
+      let i = open;
+      while (depth > 0) {
+        if (text[i] === "(") depth += 1;
+        else if (text[i] === ")") depth -= 1;
+        i += 1;
+      }
+      ctes.push(text.slice(open, i - 1));
+      at = i;
+    }
+    return { ctes, rest: text.slice(at) };
+  }
+
+  it("moves the window into a generated top-level CTE, read from IN by the original alias", () => {
+    const text = views()
+      .select("p.page")
+      .where((eb) =>
+        eb(
+          "p.sessionId",
+          "in",
+          eb
+            .selectFrom("sessions as s")
+            .select("s.sessionId")
+            .where("s.tenantId", "=", "acme")
+            .where("s.startedAt", ">=", from)
+            .where("s.startedAt", "<", to),
+        ),
+      )
+      .compile().sql;
+    const { ctes, rest } = split(text, ["__basin_w1"]);
+    expect(count(text, "qualify ")).toBe(1);
+    expect(ctes[0]).toContain(`qualify row_number() over (partition by "s"."tenant_id", "s"."session_id"`);
+    expect(ctes[0]).toContain(`"s"."started_at" >= TIMESTAMP '2026-10-31T22:00:00.000Z'`);
+    expect(rest).toContain(
+      `"p"."session_id" in (select "s"."session_id" from "__basin_w1" as "s" where "s"."tenant_id" = 'acme' and "s"."started_at" >= TIMESTAMP '2026-11-01T00:00:00.000Z'`,
+    );
+    expect(rest).not.toContain("qualify");
+  });
+
+  it.each([
+    ["NOT IN", () => views().select("p.page").where("p.sessionId", "not in", latest(kysely))],
+    [
+      "EXISTS",
+      () =>
+        views()
+          .select("p.page")
+          .where((eb) => eb.exists(latest(kysely))),
+    ],
+    [
+      "a scalar subquery in WHERE",
+      () =>
+        views()
+          .select("p.page")
+          .where(
+            "p.sessionId",
+            "<>",
+            kysely
+              .selectFrom("sessions as s")
+              .select((inner) => inner.fn.max("s.sessionId").as("m"))
+              .where("s.startedAt", ">=", from),
+          ),
+    ],
+    [
+      "HAVING",
+      () =>
+        views()
+          .select(["p.page", (eb) => eb.fn.countAll().as("n")])
+          .groupBy("p.page")
+          .having((eb) => eb(eb.fn.max("p.sessionId"), "in", latest(kysely))),
+    ],
+    [
+      "JOIN … ON",
+      () =>
+        views()
+          .innerJoin("pageViews as q", (join) =>
+            join.onRef("q.sessionId", "=", "p.sessionId").on("q.sessionId", "in", latest(kysely)),
+          )
+          .select("p.page"),
+    ],
+    [
+      "a WITH nested inside IN",
+      () => {
+        const kysely = windows();
+        return views(kysely)
+          .select("p.page")
+          .where("p.sessionId", "in", () =>
+            kysely
+              .with("inner", () => latest(kysely))
+              .selectFrom("inner")
+              .select("inner.sessionId"),
+          );
+      },
+    ],
+    [
+      "a deduped read in IN",
+      () =>
+        views()
+          .select("p.page")
+          .where(
+            "p.sessionId",
+            "in",
+            kysely.selectFrom("conversionsDeduped as c").select("c.sessionId").where("c.occurredAt", ">=", from),
+          ),
+    ],
+    [
+      "a subquery built on the instance itself, which went through every plugin as its own root",
+      () => {
+        const kysely = windows();
+        return views(kysely).select("p.page").where("p.sessionId", "in", latest(kysely));
+      },
+    ],
+  ])("hoists out of %s", (_label, query) => {
+    const text = query().compile().sql;
+    const { ctes, rest } = split(text, ["__basin_w1"]);
+    expect(ctes[0]).toContain("qualify row_number() over");
+    expect(rest).toContain(`from "__basin_w1" as "`);
+    expect(rest).not.toContain("qualify");
+  });
+
+  it("leaves a window at the top level, in FROM or JOIN, or in a select-list subquery where it is", () => {
+    const top = latest(kysely).compile().sql;
+    expect(top).not.toContain("__basin_w");
+    const joined = views()
+      .innerJoin("sessions as s", "s.sessionId", "p.sessionId")
+      .select(["p.page", (eb) => eb.selectFrom("sessions as t").select("t.sessionId").limit(1).as("one")])
+      .compile().sql;
+    expect(joined).not.toContain("__basin_w");
+    expect(count(joined, "qualify ")).toBe(2);
+  });
+
+  it("puts generated CTEs before the caller's own", () => {
+    const text = kysely
+      .with("w1", (w) =>
+        w.selectFrom("pageViews").select("pageViews.sessionId").where("pageViews.tenantId", "=", "acme"),
+      )
+      .selectFrom("w1 as mine")
+      .select("mine.sessionId")
+      .where("mine.sessionId", "in", latest(kysely))
+      .compile().sql;
+    expect(text.startsWith(`with "__basin_w1" as (`)).toBe(true);
+    expect(text.indexOf(`"__basin_w1" as (`)).toBeLessThan(text.indexOf(`, "w1" as (`));
+    expect(text).toContain(`from "__basin_w1" as "s"`);
+    expect(text).toContain(`from "w1" as "mine"`);
+  });
+
+  it("refuses a caller CTE named in the generated prefix, read at the root", () => {
+    const query = () =>
+      kysely
+        .with("__basin_w1", (w) =>
+          w.selectFrom("pageViews").select("pageViews.sessionId").where("pageViews.tenantId", "=", "acme"),
+        )
+        .selectFrom("__basin_w1 as mine")
+        .select("mine.sessionId")
+        .compile();
+    expect(query).toThrow(BasinError);
+    expect(query).toThrow(/__basin_w/);
+  });
+
+  it("refuses a subquery that reads a caller CTE named in the generated prefix", () => {
+    const query = () =>
+      kysely
+        .with("__basin_w1", (w) => w.selectFrom("pageViews").select("pageViews.sessionId"))
+        .selectFrom("pageViews as p")
+        .select("p.page")
+        .where(
+          "p.sessionId",
+          "in",
+          kysely
+            .selectFrom("__basin_w1 as mine")
+            .select("mine.sessionId")
+            .where(
+              "mine.sessionId",
+              "in",
+              kysely.selectFrom("sessions as s").select("s.sessionId").where("s.startedAt", ">=", from),
+            ),
+        )
+        .compile();
+    expect(query).toThrow(BasinError);
+    expect(query).toThrow(/reserved/);
+  });
+
+  it("refuses a table reference in the generated prefix that no generated CTE defines", () => {
+    const root = SelectQueryNode.createFrom([
+      AliasNode.create(TableNode.create("__basin_w3"), IdentifierNode.create("x")),
+    ]);
+    expect(() => hoistWindows(root, () => false)).toThrow(BasinError);
+  });
+
+  it("generates one CTE per windowed reference, in the order they appear", () => {
+    const text = views()
+      .select("p.page")
+      .where("p.sessionId", "in", latest(kysely))
+      .where((eb) =>
+        eb.exists(kysely.selectFrom("conversionsDeduped as c").select("c.eventId").where("c.occurredAt", ">=", from)),
+      )
+      .compile().sql;
+    const { ctes, rest } = split(text, ["__basin_w1", "__basin_w2"]);
+    expect(ctes[0]).toContain(`"analytics"."sessions__5e550001" as "s"`);
+    expect(ctes[1]).toContain(`"analytics"."conversions__c0de0001" as "c"`);
+    expect(rest).toContain(`from "__basin_w1" as "s"`);
+    expect(rest).toContain(`from "__basin_w2" as "c"`);
+    expect(count(text, "qualify ")).toBe(2);
+  });
+
+  it("hoists a variant's dedupe narrowed by its discriminator, from the contained side of a right join", () => {
+    const events = defineTable({
+      name: "events",
+      namespace: "analytics",
+      schema: interactions.schema,
+      timeField: "occurredAt",
+      dedupe: { key: ["sessionId", "occurredAt"] },
+    });
+    const versions: VersionManifest = {
+      format: 1,
+      tables: {
+        ...manifest.tables,
+        events: { namespace: "analytics", versions: [version("events__eeee0001", events.fields)] },
+      },
+    };
+    const kysely = db([pageViews, events], versions);
+    const text = kysely
+      .selectFrom("pageViews as x")
+      .select("x.page")
+      .where(
+        "x.sessionId",
+        "in",
+        kysely
+          .selectFrom("pageViewEvents as p")
+          .rightJoin("clickEventsDeduped as c", "c.sessionId", "p.sessionId")
+          .select("c.sessionId"),
+      )
+      .compile().sql;
+    const { ctes, rest } = split(text, ["__basin_w1"]);
+    expect(ctes[0]).toMatch(
+      /^select .* from \(select .* qualify row_number\(\) over \(.*\) = 1\) as "c" where "c"\."event_type" = 'click'$/,
+    );
+    expect(rest).toContain(`right join "__basin_w1" as "c" on "c"."session_id" = "p"."session_id"`);
+    expect(rest).not.toContain("qualify");
+  });
+
+  it("carries the WITH on the root of a set operation", () => {
+    const kysely = windows();
+    const text = views(kysely)
+      .select("p.page")
+      .where("p.sessionId", "in", latest(kysely))
+      .unionAll(
+        views(kysely)
+          .select("p.page")
+          .where((eb) => eb.exists(latest(kysely))),
+      )
+      .compile().sql;
+    const { rest } = split(text, ["__basin_w1", "__basin_w2"]);
+    expect(rest.trimStart().startsWith("select ")).toBe(true);
+    expect(rest).toContain(" union all ");
+    expect(rest).not.toContain("qualify");
+  });
+
+  it("lifts a CTE a set-operation branch generated to the root, ahead of the caller's own", () => {
+    const kysely = windows();
+    const text = kysely
+      .with("w1", (w) => w.selectFrom("pageViews").select("pageViews.page").where("pageViews.tenantId", "=", "acme"))
+      .selectFrom("w1 as mine")
+      .select("mine.page")
+      .unionAll(
+        views(kysely)
+          .select("p.page")
+          .where((eb) => eb.exists(latest(kysely))),
+      )
+      .compile().sql;
+    const { ctes, rest } = split(text, ["__basin_w1", "w1"]);
+    expect(ctes[0]).toContain("qualify row_number() over");
+    expect(ctes[1]).not.toContain("qualify");
+    expect(rest).toContain(`from "w1" as "mine"`);
+    expect(rest).toContain(`exists (select "s"."session_id" from "__basin_w1" as "s"`);
+    expect(count(text, " with ")).toBe(0);
+  });
+
+  it("hands UnsupportedSyntaxPlugin a shape it passes, while it refuses the same query unhoisted", () => {
+    const query = (kysely: Kysely<Loose>) => views(kysely).select("p.page").where("p.sessionId", "in", latest(kysely));
+    expect(() => query(guarded()).compile()).not.toThrow();
+    const unhoisted = new Kysely<Loose>({
+      dialect: new BasinDialect({ execute: async () => ({ rows: [] }) }),
+      plugins: [new CamelCasePlugin(), new UnsupportedSyntaxPlugin()],
+    });
+    expect(() =>
+      unhoisted
+        .selectFrom("pageViews as p")
+        .select("p.page")
+        .where((eb) =>
+          eb(
+            "p.sessionId",
+            "in",
+            eb
+              .selectFrom("sessions as s")
+              .select("s.sessionId")
+              .modifyEnd(
+                sql`qualify row_number() over (partition by "s"."session_id" order by "s"."closed_at" desc) = 1`,
+              ),
+          ),
+        )
+        .compile(),
+    ).toThrow(BasinSqlError);
+  });
+
+  it("leaves a caller's own window inside a subquery where it is, for the guard to refuse", () => {
+    const query = (kysely: Kysely<Loose>) =>
+      views(kysely)
+        .select("p.page")
+        .where((eb) =>
+          eb(
+            "p.sessionId",
+            "in",
+            eb
+              .selectFrom("pageViews as q")
+              .select("q.sessionId")
+              .modifyEnd(
+                sql`qualify row_number() over (partition by "q"."session_id" order by "q"."occurred_at" desc) = 1`,
+              ),
+          ),
+        );
+    expect(query(windows()).compile().sql).not.toContain("__basin_w");
+    expect(() => query(guarded()).compile()).toThrow(BasinSqlError);
+  });
+
+  it("refuses a windowed body that reads the outer query, rather than send it", () => {
+    const body = SelectQueryNode.cloneWithSelections(
+      SelectQueryNode.createFrom([AliasNode.create(TableNode.create("t"), IdentifierNode.create("s"))]),
+      [SelectionNode.create(ReferenceNode.create(ColumnNode.create("k"), TableNode.create("s")))],
+    );
+    const correlated = {
+      ...body,
+      where: WhereNode.create(
+        BinaryOperationNode.create(
+          ReferenceNode.create(ColumnNode.create("k"), TableNode.create("s")),
+          OperatorNode.create("="),
+          ReferenceNode.create(ColumnNode.create("k"), TableNode.create("p")),
+        ),
+      ),
+    };
+    const item = AliasNode.create(correlated, IdentifierNode.create("s"));
+    const inner = SelectQueryNode.cloneWithSelections(SelectQueryNode.createFrom([item]), [
+      SelectionNode.create(ReferenceNode.create(ColumnNode.create("k"), TableNode.create("s"))),
+    ]);
+    const root = {
+      ...SelectQueryNode.createFrom([AliasNode.create(TableNode.create("e"), IdentifierNode.create("p"))]),
+      where: WhereNode.create(
+        BinaryOperationNode.create(
+          ReferenceNode.create(ColumnNode.create("k"), TableNode.create("p")),
+          OperatorNode.create("in"),
+          inner,
+        ),
+      ),
+    };
+    const error = (() => {
+      try {
+        hoistWindows(root, (node) => node === item);
+      } catch (caught) {
+        return caught;
+      }
+      return undefined;
+    })();
+    expect(error).toBeInstanceOf(BasinError);
+    expect((error as BasinError).kind).toBe("refused");
+    expect((error as BasinError).message).toContain(`"p"`);
+    expect(hoistWindows(root, () => false)).toBe(root);
   });
 });

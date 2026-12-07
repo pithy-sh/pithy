@@ -7,10 +7,14 @@ import {
   BinaryOperationNode,
   CastNode,
   ColumnNode,
+  CommonTableExpressionNameNode,
+  CommonTableExpressionNode,
   FromNode,
+  HavingNode,
   IdentifierNode,
   JoinNode,
   type KyselyPlugin,
+  OnNode,
   type OperationNode,
   OperatorNode,
   OrNode,
@@ -30,7 +34,10 @@ import {
   type UnknownRow,
   ValueNode,
   WhereNode,
+  WithNode,
 } from "kysely";
+import { isQualifyModifier } from "kysely-basin/src/qualify";
+import { BasinError } from "../error";
 import type { StreamField } from "../pipelines/client";
 import type { Column, Table, Variant } from "../table/define";
 import { sameType, sqlTypeOf } from "../table/fields";
@@ -573,16 +580,19 @@ function replacement(
   return { item: AliasNode.create(union, IdentifierNode.create(reference.alias)), added: [], unioned: true };
 }
 
+const NEWEST_START = "row_number() over (partition by ";
+const NEWEST_END = " desc) = 1";
+
 /** `row_number() over (partition by <key> order by <order> desc, …) = 1`, read through `alias`. */
 function newestPerKey(alias: string, window: ReadWindow): Node {
   const partition = window.partition.map((column) => qualified(alias, column));
   const order = window.order.map((column) => qualified(alias, column));
   const fragments = [
-    "row_number() over (partition by ",
+    NEWEST_START,
     ...partition.slice(1).map(() => ", "),
     " order by ",
     ...order.slice(1).map(() => " desc, "),
-    " desc) = 1",
+    NEWEST_END,
   ];
   return RawNode.create(fragments, [...partition, ...order]);
 }
@@ -660,6 +670,183 @@ function windowed(
     where: WhereNode.create(only),
   };
   return { item: AliasNode.create(narrowed, IdentifierNode.create(alias)), added: [], unioned: false };
+}
+
+/** Whether a select keeps the newest row per key of its one FROM item, aliased `alias`, as {@link qualifyNewest} writes it. */
+function keepsNewest(select: SelectQueryNode, alias: string): boolean {
+  const [modifier, ...more] = select.endModifiers ?? [];
+  if (modifier === undefined || more.length > 0 || !isQualifyModifier(modifier)) return false;
+  const [condition] = modifier.rawModifier.parameters;
+  return (
+    RawNode.is(condition) &&
+    condition.sqlFragments[0] === NEWEST_START &&
+    condition.sqlFragments.at(-1) === NEWEST_END &&
+    soleFromAlias(select) === alias
+  );
+}
+
+function soleFromAlias(select: SelectQueryNode): string | undefined {
+  const [item, ...more] = select.from?.froms ?? [];
+  return more.length === 0 && item !== undefined && AliasNode.is(item) && IdentifierNode.is(item.alias)
+    ? item.alias.name
+    : undefined;
+}
+
+/**
+ * Whether a node is a FROM item {@link windowed} built: the newest-per-key select, or that select narrowed by a
+ * variant's discriminator, under the reference's own alias. Read by shape, since a subquery Kysely built has
+ * been through every plugin as its own root, and each rebuilds every node.
+ */
+function isWindowedItem(node: Node): boolean {
+  if (!AliasNode.is(node) || !IdentifierNode.is(node.alias) || !SelectQueryNode.is(node.node)) return false;
+  const alias = node.alias.name;
+  const body = node.node;
+  if (keepsNewest(body, alias)) return true;
+  const [inner] = body.from?.froms ?? [];
+  return (
+    soleFromAlias(body) === alias &&
+    inner !== undefined &&
+    AliasNode.is(inner) &&
+    SelectQueryNode.is(inner.node) &&
+    keepsNewest(inner.node, alias)
+  );
+}
+
+/** The prefix of every name {@link hoistWindows} gives a CTE it generates, reserved to Basin. */
+const GENERATED_PREFIX = "__basin_w";
+const GENERATED_NAME = /^__basin_w\d+$/;
+
+function isGeneratedTable(node: TableNode): boolean {
+  return node.table.schema === undefined && GENERATED_NAME.test(node.table.identifier.name);
+}
+
+function reserved(name: string): BasinError {
+  return new BasinError(
+    "refused",
+    `"${name}" starts with "${GENERATED_PREFIX}", a prefix reserved for the CTEs Basin generates. Rename it.`,
+  );
+}
+
+/**
+ * Refuses a CTE the root defines, or a table it reads, named in the generated prefix. A name in it below the root
+ * passes only where a subquery's own `WITH` defines it, which is where an earlier pass left a generated CTE.
+ */
+function refuseReservedNames(root: SelectQueryNode): void {
+  for (const cte of root.with?.expressions ?? []) {
+    const name = cte.name.table.table.identifier.name;
+    if (name.startsWith(GENERATED_PREFIX)) throw reserved(name);
+  }
+  const walk = (node: Node, bound: ReadonlySet<string>): void => {
+    let scope = bound;
+    if (SelectQueryNode.is(node) && node !== root && node.with !== undefined) {
+      const generated = node.with.expressions.filter((cte) => isGeneratedTable(cte.name.table));
+      scope = new Set([...bound, ...generated.map((cte) => cte.name.table.table.identifier.name)]);
+    }
+    if (TableNode.is(node) && node.table.schema === undefined) {
+      const name = node.table.identifier.name;
+      if (name.startsWith(GENERATED_PREFIX) && !scope.has(name)) throw reserved(name);
+    }
+    for (const child of children(node)) walk(child, scope);
+  };
+  walk(root, new Set());
+}
+
+/** The first reference in `body` to a table its own FROM items do not name: what makes it correlated. */
+function outerReference(body: Node): string | undefined {
+  const own = new Set<string>();
+  const declare = (node: Node): void => {
+    if (ReferenceNode.is(node)) return;
+    if (AliasNode.is(node) && IdentifierNode.is(node.alias)) own.add(node.alias.name);
+    if (TableNode.is(node)) own.add(node.table.identifier.name);
+    for (const child of children(node)) declare(child);
+  };
+  declare(body);
+  const find = (node: Node): string | undefined => {
+    if (ReferenceNode.is(node) && node.table !== undefined && !own.has(node.table.table.identifier.name))
+      return node.table.table.identifier.name;
+    for (const child of children(node)) {
+      const found = find(child);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return find(body);
+}
+
+/**
+ * The query with each windowed FROM item that sits inside a subquery in a condition moved to a top-level CTE.
+ *
+ * Basin SQL refuses a window function inside a subquery in `WHERE`, `HAVING` or `ON`, nested `WITH` included,
+ * and accepts one in a top-level CTE that such a subquery reads. Each item becomes a CTE named `__basin_w<n>`,
+ * placed before the query's own CTEs, and read in its old place under its old alias. A window anywhere else
+ * stays where it is.
+ *
+ * The `__basin_w` prefix is reserved, so a top-level CTE or an unqualified table named in it is refused. A CTE
+ * named `__basin_w<n>` in a subquery's own `WITH` is taken for a generated one and moves up with the rest. A
+ * windowed body that reads a table of the query around it cannot move, and is refused.
+ */
+export function hoistWindows(root: Node, isWindowed: (node: Node) => boolean = isWindowedItem): Node {
+  if (!SelectQueryNode.is(root)) return root;
+  refuseReservedNames(root);
+  const hoisted: CommonTableExpressionNode[] = [];
+  let n = 0;
+  const generate = (body: OperationNode): TableNode => {
+    n += 1;
+    hoisted.push(CommonTableExpressionNode.create(CommonTableExpressionNameNode.create(`__basin_w${n}`), body));
+    return TableNode.create(`__basin_w${n}`);
+  };
+
+  // A subquery Kysely built went through this plugin as its own root first, so it may carry generated CTEs
+  // of its own. Each moves up to the root, renamed so it cannot collide, and its readers with it.
+  const walk = (node: Node, inside: boolean, condition: boolean, renames: ReadonlyMap<string, string>): Node => {
+    if (SelectQueryNode.is(node)) {
+      const own = node.with?.expressions ?? [];
+      const lifted = node === root ? [] : own.filter((cte) => isGeneratedTable(cte.name.table));
+      let next: SelectQueryNode = node;
+      let scope = renames;
+      if (lifted.length > 0) {
+        scope = new Map([
+          ...renames,
+          ...lifted.map(
+            (cte) => [cte.name.table.table.identifier.name, generate(cte.expression).table.identifier.name] as const,
+          ),
+        ]);
+        const kept = own.filter((cte) => !lifted.includes(cte));
+        const { with: _lifted, ...rest } = node;
+        next =
+          node.with === undefined || kept.length === 0 ? rest : { ...node, with: { ...node.with, expressions: kept } };
+      }
+      return mapChildren(next, (child) => walk(child, inside || condition, false, scope));
+    }
+    if (TableNode.is(node) && isGeneratedTable(node)) {
+      const renamed = renames.get(node.table.identifier.name);
+      return renamed === undefined ? node : TableNode.create(renamed);
+    }
+    if (inside && isWindowed(node) && AliasNode.is(node) && IdentifierNode.is(node.alias)) {
+      const outer = outerReference(node.node);
+      if (outer !== undefined)
+        throw new BasinError(
+          "refused",
+          `The window over "${node.alias.name}" reads "${outer}" from the query around it, so it cannot move to a top-level CTE, where Basin SQL accepts it.`,
+        );
+      return AliasNode.create(generate(node.node), node.alias);
+    }
+    const entering = condition || WhereNode.is(node) || HavingNode.is(node) || OnNode.is(node);
+    return mapChildren(node, (child) => walk(child, inside, entering, renames));
+  };
+
+  const next = walk(root, false, false, new Map()) as SelectQueryNode;
+  const [first, ...rest] = hoisted;
+  if (first === undefined) return root;
+  const generatedWith = [...rest, ...(next.with?.expressions ?? [])].reduce(
+    (acc, expression) => WithNode.cloneWithExpression(acc, expression),
+    WithNode.create(first),
+  );
+  const hoistedRoot: SelectQueryNode = {
+    ...next,
+    with: next.with === undefined ? generatedWith : { ...next.with, expressions: generatedWith.expressions },
+  };
+  return hoistedRoot;
 }
 
 /** In a select list, `ingest_ts` with no alias reads `__ingest_ts AS ingest_ts`, so the row key maps back to `ingestTs`. */
@@ -764,6 +951,10 @@ function rewrite(node: Node, options: VersionUnionOptions): Node {
   return SelectQueryNode.is(inner) ? rewriteSelect(inner, options) : inner;
 }
 
+function rewriteRoot(node: RootOperationNode, options: VersionUnionOptions): RootOperationNode {
+  return hoistWindows(rewrite(node, options)) as RootOperationNode;
+}
+
 /**
  * Reads every version of a table as one, projected to the current shape.
  *
@@ -777,6 +968,7 @@ function rewrite(node: Node, options: VersionUnionOptions): Node {
  *
  * A latest-wins or deduped name is read through one `QUALIFY` over the union of every version, and its
  * branches take only the bound on its fixed-per-key column, widened, with the ingest bound it implies.
+ * Read inside a subquery in a condition, that window moves to a top-level CTE ({@link hoistWindows}).
  *
  * A name every version of which is known to be missing reads as an empty table with the same columns,
  * so a read, a join or an `EXISTS` behaves as against a table with no rows, and Basin is never asked for it.
@@ -793,13 +985,13 @@ export class VersionUnionPlugin implements KyselyPlugin {
 
   transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
     this.#inputs.set(args.queryId, args.node);
-    return rewrite(args.node, this.#options) as RootOperationNode;
+    return rewriteRoot(args.node, this.#options);
   }
 
   /** The query this plugin was handed under `queryId`, rewritten again against the versions missing now. */
   rewriteAgain(queryId: QueryId): RootOperationNode | undefined {
     const input = this.#inputs.get(queryId);
-    return input === undefined ? undefined : (rewrite(input, this.#options) as RootOperationNode);
+    return input === undefined ? undefined : rewriteRoot(input, this.#options);
   }
 
   async transformResult(args: PluginTransformResultArgs): Promise<QueryResult<UnknownRow>> {

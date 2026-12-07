@@ -10,10 +10,11 @@ import { bool, DATE_TRUNC_UNITS, dateTrunc, inList } from "kysely-basin/src/port
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createBasin } from "../basin";
+import { BasinError } from "../error";
 import { parseSystemJobs, SystemJobs } from "../read/systemJob";
 import { createSqlClient } from "../sql/client";
 import { defineTable } from "../table/define";
-import { gameEvents, pageViews } from "../testing/exampleTables";
+import { gameEvents, pageViews, sessions } from "../testing/exampleTables";
 import { fakeFetch } from "../testing/fakeFetch";
 import { ACCOUNT, BUCKET, sqlFailures } from "../testing/probe";
 import type { VersionManifest } from "../versions/manifest";
@@ -446,5 +447,287 @@ describe("a table with no rows yet reads the same on the emulator and on Basin",
     expect(await run(onEmulator.basin)).toEqual(basinRows);
     expect(onEmulator.sent()).toEqual(onBasin.sent());
     expect(onBasin.sent().filter((text) => text.includes(games))).toHaveLength(1);
+  });
+});
+
+describe("a window inside a predicate subquery runs on the emulator only where it runs on Basin", () => {
+  const clock = () => new Date("2026-12-01T10:05:00.000Z");
+  const day = new Date("2026-12-01T00:00:00.000Z");
+  const next = new Date("2026-12-02T00:00:00.000Z");
+  let local: BasinEmulator;
+  let versions: VersionManifest;
+  let sent: string[];
+  let basin: ReturnType<typeof seededBasin>;
+
+  function seededBasin() {
+    const raw = createSqlClient(local.sql);
+    return createBasin({
+      tables: [pageViews, sessions],
+      versions,
+      sql: {
+        query: (text, options) => {
+          sent.push(text);
+          return raw.query(text, options);
+        },
+      },
+    });
+  }
+
+  const visit = (sessionId: string, closedAt: string, views: number) => ({
+    tenantId: "acme",
+    sessionId,
+    startedAt: new Date("2026-12-01T09:00:00.000Z"),
+    closedAt: new Date(closedAt),
+    pageViews: views,
+    exitPage: null,
+  });
+  const view = (sessionId: string, page: string) => ({
+    tenantId: "acme",
+    sessionId,
+    page,
+    pageType: "page",
+    referrerHost: null,
+    utmSource: null,
+    occurredAt: new Date("2026-12-01T10:00:00.000Z"),
+  });
+
+  beforeAll(async () => {
+    local = await startBasinEmulator({ ephemeral: true, now: clock });
+    versions = await local.sync([pageViews, sessions]);
+    basin = seededBasin();
+    sent = [];
+    const seeding = createBasin({
+      tables: [pageViews, sessions],
+      versions,
+      sql: local.sql,
+      ingest: { token: local.token },
+    });
+    // s1's older copy viewed 2 pages and its newest 5, so only a read that keeps the newest copy leaves s1 out.
+    await seeding.insert("sessions", [
+      visit("s1", "2026-12-01T10:01:00.000Z", 2),
+      visit("s1", "2026-12-01T10:03:00.000Z", 5),
+      visit("s2", "2026-12-01T10:02:00.000Z", 1),
+      visit("s3", "2026-12-01T10:02:00.000Z", 9),
+    ]);
+    await seeding.insert("pageViews", [view("s1", "/"), view("s2", "/pricing"), view("s4", "/docs")]);
+  });
+
+  afterAll(async () => {
+    await local.close();
+  });
+
+  type Db = ReturnType<typeof seededBasin>["db"];
+  /** Visits whose newest copy viewed fewer than 3 pages: s2 alone. */
+  const short = (db: Db, alias: "s" | "t" = "s") =>
+    db
+      .selectFrom(`sessions as ${alias}`)
+      .select(`${alias}.sessionId`)
+      .where(`${alias}.tenantId`, "=", "acme")
+      .where(`${alias}.startedAt`, ">=", day)
+      .where(`${alias}.startedAt`, "<", next)
+      .where(`${alias}.pageViews`, "<", 3);
+  const views = (db: Db) =>
+    db
+      .selectFrom("pageViews as p")
+      .where("p.tenantId", "=", "acme")
+      .where("p.occurredAt", ">=", day)
+      .where("p.occurredAt", "<", next);
+  const pages = (rows: readonly { page: string }[]) => rows.map((row) => row.page).sort();
+
+  describe("each refused placement the library writes is hoisted, and returns the rows the top-level CTE does", () => {
+    it.each([
+      ["IN", (db: Db) => views(db).select("p.page").where("p.sessionId", "in", short(db)), ["/pricing"]],
+      ["NOT IN", (db: Db) => views(db).select("p.page").where("p.sessionId", "not in", short(db)), ["/", "/docs"]],
+      [
+        "an uncorrelated EXISTS",
+        (db: Db) =>
+          views(db)
+            .select("p.page")
+            .where((eb) => eb.exists(short(db))),
+        ["/", "/docs", "/pricing"],
+      ],
+      [
+        "IN with LIMIT",
+        (db: Db) => views(db).select("p.page").where("p.sessionId", "in", short(db).limit(10)),
+        ["/pricing"],
+      ],
+      [
+        "a scalar subquery in WHERE",
+        (db: Db) =>
+          views(db)
+            .select("p.page")
+            .where("p.sessionId", "<>", (eb) =>
+              eb.selectFrom(short(db).as("w")).select((inner) => inner.fn.max("w.sessionId").as("m")),
+            ),
+        ["/", "/docs"],
+      ],
+      [
+        "HAVING",
+        (db: Db) =>
+          views(db)
+            .select("p.page")
+            .groupBy("p.page")
+            .having((eb) => eb(eb.fn.max("p.sessionId"), "in", short(db))),
+        ["/pricing"],
+      ],
+      [
+        "JOIN … ON",
+        (db: Db) =>
+          views(db)
+            .innerJoin("pageViews as q", (join) =>
+              join.onRef("q.sessionId", "=", "p.sessionId").on("q.sessionId", "in", short(db)),
+            )
+            .where("q.tenantId", "=", "acme")
+            .where("q.occurredAt", ">=", day)
+            .where("q.occurredAt", "<", next)
+            .select("p.page"),
+        ["/pricing"],
+      ],
+      [
+        "IN nested inside a FROM derived table",
+        (db: Db) =>
+          db.selectFrom(views(db).select("p.page").where("p.sessionId", "in", short(db)).as("d")).select("d.page"),
+        ["/pricing"],
+      ],
+      [
+        "a CTE defined inside the IN subquery",
+        (db: Db) =>
+          views(db)
+            .select("p.page")
+            .where(
+              "p.sessionId",
+              "in",
+              db
+                .with("inner", (w) => short(w as unknown as Db))
+                .selectFrom("inner")
+                .select("inner.sessionId"),
+            ),
+        ["/pricing"],
+      ],
+    ] as const)("%s", async (_label, query, expected) => {
+      sent = [];
+      const rows = await query(basin.db).execute();
+      expect(pages(rows as { page: string }[])).toEqual(expected);
+      expect(sent.at(-1)).toMatch(/^with "__basin_w\d+" as \(/);
+    });
+
+    it("matches the caller's own top-level CTE, the shape Basin accepts", async () => {
+      const own = await basin.db
+        .with("w", (db) => short(db as unknown as Db))
+        .selectFrom("pageViews as p")
+        .select("p.page")
+        .where("p.tenantId", "=", "acme")
+        .where("p.occurredAt", ">=", day)
+        .where("p.occurredAt", "<", next)
+        .where("p.sessionId", "in", (eb) => eb.selectFrom("w").select("w.sessionId"))
+        .execute();
+      const hoisted = await views(basin.db).select("p.page").where("p.sessionId", "in", short(basin.db)).execute();
+      expect(pages(hoisted)).toEqual(pages(own));
+    });
+
+    it("refuses IN (subquery) inside a select-list CASE before anything is sent", async () => {
+      sent = [];
+      await expect(
+        views(basin.db)
+          .select((eb) => eb.case().when("p.sessionId", "in", short(basin.db)).then(1).else(0).end().as("hit"))
+          .execute(),
+      ).rejects.toBeInstanceOf(BasinSqlError);
+      expect(sent).toEqual([]);
+    });
+  });
+
+  describe("each refused shape written as raw SQL is refused by the emulator's guard, never run by DuckDB", () => {
+    const BOUNDS = "tenant_id = 'acme' AND started_at >= TIMESTAMP '2026-12-01T00:00:00.000Z'";
+    const Q =
+      "QUALIFY row_number() OVER (PARTITION BY tenant_id, session_id ORDER BY closed_at DESC, __ingest_ts DESC) = 1";
+    const tables = () => ({
+      e: `analytics.${versions.tables.pageViews?.versions.at(-1)?.tableName}`,
+      s: `analytics.${versions.tables.sessions?.versions.at(-1)?.tableName}`,
+    });
+    const windowedOf = (s: string) => `SELECT session_id FROM (SELECT * FROM ${s} WHERE ${BOUNDS}) s ${Q}`;
+
+    it.each([
+      [
+        "the minimal shape",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM ${e} WHERE tenant_id = 'acme' AND session_id IN (SELECT session_id FROM ${s} WHERE ${BOUNDS} ${Q})`,
+      ],
+      [
+        "IN over a windowed derived table",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) => `SELECT count(*) FROM ${e} WHERE session_id IN (${windowedOf(s)})`,
+      ],
+      [
+        "NOT IN",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) => `SELECT count(*) FROM ${e} WHERE session_id NOT IN (${windowedOf(s)})`,
+      ],
+      [
+        "an uncorrelated EXISTS",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) => `SELECT count(*) FROM ${e} WHERE EXISTS (${windowedOf(s)})`,
+      ],
+      [
+        "IN with LIMIT",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM ${e} WHERE session_id IN (${windowedOf(s)} LIMIT 10)`,
+      ],
+      [
+        "a scalar subquery in WHERE",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM ${e} WHERE session_id <> (SELECT max(session_id) FROM (${windowedOf(s)}) w)`,
+      ],
+      [
+        "HAVING",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT page, count(*) FROM ${e} GROUP BY page HAVING max(session_id) IN (${windowedOf(s)})`,
+      ],
+      [
+        "JOIN … ON",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM ${e} a JOIN ${e} b ON a.session_id = b.session_id AND a.session_id IN (${windowedOf(s)})`,
+      ],
+      [
+        "IN nested inside a FROM derived table",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM (SELECT * FROM ${e} WHERE session_id IN (${windowedOf(s)})) d`,
+      ],
+      [
+        "a CTE defined inside the IN subquery",
+        "top-level cte",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT count(*) FROM ${e} WHERE session_id IN (WITH w AS (${windowedOf(s)}) SELECT session_id FROM w)`,
+      ],
+      [
+        "IN inside a CASE in the select list",
+        "left join",
+        ({ e, s }: { e: string; s: string }) =>
+          `SELECT CASE WHEN session_id IN (SELECT session_id FROM ${s}) THEN 1 ELSE 0 END AS hit FROM ${e}`,
+      ],
+    ])("%s", async (_label, fix, text) => {
+      const failure = await createSqlClient(local.sql)
+        .query(text(tables()))
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(failure).toBeInstanceOf(BasinError);
+      expect((failure as BasinError).kind).toBe("guard");
+      expect((failure as BasinError).message.toLowerCase()).toContain(fix);
+    });
+
+    it("runs the top-level CTE Basin accepts, and keeps only the newest copy of each visit", async () => {
+      const { e, s } = tables();
+      const read = await createSqlClient(local.sql).query(
+        `WITH w AS (SELECT * FROM (SELECT * FROM ${s} WHERE ${BOUNDS}) s ${Q}) SELECT page FROM ${e} WHERE session_id IN (SELECT session_id FROM w WHERE page_views < 3)`,
+      );
+      expect(read.rows).toEqual([{ page: "/pricing" }]);
+    });
   });
 });
