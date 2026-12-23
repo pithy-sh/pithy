@@ -74,61 +74,89 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** Wait for `wrangler dev` to answer on `origin`, or fail with what it printed. */
-async function ready(origin: string, output: () => string): Promise<void> {
+/** What became of one `wrangler dev` start: it answered, or it exited first, printing `output`. */
+type Start = { answered: true } | { answered: false; output: string };
+
+/**
+ * Wait for `wrangler dev` to answer on `origin`. A process that exits first is a failed start, reported at once with
+ * what it printed, never polled to the deadline.
+ */
+async function ready(child: ChildProcess, origin: string, output: () => string): Promise<Start> {
+  let exited = child.exitCode !== null || child.signalCode !== null;
+  child.once("exit", () => {
+    exited = true;
+  });
   const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
     try {
-      if ((await fetch(`${origin}/health`)).ok) return;
+      if ((await fetch(`${origin}/health`, { signal: AbortSignal.timeout(5_000) })).ok) return { answered: true };
     } catch {
       // Not listening yet.
     }
+    if (exited) return { answered: false, output: output() };
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`wrangler dev never answered on ${origin}:\n${output()}`);
 }
+
+/**
+ * Whether a failed start lost its port. `freePort` releases the port before wrangler binds it, so another process in
+ * a parallel run can take it in between. That start is retried on a new port; any other failure is not.
+ */
+function lostItsPort(output: string): boolean {
+  return /Address already in use|EADDRINUSE/.test(output);
+}
+
+const STARTS = 3;
 
 beforeAll(async () => {
   await mkdir(join(MODULES, ".cache"), { recursive: true });
   state = await mkdtemp(join(MODULES, ".cache", "pithy-dev-proxy-"));
   const worker = join(state, "worker.js");
   await writeFile(worker, WORKER_SOURCE);
-  const port = await freePort();
   // The date and flags a scaffolded Worker runs on, read from the starter rather than written here.
   const starter = parse(
     await readFile(join(resolveTemplateSource(import.meta.dirname).dir, "apps", "api", "wrangler.jsonc"), "utf8"),
   ) as unknown as { compatibility_date: string; compatibility_flags: string[] };
-  let output = "";
-  wrangler = spawn(
-    WRANGLER,
-    [
-      "dev",
-      worker,
-      "--name",
-      "dev-proxy",
-      "--ip",
-      "127.0.0.1",
-      "--port",
-      String(port),
-      "--compatibility-date",
-      starter.compatibility_date,
-      ...starter.compatibility_flags.flatMap((flag) => ["--compatibility-flags", flag]),
-      "--var",
-      "ENVIRONMENT:dev",
-      "--persist-to",
-      join(state, "state"),
-      "--show-interactive-dev-session=false",
-    ],
-    { cwd: state, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "true" }, stdio: "pipe" },
-  );
-  wrangler.stdout?.on("data", (chunk: Buffer) => {
-    output += chunk.toString();
-  });
-  wrangler.stderr?.on("data", (chunk: Buffer) => {
-    output += chunk.toString();
-  });
-  const target = `http://127.0.0.1:${port}`;
-  await ready(target, () => output);
+  let target = "";
+  for (let start = 1; ; start++) {
+    const port = await freePort();
+    let output = "";
+    wrangler = spawn(
+      WRANGLER,
+      [
+        "dev",
+        worker,
+        "--name",
+        "dev-proxy",
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        String(port),
+        "--compatibility-date",
+        starter.compatibility_date,
+        ...starter.compatibility_flags.flatMap((flag) => ["--compatibility-flags", flag]),
+        "--var",
+        "ENVIRONMENT:dev",
+        "--persist-to",
+        join(state, "state"),
+        "--show-interactive-dev-session=false",
+      ],
+      { cwd: state, env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "true" }, stdio: "pipe" },
+    );
+    wrangler.stdout?.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    wrangler.stderr?.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    target = `http://127.0.0.1:${port}`;
+    const started = await ready(wrangler, target, () => output);
+    if (started.answered) break;
+    if (start === STARTS || !lostItsPort(started.output)) {
+      throw new Error(`wrangler dev exited before it answered on ${target}:\n${started.output}`);
+    }
+  }
 
   // Metro, as far as the proxy sees it: a server that hands the proxy every request and answers the rest itself.
   const middleware = proxy.createDevProxy({ target, paths: ["/auth", "/health"] });
@@ -191,5 +219,27 @@ describe("the web build's dev proxy, in front of wrangler dev", () => {
 
   test("everything else stays with Metro", async () => {
     expect(await (await fetch(`${page}/index.bundle`)).text()).toBe("metro");
+  });
+});
+
+describe("starting wrangler dev", () => {
+  test("a start that exits before it answers is reported at once, with what it printed", async () => {
+    const child = spawn(process.execPath, ["-e", "console.error('Address already in use'); process.exit(1)"]);
+    let output = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+    });
+    const began = Date.now();
+    const started = await ready(child, `http://127.0.0.1:${await freePort()}`, () => output);
+    expect(started).toEqual({ answered: false, output: "Address already in use\n" });
+    expect(Date.now() - began).toBeLessThan(10_000);
+  });
+
+  test("only a lost port is worth another start", () => {
+    expect(
+      lostItsPort("✘ [ERROR] Address already in use. Please check that you are not already running a server"),
+    ).toBe(true);
+    expect(lostItsPort("Error: listen EADDRINUSE: address already in use 127.0.0.1:8787")).toBe(true);
+    expect(lostItsPort("✘ [ERROR] Build failed with 1 error")).toBe(false);
   });
 });
