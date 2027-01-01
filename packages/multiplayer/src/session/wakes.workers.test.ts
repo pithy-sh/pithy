@@ -668,6 +668,73 @@ describe("a wake that fails", () => {
     expect(logged.messages()).toContain("half-settled wake dropped");
   });
 
+  /** A wake that failed `failures` times after placing ada's ante, in a session whose model then stops keeping time. */
+  async function stoppedOver(failures: number, extra: (session: string) => LedgerEffect[] = () => []) {
+    const { id, stub } = await play(game());
+    behavior.wakeEffects = () => [
+      { op: "hold", userId: "ada", currency: CUR, amount: 10, ref: `${id}:ante:ada` },
+      ...extra(id),
+      { op: "hold", userId: "bo", currency: CUR, amount: 1_000, ref: `${id}:ante:bo` },
+    ];
+    for (let attempt = 0; attempt < failures; attempt++) await fire(stub);
+    await rekind(stub, "test-still");
+    return stub;
+  }
+  const releaseOutage = () =>
+    env.DB.exec("CREATE TRIGGER outage BEFORE UPDATE ON pithy_ledger_holds BEGIN SELECT RAISE(ABORT, 'outage'); END");
+
+  test("a model that stops keeping time over a hold its wake placed and captured says so", async () => {
+    const logged = errors();
+    const stub = await stoppedOver(1, (id) => [{ op: "capture", ref: `${id}:ante:ada` }]);
+    await fire(stub);
+    expect((await meta(stub)).wakeRetry).toBeUndefined();
+    expect((await book().balance("ada", CUR)).balance).toBe(90);
+    expect(logged.messages()).toContain("half-settled wake dropped");
+  });
+
+  test("an outage while giving a stopped wake's holds back never abandons the match, and is retried", async () => {
+    errors();
+    const stub = await stoppedOver(5);
+    await releaseOutage();
+    for (let attempt = 0; attempt < 3; attempt++) await fire(stub);
+    expect(await phaseOf(stub)).toBe("active");
+    await env.DB.exec("DROP TRIGGER outage");
+    await fire(stub);
+    expect((await meta(stub)).wakeRetry).toBeUndefined();
+    expect(await phaseOf(stub)).toBe("active");
+    expect(await book().balance("ada", CUR)).toMatchObject({ balance: 100, held: 0 });
+  });
+
+  test("giving a stopped wake's holds back is never logged as a half-settled wake", async () => {
+    const logged = errors();
+    const stub = await stoppedOver(1);
+    await releaseOutage();
+    await fire(stub);
+    await expect(run(stub, (s) => s.closeByOperator("k1", "why"))).rejects.toThrow();
+    await env.DB.exec("DROP TRIGGER outage");
+    await run(stub, (s) => s.closeByOperator("k1", "why"));
+    expect(await phaseOf(stub)).toBe("abandoned");
+    expect(await book().balance("ada", CUR)).toMatchObject({ balance: 100, held: 0 });
+    expect(logged.messages()).not.toContain("session ended over a half-settled wake");
+  });
+
+  test("a wake that wagers with no ledger composed leaves nothing to give back, so the session can still end", async () => {
+    errors();
+    const alone = composed.slice(1);
+    for (const capability of alone) capability.compose?.({ capabilities: alone });
+    try {
+      const { id, stub } = await play(game());
+      behavior.wakeEffects = () => [{ op: "hold", userId: "ada", currency: CUR, amount: 10, ref: `${id}:ante:ada` }];
+      await fire(stub);
+      expect((await meta(stub)).wakeRetry).toMatchObject({ failures: 1 });
+      expect((await meta(stub)).wakeRetry?.placedHolds).toBeUndefined();
+      await run(stub, (s) => s.closeByOperator("k1", "why"));
+      expect(await phaseOf(stub)).toBe("abandoned");
+    } finally {
+      for (const capability of composed) capability.compose?.({ capabilities: composed });
+    }
+  });
+
   test("never pays for a hold that somebody else already resolved, however often it retries", async () => {
     errors();
     const { id, stub } = await play(game());

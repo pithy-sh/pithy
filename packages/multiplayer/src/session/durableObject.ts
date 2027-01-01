@@ -245,13 +245,16 @@ export class MultiplayerSession extends DurableObject<MultiplayerSessionEnv> {
     options: { settlingOut?: boolean } = {},
   ): Promise<void> {
     if (effects.length === 0) return;
+    const { ledger } = multiplayerPeers();
+    // Refused here, before the record names a hold that was never placed and that nothing could release.
+    if (ledger === undefined) return applyLedgerEffects(this.env.DB, effects, ledger);
     const resolvedHolds = new Set(attempt.resolvedHolds);
     attempt.resolvedHolds = [...new Set([...attempt.resolvedHolds, ...holdsResolvedBy(effects)])];
     const placed = effects.flatMap((effect) => (effect.op === "hold" ? [effect.ref] : []));
     if (placed.length > 0) attempt.placedHolds = [...new Set([...(attempt.placedHolds ?? []), ...placed])];
     await this.ctx.storage.put(META_KEY, meta);
     try {
-      await applyLedgerEffects(this.env.DB, effects, multiplayerPeers().ledger, { ...options, resolvedHolds });
+      await applyLedgerEffects(this.env.DB, effects, ledger, { ...options, resolvedHolds });
     } finally {
       attempt.resolvedHolds = [...resolvedHolds];
     }
@@ -1067,22 +1070,12 @@ export class MultiplayerSession extends DurableObject<MultiplayerSessionEnv> {
   private async wake(meta: SessionMeta, now: number, { closing = false } = {}): Promise<void> {
     const wakeAt = meta.wakeAt ?? now;
     const attempt: WakeRetry = meta.wakeRetry ?? { failures: 0, now, retryAt: now, resolvedHolds: [] };
+    const registered = resolveModel(meta.game.kind);
+    if (registered && !registered.onWake) return this.stopWaking(meta, attempt);
     let next: { state: unknown; cursor: number; wakeAt: number | null; complete: boolean };
     try {
       const model = this.model(meta);
-      if (!model.onWake) {
-        // The model this session was scheduled by has stopped keeping time, so a failed wake will never be replayed.
-        // Nothing else knows of the holds it placed.
-        const placed = attempt.placedHolds ?? [];
-        const releases = placed.map((ref): LedgerEffect => ({ op: "release", ref }));
-        meta.wakeRetry = attempt;
-        await this.settle(meta, attempt, releases, { settlingOut: true });
-        const settled = attempt.resolvedHolds.filter((ref) => !placed.includes(ref));
-        this.halfSettled(meta, "half-settled wake dropped", settled);
-        meta.wakeAt = null;
-        delete meta.wakeRetry;
-        return await this.commit(meta);
-      }
+      if (!model.onWake) throw new InternalError({ message: "This game does not keep time." });
       const { ctx, rng } = this.makeContext(meta, model, attempt.now);
       const { state, effects } = model.onWake(ctx, await this.loadModelState(model));
       const complete = meta.game.mode === "match" && model.isComplete(ctx, state);
@@ -1098,7 +1091,7 @@ export class MultiplayerSession extends DurableObject<MultiplayerSessionEnv> {
       meta.wakeRetry = attempt;
       await this.settle(meta, attempt, effects ?? []);
     } catch (error) {
-      await this.wakeFailed(meta, attempt, error, closing);
+      await this.wakeFailed(meta, attempt, error, { mayAbandon: !closing });
       return;
     }
 
@@ -1113,11 +1106,35 @@ export class MultiplayerSession extends DurableObject<MultiplayerSessionEnv> {
     await this.broadcast();
   }
 
-  /** Record a failed wake and when to retry it, or abandon the session once its retries are spent. */
-  private async wakeFailed(meta: SessionMeta, attempt: WakeRetry, error: unknown, closing: boolean): Promise<void> {
+  /**
+   * The model this session was scheduled by has stopped keeping time, so a wake that failed will never be replayed.
+   * Give back the holds it placed, which nothing else knows of, and clear the schedule. The match itself is sound, so
+   * a ledger that is down delays this and never abandons it.
+   */
+  private async stopWaking(meta: SessionMeta, attempt: WakeRetry): Promise<void> {
+    const releases = (attempt.placedHolds ?? []).map((ref): LedgerEffect => ({ op: "release", ref }));
+    try {
+      await applyLedgerEffects(this.env.DB, releases, multiplayerPeers().ledger, { settlingOut: true });
+    } catch (error) {
+      await this.wakeFailed(meta, attempt, error, { mayAbandon: false });
+      return;
+    }
+    this.halfSettled(meta, "half-settled wake dropped", attempt.resolvedHolds);
+    meta.wakeAt = null;
+    delete meta.wakeRetry;
+    await this.commit(meta);
+  }
+
+  /** Record a failed wake and when to retry it, or abandon the session once its retries are spent and it `mayAbandon`. */
+  private async wakeFailed(
+    meta: SessionMeta,
+    attempt: WakeRetry,
+    error: unknown,
+    { mayAbandon }: { mayAbandon: boolean },
+  ): Promise<void> {
     attempt.failures += 1;
     meta.wakeRetry = attempt;
-    const spent = !closing && attempt.failures > MAX_WAKE_RETRIES;
+    const spent = mayAbandon && attempt.failures > MAX_WAKE_RETRIES;
     this.log.error("game wake failed", {
       session: meta.sessionId,
       game: meta.game.key,
