@@ -4,8 +4,9 @@
 import { z } from "zod";
 
 /**
- * Which email sign-in methods this composition offers. A method switched off is never composed, so its routes
- * are Better Auth's 404, its paths leave the OpenAPI document, and no mail is sent for it.
+ * Which of the kit's own sign-in methods this composition offers: the two email ones, and guest accounts. A method
+ * switched off is never composed, so its routes are Better Auth's 404, its paths leave the OpenAPI document, and no
+ * mail is sent for it.
  */
 export const SignInMethods = z
   .object({
@@ -21,14 +22,20 @@ export const SignInMethods = z
       .describe(
         "Whether a one-time code mailed to the address signs it in. When false, `/email-otp/send-verification-otp` and `/sign-in/email-otp` answer 404.",
       ),
+    guest: z
+      .boolean()
+      .default(false)
+      .describe(
+        "Whether an app may open an account with no email, such as on first launch. Off by default. The guest route takes the same gate as the routes that send email: an attestation from a native app, or a Turnstile token from a web page. The guest adds an email later and keeps the account's id. When false, `/sign-in/anonymous` answers 404.",
+      ),
   })
   .describe(
-    "The email sign-in methods to offer. Both are on by default. Branch on `compositionEnvironment()` to offer email in one environment only.",
+    "The sign-in methods to offer. Both email methods are on by default, and guest accounts are off. Branch on `compositionEnvironment()` to offer one in some environments only.",
   );
 export type SignInMethods = z.output<typeof SignInMethods>;
 
-/** Every email method on: the default, and what an instance built outside a config gets. */
-export const ALL_SIGN_IN_METHODS: SignInMethods = { magicLink: true, emailOtp: true };
+/** The defaults: both email methods on and guests off. What an instance built outside a config gets. */
+export const ALL_SIGN_IN_METHODS: SignInMethods = { magicLink: true, emailOtp: true, guest: false };
 
 /** Whether any email method is composed, so every account can reach its own address. */
 export function emailSignInComposed(methods: SignInMethods): boolean {

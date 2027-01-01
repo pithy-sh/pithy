@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { decodeAttestation } from "@pithy-sh/auth/src/attestation/wire";
 import { BEARER_STORAGE_KEY } from "@pithy-sh/auth/src/client/bearer";
 import { AUTH_DISABLED } from "@pithy-sh/ui-core/src/config";
 import { Platform } from "react-native";
@@ -12,7 +13,7 @@ const links = vi.hoisted(() => ({ universal: null as string | null }));
 
 vi.mock("../templates/src/pithy-config", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../templates/src/pithy-config")>()),
-  authConfig: { ...AUTH_DISABLED, enabled: true },
+  authConfig: { ...AUTH_DISABLED, enabled: true, attestation: { mode: "test" } },
   get universalLinkOrigin() {
     return links.universal;
   },
@@ -248,5 +249,189 @@ describe("a native id-token sign-in", () => {
     const session = await load("ios");
     const outcome = await session.signInWithIdToken("apple", { token: "identity" });
     expect(outcome.ok).toBe(false);
+  });
+});
+
+const GUEST = { id: "g1", email: "x1@anonymous.placeholder.invalid", isAnonymous: true };
+
+/** What the phone's secure store holds from an earlier launch. */
+function stored(token: string): void {
+  secureStore.items.set(BEARER_STORAGE_KEY, JSON.stringify({ token, expiresAt: null }));
+}
+
+/** The requests made to one auth route, in order. */
+function sentTo(route: string): Call[] {
+  return calls.filter((call) => call.url === `${ORIGIN}/auth${route}`);
+}
+
+describe("a guest account on first launch", () => {
+  /** Who the Worker says holds each token. A token it does not know is nobody's. */
+  let sessions: Record<string, unknown>;
+
+  beforeEach(() => {
+    sessions = { "guest-token": GUEST, "traded-token": { id: "u1", email: "ada@example.com" } };
+    answer = (url, init) => {
+      if (url.endsWith("/attestation/challenge")) return json(200, { challenge: "nonce", expiresAt: "2999-01-01" });
+      if (url.endsWith("/sign-in/anonymous")) return json(200, { token: "guest-token", user: GUEST });
+      if (url.endsWith("/handoff")) return json(200, { token: "traded-token", expiresAt: "2999-01-01T00:00:00Z" });
+      const user = sessions[String(init.headers?.authorization).replace("Bearer ", "")];
+      return json(200, user ? { user } : null);
+    };
+  });
+
+  test("opens one, attested, and holds its token", async () => {
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    const [opened] = sentTo("/sign-in/anonymous");
+    expect(opened?.init.body).toBe("{}");
+    expect(decodeAttestation(String(opened?.init.headers?.["x-pithy-attestation"]))).toMatchObject({
+      ok: true,
+      value: { platform: "ios", challenge: "nonce" },
+    });
+    expect(opened?.init.headers?.["x-pithy-device-id"]).toBeTruthy();
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("guest-token");
+  });
+
+  test("keeps the session an earlier launch stored, and opens nothing", async () => {
+    stored("earlier-token");
+    sessions["earlier-token"] = { id: "u1", email: "ada@example.com" };
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    expect(sentTo("/sign-in/anonymous")).toEqual([]);
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("earlier-token");
+  });
+
+  test("keeps the stored session when the Worker cannot be reached to ask about it", async () => {
+    stored("earlier-token");
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Network request failed");
+    });
+    const session = await load("android");
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("earlier-token");
+  });
+
+  test("opens one when the Worker says the stored session has ended", async () => {
+    stored("dead-token");
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    expect(sentTo("/sign-in/anonymous")[0]?.init.headers?.authorization).toBeUndefined();
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("guest-token");
+  });
+
+  test("opens nothing while the secure store cannot be read, and keeps the stored session once it can", async () => {
+    stored("earlier-token");
+    sessions["earlier-token"] = GUEST;
+    secureStore.failing = true;
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: false, code: session.STORE_UNREADABLE });
+    expect(calls).toEqual([]);
+    secureStore.failing = false;
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    expect(sentTo("/sign-in/anonymous")).toEqual([]);
+    expect(sentTo("/get-session")[0]?.init.headers?.authorization).toBe("Bearer earlier-token");
+  });
+
+  test("calls at once open one account between them", async () => {
+    const session = await load("ios");
+    expect(await Promise.all([session.signInAsGuest(), session.signInAsGuest()])).toEqual([{ ok: true }, { ok: true }]);
+    expect(sentTo("/sign-in/anonymous")).toHaveLength(1);
+  });
+
+  test("a refusal comes back with its code, stores nothing, and can be tried again", async () => {
+    const take = answer;
+    answer = (url, init) =>
+      url.endsWith("/sign-in/anonymous")
+        ? json(403, { error: { code: "auth/attestation_failed", message: "No.", action: null } })
+        : take(url, init);
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: false, code: "auth/attestation_failed" });
+    expect(secureStore.items.has(BEARER_STORAGE_KEY)).toBe(false);
+    answer = take;
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+  });
+
+  test("never replaces an account signed in to while the guest was being opened", async () => {
+    const session = await load("ios");
+    const { transport } = await import("../templates/src/transport");
+    const reach = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init: Call["init"]) => {
+      if (url.endsWith("/sign-in/anonymous")) await transport.adopt("ada-token");
+      return reach(url, init);
+    });
+    expect(await session.signInAsGuest()).toEqual({ ok: true });
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("ada-token");
+  });
+
+  test("on the web keeps the cookie's session, and otherwise opens one through the page's humanity check", async () => {
+    let user: unknown = { id: "u1", email: "ada@example.com" };
+    answer = (url) => {
+      if (url.endsWith("/get-session")) return json(200, user ? { user } : null);
+      return json(200, { token: "guest-token", user: GUEST });
+    };
+    const session = await load("web");
+    const gate = (body: Record<string, unknown>) => ({
+      body: { ...body, "cf-turnstile-response": "tok" },
+      headers: {},
+    });
+    expect(await session.signInAsGuest({ gate })).toEqual({ ok: true });
+    expect(calls.map((call) => call.url)).toEqual(["/auth/get-session"]);
+    user = null;
+    expect(await session.signInAsGuest({ gate })).toEqual({ ok: true });
+    expect(calls.at(-1)?.url).toBe("/auth/sign-in/anonymous");
+    expect(calls.at(-1)?.init.body).toBe('{"cf-turnstile-response":"tok"}');
+    expect(secureStore.items.size).toBe(0);
+  });
+
+  test("on the web opens nothing when the Worker cannot say whether somebody is signed in", async () => {
+    answer = () => json(503, { error: { code: "core/internal", message: "No.", action: null } });
+    const session = await load("web");
+    expect(await session.signInAsGuest()).toEqual({ ok: false, code: "core/internal" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("a redirect sign-in is traded with the guest's credential, and its token replaces the guest's", async () => {
+    stored("guest-token");
+    const session = await load("ios");
+    await session.beginHandoff("/callback");
+    expect(await session.completeHandoff("one-time")).toEqual({ ok: true });
+    expect(sentTo("/handoff")[0]?.init.headers?.authorization).toBe("Bearer guest-token");
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("traded-token");
+  });
+
+  test("a trade carries the guest's credential even when the store could not be read at launch", async () => {
+    stored("guest-token");
+    secureStore.failing = true;
+    const session = await load("ios");
+    await session.getSession();
+    secureStore.failing = false;
+    await session.beginHandoff("/callback");
+    expect(await session.completeHandoff("one-time")).toEqual({ ok: true });
+    expect(sentTo("/handoff")[0]?.init.headers?.authorization).toBe("Bearer guest-token");
+  });
+});
+
+describe("a guest's email", () => {
+  const INPUT = { email: "ada@example.com", code: "123456" };
+
+  test.each(["added", "joined"] as const)("confirmed as `%s` holds the new token", async (outcome) => {
+    stored("guest-token");
+    const user = { id: "u1", email: "ada@example.com" };
+    answer = (url) => json(200, url.endsWith("/confirm") ? { outcome, token: "new-token", user } : { user });
+    const session = await load("ios");
+    expect(await session.confirmGuestEmail(INPUT)).toEqual({ ok: true, outcome });
+    const [confirm] = sentTo("/guest/email/confirm");
+    expect(JSON.parse(String(confirm?.init.body))).toEqual(INPUT);
+    expect(confirm?.init.headers?.authorization).toBe("Bearer guest-token");
+    expect(confirm?.init.headers?.["x-pithy-attestation"]).toBeUndefined();
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("new-token");
+  });
+
+  test("refused keeps the guest signed in, and says why", async () => {
+    stored("guest-token");
+    answer = () => json(500, { error: { code: "auth/guest_merge_failed", message: "No.", action: null } });
+    const session = await load("ios");
+    expect(await session.confirmGuestEmail(INPUT)).toEqual({ ok: false, code: "auth/guest_merge_failed" });
+    expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("guest-token");
   });
 });

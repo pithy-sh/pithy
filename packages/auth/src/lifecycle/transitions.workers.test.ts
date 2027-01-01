@@ -29,6 +29,7 @@ import {
   duePurges,
   type LifecycleDeps,
   mailPurgeComplete,
+  purgeAddress,
   purgeSubject,
   recordPurgeFailure,
   recordPurgeStep,
@@ -722,6 +723,59 @@ describe("deleteUser", () => {
     expect(again).toMatchObject({ changed: false, outcome: "unchanged", mailed: false });
     expect(again.purgeAfter.getTime()).toBe(NOW.getTime() + 30 * DAY);
     expect(h.fired).toHaveLength(1);
+  });
+});
+
+describe("deleteUser, merging a guest", () => {
+  const ACCOUNT = { type: "user", id: "account-1" } as const;
+  const seedGuest = async () => {
+    await seedUser();
+    await env.DB.prepare("update pithy_auth_users set is_guest = 1 where id = 'u1'").run();
+  };
+
+  test("is soft and restorable, audited with both ids, and the hook hears which account took it", async () => {
+    await seedGuest();
+    const h = harness();
+    const result = await deleteUser(h.deps, {
+      userId: "u1",
+      actor: ACCOUNT,
+      reason: null,
+      mode: "hard",
+      mergedInto: "account-1",
+    });
+    expect(result).toMatchObject({ changed: true, outcome: "deleted" });
+    expect(result.purgeAfter.getTime()).toBe(NOW.getTime() + 30 * DAY);
+    expect(h.events).toHaveLength(1);
+    expect(h.events[0]).toMatchObject({
+      action: "auth/guest_merged",
+      actorId: "account-1",
+      metadata: { guestId: "u1", mergedInto: "account-1" },
+    });
+    expect(h.fired.map((call) => [call.hook, call.event.mergedInto])).toEqual([["onUserDeleted", "account-1"]]);
+  });
+
+  test("never deletes an account that is no guest, whoever asks", async () => {
+    await seedUser();
+    const h = harness();
+    await expect(
+      deleteUser(h.deps, { userId: "u1", actor: ACCOUNT, reason: null, mergedInto: "account-1" }),
+    ).rejects.toThrow();
+    expect((await readLifecycleColumns(h.deps.db, "u1"))?.deletedAt).toBeNull();
+    expect(await history()).toEqual([]);
+    expect(h.fired).toEqual([]);
+  });
+});
+
+describe("a guest's placeholder address", () => {
+  test("gets no lifecycle mail, and no purge step is handed it", async () => {
+    await seedUser();
+    await env.DB.prepare("update pithy_auth_users set email = 'temp-1@guest.invalid', is_guest = 1").run();
+    const h = harness();
+    await suspendUser(h.deps, { userId: "u1", actor: OPERATOR, reason: "x" });
+    await reinstateUser(h.deps, { userId: "u1", actor: OPERATOR, reason: "x" });
+    expect((await deleteUser(h.deps, { userId: "u1", actor: OPERATOR, reason: "x" })).mailed).toBe(false);
+    expect(await jobs()).toEqual([]);
+    expect(await purgeAddress(h.deps.db, "u1")).toBeNull();
   });
 });
 

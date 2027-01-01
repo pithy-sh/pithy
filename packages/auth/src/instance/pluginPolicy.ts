@@ -33,6 +33,15 @@ export const PROVIDER_SIGN_IN_GATE_ID = "pithy-provider-sign-in-gate";
  */
 export const KIT_PLUGIN_IDS = ["i18n", "bearer", "jwt", "magic-link", "email-otp", PROVIDER_SIGN_IN_GATE_ID] as const;
 
+/**
+ * The Better Auth guest plugin's id. The kit composes it under `methods.guest`, over its own column and with its
+ * deletion off, so an adopter's own copy is refused whether or not guests are on.
+ */
+export const GUEST_PLUGIN_ID = "anonymous";
+
+/** The kit's own plugin that finishes a native provider sign-in for a guest. Composed with guests on, reserved always. */
+export const HELD_IDENTITY_PLUGIN_ID = "pithy-held-identities";
+
 /** Is this value shaped like a Better Auth plugin — an object carrying a non-empty string `id`? */
 function isBetterAuthPlugin(value: unknown): value is BetterAuthPlugin {
   if (typeof value !== "object" || value === null) return false;
@@ -82,7 +91,7 @@ export const AuthPlugin = z
  * its `action` reaches the adopter as "the config threw while loading", which names nothing.
  */
 export function assertAdditivePlugins(plugins: readonly BetterAuthPlugin[]): void {
-  const reserved: readonly string[] = KIT_PLUGIN_IDS;
+  const reserved: readonly string[] = [...KIT_PLUGIN_IDS, HELD_IDENTITY_PLUGIN_ID];
   const seen = new Set<string>();
   for (const plugin of plugins) {
     const verdict = refusalTransportVerdict(plugin.id);
@@ -91,6 +100,15 @@ export function assertAdditivePlugins(plugins: readonly BetterAuthPlugin[]): voi
         message: `The auth capability cannot compose the Better Auth "${plugin.id}" plugin.`,
         action: `Remove ${plugin.id}() from auth({ plugins: [...] }). It answers a refused social sign-in through a response body rather than the redirect the capability collapses, which would put back the enumeration oracle that tells a caller whether an account exists at an address a provider handed over.`,
         detail: `plugin "${plugin.id}" answers callback refusals outside the Location header — ${verdict.why}`,
+      });
+    }
+    if (plugin.id === GUEST_PLUGIN_ID) {
+      throw new ValidationError({
+        message:
+          "The auth capability composes guest sign-in itself. Turn on `methods.guest` instead of adding `anonymous()`.",
+        action:
+          "Remove anonymous() from auth({ plugins: [...] }) and set `methods: { guest: true }`. A project that migrated with the plugin has one leftover row to clear: see docs/guest-accounts.md, Coming from the anonymous plugin.",
+        detail: `reserved plugin id "${plugin.id}" supplied through AuthConfig.plugins`,
       });
     }
     if (reserved.includes(plugin.id)) {

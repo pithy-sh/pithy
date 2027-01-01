@@ -11,7 +11,7 @@ import { AttestationConfigError, AttestationFailedError, AttestationMissingError
 import { type AttestationVerifiers, isTestAssertion, verifierFor } from "./verifier";
 import { ATTESTATION_HEADER, decodeAttestation, requestBinding } from "./wire";
 
-/** What the send-route gate closes over. */
+/** What the gate closes over. */
 export interface SendGateOptions {
   /** Auth's resolved `attestation` block. */
   attestation: AttestationConfig;
@@ -71,7 +71,8 @@ async function verifyAttestation(
 }
 
 /**
- * The gate on auth's send routes once any environment has an attestation block.
+ * The gate on the routes that send email, guest sign-in and the routes `attestation.routes` names, once any
+ * environment has an attestation block.
  *
  * Either passes. A request carrying {@link ATTESTATION_HEADER} is judged by attestation alone, and a failure
  * there is final. A request without one goes to Turnstile when it is composed; with no Turnstile, it is refused

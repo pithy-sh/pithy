@@ -116,6 +116,21 @@ describe("redeemHandoff", () => {
     expect(await redeemHandoff(db, { code, verifier: VERIFIER }, NOW)).toEqual({ ok: false, reason: "unknown" });
   });
 
+  test("a code for a sealed identity answers the identity, and a mailed session's code says it was mailed", async () => {
+    const db = authDatabase(env.DB);
+    const held = await issueHandoff(db, { identity: "sealed", challenge: CHALLENGE, now: NOW });
+    expect(await redeemHandoff(db, { code: held.code, verifier: VERIFIER }, NOW)).toEqual({
+      ok: true,
+      identity: "sealed",
+    });
+    const mailed = await issueHandoff(db, { sessionId: "sess-1", emailed: true, challenge: CHALLENGE, now: NOW });
+    expect(await redeemHandoff(db, { code: mailed.code, verifier: VERIFIER }, NOW)).toEqual({
+      ok: true,
+      sessionId: "sess-1",
+      emailed: true,
+    });
+  });
+
   test("a code past its window is refused as expired, and is spent by the attempt", async () => {
     const db = authDatabase(env.DB);
     const { code } = await issueHandoff(db, { sessionId: "sess-1", challenge: CHALLENGE, now: NOW });

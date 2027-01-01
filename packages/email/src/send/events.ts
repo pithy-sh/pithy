@@ -5,6 +5,12 @@ import { SQLiteDate } from "@pithy-sh/core/src/data/codecs";
 import type { EmailEventType } from "../data/enums";
 import type { EmailDatabase } from "../data/tables";
 
+/** The `error` a job carries when its recipient is a placeholder address, which no mailbox stands behind. */
+export const NO_MAILBOX_ERROR = "recipient has no mailbox";
+
+/** The `detail` on the `suppressed` event the same job writes. Not a `SuppressionReason`: no list holds the address. */
+export const NO_MAILBOX_DETAIL = "no_mailbox";
+
 /** A per-recipient event to append to `pithy_email_events`. */
 export interface EventInput {
   jobId: string;

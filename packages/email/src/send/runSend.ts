@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { normalizeAddress } from "@pithy-sh/core/src/address/address";
+import { isPlaceholderAddress, normalizeAddress } from "@pithy-sh/core/src/address/address";
 import { SQLiteDate } from "@pithy-sh/core/src/data/codecs";
 import type { DatabaseSchema } from "@pithy-sh/core/src/data/db";
 import { NotFoundError } from "@pithy-sh/core/src/error/pithyError";
@@ -13,7 +13,7 @@ import { type RenderTracking, redactsPayloadOnDelivery, renderEmail, templateKin
 import { type EmailMessageLayers, emailTranslator, kitEmailLayers } from "../templates/messages";
 import type { EmailTheme } from "../templates/theme";
 import { classifySendError } from "./errorMapping";
-import { recordEvent } from "./events";
+import { NO_MAILBOX_DETAIL, NO_MAILBOX_ERROR, recordEvent } from "./events";
 import type { EmailSender } from "./sender";
 import { blockingSuppression, suppress } from "./suppression";
 
@@ -116,6 +116,8 @@ export interface SendOutcome {
    * not `failed` and the person sees an empty inbox, which is what made the whole class of bug invisible
    * from both ends. "Suppressed" alone is not enough either — an operator deciding what to do next needs
    * to know whether the address bounced, complained, or opted out.
+   *
+   * Absent when the recipient is a placeholder address, which is on no list. The row's `error` says so.
    */
   suppressionReason?: SuppressionReason;
 }
@@ -165,6 +167,13 @@ export async function runSend(deps: SendDeps, jobId: string): Promise<SendOutcom
       deps.passStartedAt,
     );
     return { jobId, status: "failed" };
+  }
+
+  // Enqueue withholds these too. This Worker is deployed separately, so a row can come from one that does not.
+  if (isPlaceholderAddress(recipient)) {
+    await patchJob(deps, jobId, { status: "suppressed", error: NO_MAILBOX_ERROR });
+    await recordEvent(deps.db, { jobId, recipient, type: "suppressed", detail: NO_MAILBOX_DETAIL }, deps.passStartedAt);
+    return { jobId, status: "suppressed", skipped: true };
   }
 
   // The template's own declaration, not `job.category` and not anything the enqueuing call site chose.

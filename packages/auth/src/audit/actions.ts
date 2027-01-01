@@ -215,6 +215,13 @@ export const AuthAuditActions = {
   adminUserPurgeFailed: "auth/admin_user_purge_failed",
   /** The account's own holder deleted their account. Always a soft deletion, on the configured window. */
   userSelfDeleted: "auth/user_self_deleted",
+  /** A guest proved an email nobody had and kept its account. Carries no address: the user row holds it. */
+  guestEmailAdded: "auth/guest_email_added",
+  /**
+   * A guest proved an email that belongs to an account, joined it, and was deleted: soft, on the configured window.
+   * The resource is the guest, the actor is the account, and `metadata` names both as `guestId` and `mergedInto`.
+   */
+  guestMerged: "auth/guest_merged",
   /**
    * Everything the kit holds about one account was exported from the management surface — an access request
    * answered. A **disclosure**, and the largest one on this surface: it carries every composed

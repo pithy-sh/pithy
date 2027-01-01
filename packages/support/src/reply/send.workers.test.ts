@@ -336,7 +336,7 @@ describe("sendReply", () => {
 
 describe("answering a thread that started in the app", () => {
   /** Replace the seeded thread with one filed through `POST /support/feedback`. */
-  async function seedAppThread(inboxAddress: string | null): Promise<void> {
+  async function seedAppThread(inboxAddress: string | null, fromAddress = CUSTOMER): Promise<void> {
     await db.deleteFrom(SUPPORT_THREADS_TABLE).where("id", "=", "t1").execute();
     const at = new Date(T0);
     await db
@@ -349,7 +349,7 @@ describe("answering a thread that started in the app", () => {
           subject: "Export button does nothing",
           // The account's own address, read from the account at submission time — which is what lets a
           // reply leave on the existing mail path with nothing new to configure.
-          fromAddress: CUSTOMER,
+          fromAddress,
           fromName: "Ada",
           senderAuthenticated: true,
           userId: "user-ada",
@@ -445,6 +445,21 @@ describe("answering a thread that started in the app", () => {
 
       expect(result).toEqual({ channel: "app", messageId: "out-1" });
       expect(await outbound()).toHaveLength(1);
+    });
+
+    test("a submitter whose account address is a placeholder is answered in the app", async () => {
+      // Everything needed to send is here except a mailbox to send to.
+      await seedAppThread(INBOX, "guest1@anonymous.placeholder.invalid");
+      await seedMessage({ id: "in-1", direction: "inbound", receivedAt: T0, mimeMessageId: "app-1@help.example.com" });
+      const { deps, sent, events } = harness();
+
+      const result = await sendReply(deps, { threadId: "t1", body: BODY, viewer: "ada@ops" });
+
+      expect(result).toEqual({ channel: "app", messageId: "out-1" });
+      expect(sent).toEqual([]);
+      const rows = await outbound();
+      expect(rows[0]).toMatchObject({ channel: "app", emailJobId: null, toAddress: null, textBody: BODY });
+      expect(events[0]?.metadata).toMatchObject({ channel: "app" });
     });
 
     test("an adopter can choose it on a project whose mail works perfectly well", async () => {

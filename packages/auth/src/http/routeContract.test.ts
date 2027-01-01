@@ -524,7 +524,11 @@ describe("route contract: the email sign-in routes follow the methods composed",
   test("a config branching on compositionEnvironment() composes email in dev", async () => {
     vi.stubEnv("ENVIRONMENT", "dev");
     const capability = devOnlyEmail();
-    expect((capability as ReturnType<typeof auth>).authConfig.methods).toEqual({ magicLink: true, emailOtp: true });
+    expect((capability as ReturnType<typeof auth>).authConfig.methods).toEqual({
+      magicLink: true,
+      emailOtp: true,
+      guest: false,
+    });
     const paths = await documentedPaths(capability);
     for (const path of [...MAGIC_LINK, ...OTP]) expect(paths).toContain(path);
   });
@@ -532,9 +536,37 @@ describe("route contract: the email sign-in routes follow the methods composed",
   test("and not in prod", async () => {
     vi.stubEnv("ENVIRONMENT", "prod");
     const capability = devOnlyEmail();
-    expect((capability as ReturnType<typeof auth>).authConfig.methods).toEqual({ magicLink: false, emailOtp: false });
+    expect((capability as ReturnType<typeof auth>).authConfig.methods).toEqual({
+      magicLink: false,
+      emailOtp: false,
+      guest: false,
+    });
     const paths = await documentedPaths(capability);
     for (const path of [...MAGIC_LINK, ...OTP]) expect(paths).not.toContain(path);
+  });
+});
+
+describe("route contract: the guest routes follow methods.guest", () => {
+  const SIGN_IN = "POST /auth/sign-in/anonymous";
+  const EMAIL = ["POST /auth/guest/email/request", "POST /auth/guest/email/confirm"];
+
+  test.each([
+    ["off", { guest: false }, []],
+    ["on", { guest: true }, [SIGN_IN, ...EMAIL]],
+    ["on with no code sign-in", { guest: true, emailOtp: false }, [SIGN_IN]],
+  ] as const)("with guests %s, the declared table and the loaded module agree", async (_name, methods, expected) => {
+    const capability = auth({ baseURL: "http://localhost", methods });
+    if (!capability.routes) throw new Error("auth declares routes");
+    expect(await routeDrift(capability.routes)).toEqual({ undeclared: [], unmounted: [] });
+    const declared = capability.routes.declared.map((route) => `${route.method} ${route.path}`);
+    for (const route of [SIGN_IN, ...EMAIL]) {
+      expect(declared.includes(route), route).toBe((expected as readonly string[]).includes(route));
+    }
+    const app = new Hono<PithyHonoEnv>();
+    await mountRoutes(capability.routes, app);
+    const groups = [{ tag: "auth", routes: app.routes }];
+    expect(undescribedRoutes(groups)).toEqual([]);
+    expect(undescribedFields(openApiDocument({ title: "auth", version: "0" }, groups))).toEqual([]);
   });
 });
 

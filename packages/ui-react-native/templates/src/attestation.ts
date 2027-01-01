@@ -16,10 +16,11 @@ import { devicePlatform } from "./platform";
 import { secureStore, type Transport, transport } from "./transport";
 
 /**
- * How a phone passes the gate on the email send routes: it attests instead of solving Turnstile.
+ * How a phone passes the gate on the routes that have one, the email sends and guest sign-in among them: it attests
+ * instead of solving Turnstile.
  *
  * Where the build's environment has an attestation block, `auth.<env>.attestation` in the generated config, each
- * send asks the Worker for a challenge and sends the platform's assertion over it in one header:
+ * such request, a send below, asks the Worker for a challenge and sends the platform's assertion over it in one header:
  *
  * - **`test`**: the documented test assertion, from the iOS Simulator, the Android emulator and CI. No WebView.
  * - **`enforce` on iOS**: App Attest. The first send generates a key in the Secure Enclave and registers it with the
@@ -67,7 +68,10 @@ export function attestationFor(attester: Attester | null, over: Transport): Auth
   return createAttestation({ ...over.auth, attester, digest: sha256 });
 }
 
-/** This app's attestation as configured, or `null` where its screens keep Turnstile. Read it through {@link useAttestation}. */
+/**
+ * This app's attestation as configured, or `null` where it keeps Turnstile. A screen reads it through
+ * {@link useAttestation}.
+ */
 export const attestation: AuthAttestation | null = attestationFor(
   attesterFor({
     platform: devicePlatform(),

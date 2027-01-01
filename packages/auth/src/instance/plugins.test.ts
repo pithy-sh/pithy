@@ -43,15 +43,15 @@ describe("kitPlugins()", () => {
   });
 
   test("no methods is both email methods, so a deps object without the key composes as before", () => {
-    expect(kitPlugins({ ...deps, methods: { magicLink: true, emailOtp: true } }).map((plugin) => plugin.id)).toEqual(
-      kitPlugins(deps).map((plugin) => plugin.id),
-    );
+    expect(
+      kitPlugins({ ...deps, methods: { magicLink: true, emailOtp: true, guest: false } }).map((plugin) => plugin.id),
+    ).toEqual(kitPlugins(deps).map((plugin) => plugin.id));
   });
 
   test.each([
-    [{ magicLink: false, emailOtp: true }, ["magic-link"]],
-    [{ magicLink: true, emailOtp: false }, ["email-otp"]],
-    [{ magicLink: false, emailOtp: false }, ["magic-link", "email-otp"]],
+    [{ magicLink: false, emailOtp: true, guest: false }, ["magic-link"]],
+    [{ magicLink: true, emailOtp: false, guest: false }, ["email-otp"]],
+    [{ magicLink: false, emailOtp: false, guest: false }, ["magic-link", "email-otp"]],
   ])("methods %o leaves out %o and nothing else", (methods, absent) => {
     const ids = kitPlugins({ ...deps, methods }).map((plugin) => plugin.id);
     expect(ids).toEqual(KIT_PLUGIN_IDS.filter((id) => !absent.includes(id)));
@@ -84,7 +84,7 @@ describe("assertAdditivePlugins()", () => {
       expect(error).toBeInstanceOf(ValidationError);
       const payload = (error as PithyError).payload;
       expect(payload.message).toContain(id);
-      // The reason, not just the refusal: these four are what the rest of the kit verifies against.
+      // The reason, not just the refusal: the rest of the kit verifies against its own plugins.
       expect(payload.message.toLowerCase()).toContain("composes");
     }
   });
@@ -112,14 +112,9 @@ describe("assertAdditivePlugins()", () => {
 });
 
 /**
- * Round 6 (#625): the plugin that answers a refusal somewhere the collapse cannot read.
- *
- * `collapseProviderRefusal` reads the `Location` header of the response `instance.handler()` returned.
- * `oauthPopup()`'s after hook replaces that response with an HTML page carrying the code in its body, so
- * the refusal leaves the Worker through a transport the collapse never looks at — with no malformed
- * input anywhere, which is why five rounds of input guarding could not reach it.
- *
- * The gate is at composition because that is the one moment the kit can still say no.
+ * `collapseProviderRefusal` reads the `Location` header of the response `instance.handler()` returned. `oauthPopup()`'s
+ * after hook replaces that response with an HTML page carrying the code in its body, so the collapse never sees the
+ * refusal, and no guard on the input can change that. Composition is the one moment the kit can still say no.
  */
 describe("assertAdditivePlugins() refuses a plugin whose refusals the collapse cannot reach", () => {
   test("oauthPopup() is refused, naming the plugin", () => {

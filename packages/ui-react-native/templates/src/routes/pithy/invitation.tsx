@@ -83,7 +83,9 @@ function ownPath(token: string): string {
 async function arrive(token: string): Promise<Arrival> {
   const [offer, session] = await Promise.all([readInvitation(token, transport.organization), getSession()]);
   if (!offer.ok) return offer.failure.code === INVITATION_INVALID ? { kind: "invalid" } : { kind: "failed" };
-  if (session !== null) return { kind: "offer", offer: offer.value, email: session.user.email, signIn: null };
+  // A guest has no address an invitation could have been sent to, so they sign in as a stranger does.
+  if (session !== null && !session.user.isAnonymous)
+    return { kind: "offer", offer: offer.value, email: session.user.email, signIn: null };
   const signIn = `${screenPath(await routeTable(), "sign-in")}${queryString({ [RESUME_PARAM]: ownPath(token) })}`;
   return { kind: "offer", offer: offer.value, email: null, signIn };
 }

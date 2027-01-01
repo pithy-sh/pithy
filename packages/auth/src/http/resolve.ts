@@ -13,6 +13,7 @@ import type { AuthWiring } from "../capability";
 import { resolveDb } from "../data/binding";
 import { authDatabase } from "../data/tables";
 import { makeSendAuthEmail, type ResolveRecipientLocale } from "../email/send";
+import { guestSeam } from "../guest/seam";
 import { requestRuntime } from "../hooks/runtime";
 import { type AuthInstance, makeAuth } from "../instance/auth";
 import { ensureJwksSealedUnderCurrent } from "../instance/jwksReencryption";
@@ -175,6 +176,7 @@ async function buildAuthInstance(c: Context<PithyHonoEnv>, wiring: AuthWiring): 
     otpLength: cfg.otpLength,
     disableSignUp: cfg.disableSignUp,
     methods: cfg.methods,
+    ...(cfg.methods.guest ? { guests: guestSeam(c, wiring) } : {}),
     // Per provider, and separate from the line above: `disableSignUp` governs magic link and OTP, this
     // governs one OAuth provider, so a project can take email sign-up and refuse GitHub sign-up.
     providerSignUp: {

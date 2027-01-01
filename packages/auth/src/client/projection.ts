@@ -78,20 +78,26 @@ export type AuthClientProjection =
       /** Whether signing in may provision a new user. Drives the sign-up copy. */
       signUpEnabled: boolean;
       /**
-       * Which email sign-in methods the Worker composed. A method that is `false` answers 404, so a screen does not
-       * offer it.
+       * Which of the kit's own sign-in methods the Worker composed. A method that is `false` answers 404, so a
+       * screen does not offer it.
        *
-       * Optional, so a screen copied before it existed keeps compiling; absent reads as both `true`.
+       * Optional, so a screen copied before it existed keeps compiling; absent reads as both email methods on.
        */
       methods?: {
         /** Whether a link mailed to the address signs it in. */
         magicLink: boolean;
         /** Whether a one-time code mailed to the address signs it in. */
         emailOtp: boolean;
+        /**
+         * Whether an app may open a guest account, with no email.
+         *
+         * Optional, so a config written before it existed keeps compiling; absent reads as `false`.
+         */
+        guest?: boolean;
       };
       /**
-       * Native app attestation in this environment, when it has an attestation block. Absent, the send routes
-       * take no attestation, and a native app passes the humanity check as a web page does.
+       * Native app attestation in this environment, when it has an attestation block. Absent, the gated
+       * routes take no attestation, and a native app passes the humanity check as a web page does.
        *
        * Optional, so a screen copied before it existed keeps compiling.
        */

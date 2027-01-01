@@ -192,6 +192,19 @@ test("a stranger sees the offer, and is sent to sign in with this screen to come
   expect(screen.getByText("probe 1")).toBeTruthy();
 });
 
+test("a guest has no address an invitation is sent to, so they sign in to accept", async () => {
+  getSession.mockResolvedValue({
+    user: { id: "g1", email: "x1@anonymous.placeholder.invalid", isAnonymous: true },
+  });
+
+  const adapter = await mount();
+  expect(document.body.textContent).not.toContain(".invalid");
+
+  await press("Sign in");
+
+  expect(adapter.path()).toBe(`${SIGN_IN_CANARY}?resume=${encodeURIComponent(OWN_PATH)}`);
+});
+
 test("a link that can no longer be used says so, and offers nothing to press", async () => {
   readInvitation.mockResolvedValue({ ok: false, failure: INVALID });
 

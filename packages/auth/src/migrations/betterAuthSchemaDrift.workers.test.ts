@@ -160,6 +160,7 @@ describe("the migration chain against what Better Auth writes", () => {
       "pithy_auth_users.deleted_at: missing",
       "pithy_auth_users.purge_after: missing",
       "pithy_auth_users.last_active_at: missing",
+      "pithy_auth_users.is_guest: missing",
       "pithy_auth_accounts.issuer: required, and Better Auth never writes it",
     ]);
   });

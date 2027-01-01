@@ -347,6 +347,40 @@ describe("holding and restoring the credential", () => {
     expect(session.signedIn()).toBe(false);
   });
 
+  test("load tells a store that holds nothing from one that could not be read", async () => {
+    const log: Step[] = [];
+    const store = memoryStore(log);
+    let locked = true;
+    const session = createBearerSession({
+      origin: ORIGIN,
+      store: {
+        ...store,
+        getItem: async (key) => {
+          if (locked) throw new TypeError("keychain locked");
+          return store.getItem(key);
+        },
+      },
+      device: DEVICE,
+      fetch: scripted(log, {}),
+    });
+    expect(await session.load()).toBe("unreadable");
+    locked = false;
+    expect(await session.load()).toBe("empty");
+    store.data.set(BEARER_STORAGE_KEY, JSON.stringify({ token: "raw-token-1", expiresAt: null }));
+    expect(await session.load()).toBe("held");
+    expect(session.signedIn()).toBe(true);
+  });
+
+  test("load answers `empty` for a stored value it cannot read as a credential, and `held` for one adopted meanwhile", async () => {
+    const log: Step[] = [];
+    const garbled = memoryStore(log, { [BEARER_STORAGE_KEY]: "{not json" });
+    const session = createBearerSession({ origin: ORIGIN, store: garbled, device: DEVICE, fetch: scripted(log, {}) });
+    expect(await session.load()).toBe("empty");
+    const loading = session.load();
+    await session.adopt("raw-token-2");
+    expect(await loading).toBe("held");
+  });
+
   test("clear forgets the credential in memory and in the store", async () => {
     const log: Step[] = [];
     const store = memoryStore(log);

@@ -1200,6 +1200,7 @@ describe("every finding in every block carries fix", () => {
         ],
       }),
       checkAttestation: async () => ({ state: "findings", findings: [{ worker: dirOf("api"), environment: "prod" }] }),
+      checkGuestSignIn: async () => ({ state: "findings", findings: [{ worker: dirOf("api"), environment: "prod" }] }),
       checkSupportSearchTriggers: async () => ({
         state: "findings",
         environments: [{ env: "prod", worker: "api", directory: dirOf("api"), state: "drift", triggers: "none" }],

@@ -82,6 +82,12 @@ export const AdminUserView = z
       .describe(
         "For a deleted account, when the purge may erase it, ISO-8601 — restorable until then. Null in every other state. Absent when the Worker predates the field.",
       ),
+    isGuest: z
+      .boolean()
+      .optional()
+      .describe(
+        "Whether the account is a guest: opened with no email, so `email` is a placeholder nobody can be mailed at. Absent when the Worker predates the field.",
+      ),
   })
   .describe("One user as a management client sees them. The table holds no credential, so nothing is withheld.");
 export type AdminUserView = z.output<typeof AdminUserView>;
@@ -612,13 +618,45 @@ export const HandoffExchangeResponse = z
   .describe("The session a redirect sign-in made, handed to the native app that started it.");
 export type HandoffExchangeResponse = z.output<typeof HandoffExchangeResponse>;
 
+/** `POST {base}/guest/email/request`. */
+export const GuestEmailRequestResponse = z
+  .object({
+    requested: z
+      .literal(true)
+      .describe("Always true. It never says whether the address has an account, or whether a mail was sent."),
+  })
+  .describe("A guest's request for a code, taken.");
+export type GuestEmailRequestResponse = z.output<typeof GuestEmailRequestResponse>;
+
+/** `POST {base}/guest/email/confirm`. */
+export const GuestEmailConfirmResponse = z
+  .object({
+    outcome: z
+      .enum(["added", "joined"])
+      .describe(
+        "`added`: the guest keeps its user id and now has the email. `joined`: the email belonged to an account, the device is signed in to it, and the guest is deleted.",
+      ),
+    token: z
+      .string()
+      .describe("The new session token, replacing the guest's. The credential for `Authorization: Bearer`."),
+    user: z
+      .object({
+        id: z.string().describe("The user id the device is signed in as."),
+        email: z.string().describe("The email the code proved."),
+        name: z.string().describe("The display name, empty when there is none."),
+      })
+      .describe("The account the device is signed in to."),
+  })
+  .describe("What adding an email to a guest did, and the session that follows.");
+export type GuestEmailConfirmResponse = z.output<typeof GuestEmailConfirmResponse>;
+
 /** `POST {base}/attestation/challenge`. */
 export const AttestationChallengeResponse = z
   .object({
     challenge: z
       .string()
       .describe(
-        "The challenge: 32 random bytes, unpadded base64url. Good once, on one send route, until `expiresAt`. The platform's assertion is made over SHA-256 of these characters followed by that request's exact body.",
+        "The challenge: 32 random bytes, unpadded base64url. Good once, on one gated route, until `expiresAt`. The platform's assertion is made over SHA-256 of these characters followed by that request's exact body.",
       ),
     expiresAt: z.iso.datetime().describe("When the challenge stops being accepted, ISO-8601."),
   })

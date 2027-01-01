@@ -518,15 +518,15 @@ describe("unlinking the last provider", () => {
   }
 
   test("with no email method composed, the last provider is refused: it is the only way back in", async () => {
-    const { unlink, accounts } = await googleOnlyUser({ magicLink: false, emailOtp: false });
+    const { unlink, accounts } = await googleOnlyUser({ magicLink: false, emailOtp: false, guest: false });
     await expect(unlink()).rejects.toMatchObject({ body: { code: "FAILED_TO_UNLINK_LAST_ACCOUNT" } });
     expect(await accounts()).toBe(1);
   });
 
   test("with one email method composed, the address still reaches the user, so the last provider may go", async () => {
     for (const methods of [
-      { magicLink: true, emailOtp: false },
-      { magicLink: false, emailOtp: true },
+      { magicLink: true, emailOtp: false, guest: false },
+      { magicLink: false, emailOtp: true, guest: false },
     ]) {
       const { unlink, accounts } = await googleOnlyUser(methods);
       await expect(unlink()).resolves.toMatchObject({ status: true });

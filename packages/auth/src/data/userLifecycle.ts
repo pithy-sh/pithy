@@ -33,7 +33,7 @@ export type UserLifecycleAction = z.output<typeof UserLifecycleAction>;
 export const UserLifecycleActorType = z
   .enum(["control-plane", "user", "system"])
   .describe(
-    "Who made the transition: `control-plane` (a management client, under a scoped grant), `user` (a signed-in person: the account's own holder deleting it, or an organization's owner whose deletion of that organization reached it through the sole-member cascade), or `system` (the scheduled purge, with nobody calling).",
+    "Who made the transition: `control-plane` (a management client, under a scoped grant), `user` (a signed-in person: the account's own holder deleting it, an organization's owner whose deletion of that organization reached it through the sole-member cascade, or the account a guest joined), or `system` (the scheduled purge, with nobody calling).",
   );
 export type UserLifecycleActorType = z.output<typeof UserLifecycleActorType>;
 

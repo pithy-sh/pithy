@@ -10,17 +10,13 @@ import { authTables } from "../data/tables";
 /**
  * Deriving an adopter's Better Auth plugin tables, and creating them through `pithy migrate`.
  *
- * The kit's migration model is per-capability sets composed by `pithy migrate`, and until now there was
- * no path for tables an **adopter** introduced through a capability's plugin. This is that path, and it
- * works because the plugin list is in `pithy.config.ts` — the same file the CLI already imports to
- * collect capabilities. The auth capability reads its own config, asks Better Auth what schema those
- * plugins imply, and contributes one ordinary Kysely migration per plugin. Nothing new was added to the
- * migration model; the capability simply declares more of it.
+ * The plugin list is in `pithy.config.ts`, the same file the CLI imports to collect capabilities. The auth
+ * capability reads its own config, works out what schema those plugins imply, and contributes one ordinary Kysely
+ * migration per plugin.
  *
- * **The diff is against a baseline, not against nothing.** `getSchema` answers with the *whole* schema
- * for a set of options, so the same call is made twice — once with only the kit's own plugins, once
- * with the kit's own plus one adopter plugin — and the difference is what that plugin brought. That is
- * what keeps the derived migration from re-creating `pithy_auth_users` on every project.
+ * **The diff is against a baseline, not against nothing.** A plugin's schema can extend the kit's own tables, so
+ * {@link KIT_SCHEMA_FIELDS} is subtracted from it and the difference is what that plugin brought. That is what keeps
+ * the derived migration from re-creating `pithy_auth_users` on every project.
  *
  * **A plugin brings two kinds of change and both matter.** `organization` adds three tables *and* an
  * `activeOrganizationId` column to the session table the kit already owns; a create-table-only reading
@@ -45,6 +41,7 @@ export const KIT_SCHEMA_FIELDS: Readonly<Record<string, readonly string[]>> = {
     "deletedAt",
     "purgeAfter",
     "lastActiveAt",
+    "isGuest",
   ],
   pithyAuthSessions: [
     "expiresAt",
@@ -93,9 +90,9 @@ interface PluginSchemaTable {
 
 /**
  * The tables and columns one plugin's schema names, by model, the way Better Auth's `getSchema` resolves them
- * over the kit's options (`./kitSchema`): a table under one of Better Auth's own keys extends the kit's renamed table, any
- * other is named by its `modelName` or its key, and a field by its `fieldName` or its key. A `rateLimit` table
- * is dropped, because the kit's own replaces it whole. Read off the plugin rather than through `getSchema`, so
+ * over the kit's options (`./kitSchema`): a table under one of Better Auth's own keys extends the kit's renamed
+ * table, any other is named by its `modelName` or its key, and a field by its `fieldName` or its key. A `rateLimit`
+ * table is dropped, because the kit's own replaces it whole. Read off the plugin rather than through `getSchema`, so
  * deriving an adopter's tables evaluates no Better Auth; `pluginTables.test.ts` holds the two to one answer.
  */
 function pluginSchema(plugin: BetterAuthPlugin): Record<string, Record<string, SchemaField>> {
@@ -323,11 +320,10 @@ export interface AuthPluginPlan {
   /** One entry per plugin, whatever it declared — what `pithy doctor` reports. */
   extensions: { id: string; tables: string[] }[];
   /**
-   * The tables a plugin created that are keyed to one account by a `userId` column — `twoFactor`, `passkey`,
-   * an API key's table — which the purge erases and the export reads with auth's own (#622). Every one of them
-   * holds rows about the person and nothing else does, because a plugin's tables have no foreign key to cascade
-   * from the user row. `organization`'s are not here: a membership is the organization's as much as the
-   * person's, and what erasing one means is #623's.
+   * The tables a plugin created that are keyed to one account by a `userId` column (`twoFactor`, `passkey`, an API
+   * key's table), which the purge erases and the export reads with auth's own. Nothing else erases those rows,
+   * because a plugin's tables have no foreign key to cascade from the user row. `organization`'s are not here: a
+   * membership is the organization's as much as the person's.
    */
   userTables: string[];
 }
@@ -335,7 +331,7 @@ export interface AuthPluginPlan {
 /** The column a plugin's table names its account by — Better Auth's own convention for a user-keyed row. */
 const USER_KEY = "userId";
 
-/** Plugins whose user-keyed tables the purge leaves to their own issue — see {@link AuthPluginPlan.userTables}. */
+/** Plugins whose user-keyed tables the purge leaves alone — see {@link AuthPluginPlan.userTables}. */
 const PURGE_DEFERRED_PLUGINS: readonly string[] = ["organization"];
 
 /**

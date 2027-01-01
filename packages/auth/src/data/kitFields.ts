@@ -11,36 +11,25 @@ import { Locale } from "@pithy-sh/core/src/i18n/locale";
  * migration and in the `User` Zod object and *not* here is null forever and absent from every user
  * object the instance returns — a migration and a schema field that silently did nothing.
  *
- * ## Why one module rather than two agreeing declarations
- *
- * These have to appear in two places: `makeAuth`'s live options (`../instance/auth.ts`) and the
- * schema baseline `pluginSchemaDelta` subtracts each adopter plugin's schema from
- * (`../migrations/pluginTables.ts`). Both were written out by hand, with a comment in each saying it
- * "must match" the other and a test claiming to hold them together. The test did not: it compared the
- * baseline against the `User` schema and never imported `makeAuth` at all, so reverting the live
- * declaration left the whole suite green while Better Auth silently stopped writing the column (#441).
- *
- * `docs/CONVENTIONS.md` is explicit that removing an invariant beats watching it. There is one object
- * now, imported by both, and the two cannot disagree because there is no second thing to disagree
- * with. That is also why the consequence is worth restating rather than diluting: leave a kit column
- * out of the baseline and `pluginSchemaDelta` reports it as something an adopter's plugin brought, so
- * a plugin that also declares a user `locale` emits `ALTER TABLE … ADD COLUMN locale` against a table
- * that already has one — a duplicate-column failure part-way through a migration D1 cannot roll back,
- * because it has no transactional DDL.
+ * `makeAuth`'s live options (`../instance/auth.ts`) and `../migrations/kitSchema.ts` both import these objects, and
+ * `kitSchema.test.ts` holds the baseline in `../migrations/pluginTables.ts` to the second. Leave a kit column out of
+ * that baseline and it reads as something an adopter's plugin brought, so a plugin that also declares a user
+ * `locale` emits `ALTER TABLE … ADD COLUMN locale` against a table that already has one. That fails part-way through
+ * a migration D1 cannot roll back, because it has no transactional DDL.
  */
 
 /**
- * The account-lifecycle columns on `pithy_auth_users` (#620): whether this account is suspended or
- * deleted, and until when.
+ * The account-lifecycle columns on `pithy_auth_users`: whether this account is suspended or deleted, and until
+ * when, and when it last opened a session.
  *
  * **Declared here so a session read already carries them.** Better Auth returns every declared field on
  * the user it resolves for a session, so the middleware that fills `AuthContext` reads the account's state
  * off the row it has already loaded — enforcement costs no query and no join. Left out of this object, the
  * columns would exist and every session would read as unrestricted.
  *
- * **`input: false` on all four, and that is the security property.** An account's state is something done
- * *to* it — by an operator, or by its owner through the kit's own deletion route — never a field its
- * holder may write. With `input: true`, one `updateUser({ suspendedAt: null })` would lift a suspension.
+ * **`input: false` on all of them, and that is the security property.** An account's state is something done *to*
+ * it, by an operator or by its owner through the kit's own deletion route, never a field its holder may write.
+ * With `input: true`, one `updateUser({ suspendedAt: null })` would lift a suspension.
  *
  * **`type: "number"`, not `"date"`.** Only the kit writes these, through its own Kysely, in the house
  * ms-epoch convention (`../data/betterAuth.ts` says why they differ from their neighbors). `"date"` would
@@ -83,31 +72,31 @@ const LIFECYCLE_FIELDS = {
 export const KIT_USER_FIELDS = {
   locale: { type: "string", required: false, input: true, validator: { input: Locale.nullable() } },
   ...LIFECYCLE_FIELDS,
+  /**
+   * Whether the account is a guest. Keyed as Better Auth's anonymous plugin writes it, over the kit's own column.
+   * Server-set, so a guest cannot clear it and an account cannot claim it. It has no default here, since the column
+   * has one: Better Auth writes a default on every sign-up, and a Worker running ahead of its migrations would then
+   * sign nobody up.
+   */
+  isAnonymous: { type: "boolean", required: false, input: false, fieldName: "isGuest" },
 } as const;
 
 /**
- * **`authenticatedAt` carries three decisions a future author must not undo.**
+ * The extra `pithy_auth_sessions` columns: the bound device, the refresh-token family carried across rotations, and
+ * when the holder last authenticated.
  *
- * `type: "date"` rather than `"string"`: the adapter's `Date` ↔ ISO-8601 conversion is keyed on that
- * literal (`@better-auth/core`'s `factory.mjs`, on write and on read), and the kysely adapter reports
- * `supportsDates: false` for SQLite. `deviceId`/`familyId` are `"string"` because they are opaque ids; a
- * timestamp is not.
+ * **`input: false` on all three.** These are server-set facts about a session. A client able to name its own device
+ * id or token family could name somebody else's, and one able to name its own authentication time would defeat the
+ * link-freshness gate outright.
  *
- * **No `defaultValue`, and this is the one that bites.** A function default would stamp every sign-in
- * with no hook at all — but `getSessionDefaultFields` is spread into the row *after* the caller's
- * override in `createSession`, so a fresh default would overwrite the value `rotateToken` carries
- * forward, silently restoring the exact defect this column exists to fix (#558). It is stamped by the
- * `session.create.before` hook instead.
+ * **`authenticatedAt` is `type: "date"`, not `"string"`.** The adapter converts `Date` to and from ISO-8601 only for
+ * that type.
  *
- * `input: false`, like its siblings: a client able to name its own authentication time would defeat the
- * link-freshness gate outright. `required: false` because the column is nullable for rows written before
- * it existed.
+ * **`authenticatedAt` has no `defaultValue`.** Better Auth's `createSession` spreads the defaults into the row after
+ * the caller's override, so a default would overwrite the value `rotateToken` carries forward, and a stolen refresh
+ * token could then refresh its own authentication time. The `session.create.before` hook stamps it instead.
  *
- * The extra `pithy_auth_sessions` columns — the bound device, and the refresh-token family carried
- * across rotations.
- *
- * `input: false` on all three: these are server-set facts about a session, and a client able to name its own
- * device id or token family could name somebody else's.
+ * `authenticatedAt` is `required: false` because a session may have no recorded authentication time.
  */
 export const KIT_SESSION_FIELDS = {
   deviceId: { type: "string", required: false, input: false },

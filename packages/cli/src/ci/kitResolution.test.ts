@@ -9,34 +9,14 @@ import { readSource, sourcePaths } from "./sourceFiles";
 
 /**
  * **Every `@pithy-sh/*` module this CLI reaches at runtime is re-based onto the project, exempted by name,
- * or recorded as residue this cannot re-base.**
+ * or recorded as residue that cannot be re-based.**
  *
- * #533: capability modules were reached with a bare specifier — `import("@pithy-sh/payments/src/capability")`
- * — and a bare specifier in ESM resolves relative to the **importing module**. A globally installed `pithy`
- * therefore asked its own `dist/`'s `node_modules` about a package the *project* had installed, and refused a
- * composed, working capability as "not installed" with `pithy add` for a remedy. `pithy add` scaffolds into
- * `pithy.config.ts`, so trusting the action rewrites working configuration to work around a resolution bug.
+ * A bare specifier in ESM resolves relative to the **importing module**. A globally installed `pithy` that
+ * reaches a capability with one asks its own `node_modules` about a package the *project* installed: it
+ * refuses a composed, working capability as "not installed", or it silently runs its own version of a
+ * package the project pins to another. The property is only true as a set, so it is checked as a set.
  *
- * The quieter half was the six packages that *did* resolve, to the CLI's copies: cli 0.2.2 ran
- * `@pithy-sh/email@0.1.7`'s resolver against a project pinned to `0.1.6`, silently, because every brand
- * check in the kit is structural and structure did not change.
- *
- * **A gate rather than a note, because the issue's own survey of the blast radius was three files short.**
- * Twelve were named; `capabilities/testersLoader.ts`, `capabilities/testersProvisioner.ts` and
- * `commands/testers.ts` were not, and `project/kitSource.ts`'s `import.meta.resolve` — the same defect,
- * silent, returning a real path to the CLI's own copy of a worker about to be deployed under the adopter's
- * name — was not either. A property that is only true as a set is checked as a set, the way
- * `capabilityVersions.test.ts` and `migrations/orders.test.ts` are.
- *
- * ## Three shapes, and the third is most of them
- *
- * The first draft of this gate read **dynamic** reaches only — `import("@pithy-sh/…")` and
- * `import.meta.resolve("@pithy-sh/…")`, both requiring a string literal — and claimed to cover every
- * runtime reach. It did not. A static `import { X } from "@pithy-sh/…"` is a runtime reach with no literal
- * for either pattern to match, and there are **92 of them across 37 files**. Nor could it see its own
- * motivating case: `kitSource` passed `import.meta.resolve` a *variable*, so the one site the issue's
- * survey had to be extended to find was invisible to the check written to find it. A gate whose stated
- * scope exceeds its real one is worse than no gate, so all three shapes are read now:
+ * ## Three shapes
  *
  * 1. **Dynamic, literal.** Re-basable, and re-based — {@link kitImport} / {@link kitSource}. `CLI_OWNED`
  *    is the written-down exception, checked in both directions.
@@ -44,19 +24,16 @@ import { readSource, sourcePaths } from "./sourceFiles";
  *    there is no correct use of it in this package; `kitResolve` exists because Node 22 gives it no second
  *    parameter to point elsewhere.
  * 3. **Static.** *Not* re-basable — a static specifier is resolved before any code runs, so no function can
- *    intervene. This is the residue, and it is recorded file by file rather than waved at, because the only
- *    thing a gate can do about a defect it cannot fix is stop it growing.
+ *    intervene. This is the residue, recorded file by file so it cannot grow unnoticed.
  *
  * ## What the residue costs, stated once
  *
  * A static import of `@pithy-sh/secrets/src/keyspace` binds the **CLI's** idea of a secret's name to a
- * value the adopter's Worker reads through **its own** copy. CLAUDE.md calls that name the join key: the
- * same name resolves the same value, and two versions of it resolve two. The same is true of
+ * value the adopter's Worker reads through **its own** copy. That name is the join key: the same name
+ * resolves the same value, and two versions of it resolve two. The same is true of
  * `@pithy-sh/turnstile`'s `TURNSTILE_SECRET_NAME`, of the `@pithy-sh/secrets` migration
  * `secretsProvisioner.ts` runs against the adopter's D1, and of the envelope format `addBootstrap.ts`
- * encrypts with. None of it is a convenience import. Closing it means giving each of these commands a
- * project-based loader, which is its own issue; until then the set is pinned here so it cannot quietly
- * take on another package or another file.
+ * encrypts with. Closing it means giving each of these commands a project-based loader.
  */
 
 /** `packages/cli/src/ci` → the CLI's own source. */
@@ -67,23 +44,19 @@ const CLI_SRC = resolve(import.meta.dirname, "..");
  * disagree with to move it.
  *
  * **Checked in both directions.** A site that leaves must be deleted from here, or the gate fails on a
- * stale entry — the same rule `lazyHeavyImports.test.ts`'s `KNOWN` carries, and for the same reason: an
- * exemption list whose reasons have quietly stopped being true is worse than no list.
+ * stale entry: an exemption list whose reasons have stopped being true is worse than no list.
  *
  * Every entry is `@pithy-sh/cloudflare`, and that is the whole shape of the exception. It is **not a
  * capability**: it ships no manifest, no catalog entry, and there is no `pithy add cloudflare`. It is a
- * hard `dependencies` entry of the CLI, type-imported statically by fourteen modules here, and **no
+ * hard `dependencies` entry of the CLI, and **no
  * project installs it because it asked for it** — so re-basing these onto the project root would fail on
  * every correctly configured project rather than fix any broken one. `commands/init.ts` carries the
  * sharpest form of it: `pithy init` runs *before* a project exists, against a directory being created,
  * with no `node_modules` to resolve anything from.
  *
- * **A project composing `secrets`, `storage` or `media` does now have a copy**, since #542 made
- * `@pithy-sh/cloudflare` a required peer of the three that import it and `pithy add` declares a required
- * peer on the Worker. That does not move any entry here. A project composing none of them still has
- * nothing to resolve from, `pithy init` still runs before there is a project at all, and the copy an
- * adopter would have is there to satisfy `secrets`' own bundle rather than to serve the CLI — these four
- * sites mint and read tokens with the CLI's credentials, which is work the CLI does as itself.
+ * A project composing `secrets`, `storage` or `media` does hold a copy, as their required peer. That copy
+ * serves the capability's own bundle. These sites mint and read tokens with the CLI's credentials, which
+ * is work the CLI does as itself, and a project composing none of the three has nothing to resolve from.
  */
 const CLI_OWNED: Record<string, string> = {
   "cloudflare/clients.ts": "The CF REST client is a CLI dependency, not a capability. No project installs it.",
@@ -93,7 +66,7 @@ const CLI_OWNED: Record<string, string> = {
   "seed/drivers.ts": "The CF REST client again. `persistRoot` is the project root and still must not be used.",
   "capabilities/secretsProvisioner.ts": "Token policy for a token the CLI mints, from the CLI's own client.",
   "capabilities/storeEntryCensus.ts":
-    "Token profile policy, from the CLI's own client, and reached by import() only to keep the ~300 ms SDK off every pithy secrets command's import graph (#482).",
+    "Token profile policy, from the CLI's own client, and reached by import() only to keep the ~300 ms SDK off every pithy secrets command's import graph.",
   "lakehouse/feature.ts":
     "Token profile policy, from the CLI's own client: whether the project's tokens may list R2 buckets. Reached by import() to keep the SDK off `pithy feature`'s import graph.",
 };
@@ -103,8 +76,8 @@ const CLI_OWNED: Record<string, string> = {
  *
  * Neither is a thing the CLI resolves *on an adopter's behalf*. `@pithy-sh/cloudflare` is not a capability
  * at all — no manifest, no catalog entry, no `pithy add cloudflare` — and no project asks for it (a project
- * composing `secrets`, `storage` or `media` carries a copy since #542 made it their peer, which is theirs
- * and not the CLI's to read). `core` is the CLI's own error family, naming rules and manifest types: the
+ * composing `secrets`, `storage` or `media` carries a copy as their peer, which is theirs and
+ * not the CLI's to read). `core` is the CLI's own error family, naming rules and manifest types: the
  * CLI is a Node program that happens to share a library with the Workers it scaffolds, and re-basing that
  * library onto the adopter's project would mean the CLI's own `PithyError` came from somewhere else.
  *
@@ -118,7 +91,7 @@ const CLI_RUNTIME: Record<string, string> = {
 /**
  * The kit packages the CLI reaches **statically**, each with what a version skew in it actually costs.
  *
- * A package appearing here is the loud event: it means a fourth or fifth `@pithy-sh/*` has joined the set
+ * A package appearing here is the loud event: it means another `@pithy-sh/*` has joined the set
  * the CLI reads its own copy of, on behalf of a project that has its own. Adding one is a decision, not a
  * refactor.
  */
@@ -128,7 +101,7 @@ const RESIDUE_PACKAGES: Record<string, string> = {
   "@pithy-sh/email":
     "The suppressions migration and the template engine. The CLI writes rows and renders samples the adopter's Worker then reads with its own copy.",
   "@pithy-sh/turnstile":
-    "`TURNSTILE_SECRET_NAME` is the D1 row key the adopter's Worker reads through its own copy while `pithy turnstile provision` writes it through the CLI's — the join-key exposure in its plainest form. `isTurnstileCapability` is structural (`name === \"turnstile\"` plus a config field), so there is no cross-realm identity bug beside it. The sitekey writer and doctor's `Turnstile:` block read which environments have a sitekey slot off the CLI's `TurnstileSitekeys`, while the build projects through the adopter's: a slot added in a newer kit is reported as unreachable until the CLI is upgraded too (#590). The writer's read-back goes through the adopter's config, so what it proves is the adopter's copy.",
+    "`TURNSTILE_SECRET_NAME` is the D1 row key the adopter's Worker reads through its own copy while `pithy turnstile provision` writes it through the CLI's — the join-key exposure in its plainest form. `isTurnstileCapability` is structural (`name === \"turnstile\"` plus a config field), so there is no cross-realm identity bug beside it. The sitekey writer and doctor's `Turnstile:` block read which environments have a sitekey slot off the CLI's `TurnstileSitekeys`, while the build projects through the adopter's: a slot added in a newer kit is reported as unreachable until the CLI is upgraded too. The writer's read-back goes through the adopter's config, so what it proves is the adopter's copy.",
   "@pithy-sh/ui-core":
     "`UI_CORE_VERSION`, the range a scaffolded front end declares for the runtime its screens import. Read from the CLI's copy because the CLI writes the range; the adopter's install resolves the package itself.",
   "@pithy-sh/ui-react-native":
@@ -141,8 +114,8 @@ const RESIDUE_PACKAGES: Record<string, string> = {
  * Every CLI file that statically imports a residue package, and which packages it takes.
  *
  * **Per file and per package, not per specifier.** The question a reader has is *whose copy of what does
- * the CLI read, and where* — the module inside the package is that command's business, and a table of the
- * 92 specifiers would churn on every refactor while pinning nothing extra. Checked in both directions:
+ * the CLI read, and where* — the module inside the package is that command's business, and a table of
+ * specifiers would churn on every refactor while pinning nothing extra. Checked in both directions:
  * a new file, or a new package in an existing file, fails; so does an entry whose file has stopped
  * reaching.
  */
@@ -177,6 +150,7 @@ const STATIC_RESIDUE: Record<string, readonly string[]> = {
   "devSecrets/seed.ts": ["@pithy-sh/secrets"],
   "devSecrets/store.ts": ["@pithy-sh/secrets"],
   "doctor/devSecrets.ts": ["@pithy-sh/secrets"],
+  "doctor/guestSignIn.ts": ["@pithy-sh/turnstile"],
   "doctor/secretBindings.ts": ["@pithy-sh/secrets"],
   "doctor/secretRotations.ts": ["@pithy-sh/secrets"],
   "doctor/turnstileSitekeys.ts": ["@pithy-sh/turnstile"],
@@ -331,7 +305,7 @@ describe("kit modules resolve from the project", () => {
       unrecorded,
       "Resolve it from the project: `kitImport(projectDir, spec)` / `kitSource(projectDir, spec)` " +
         "(see project/kitResolve.ts). If this site genuinely wants the CLI's own copy, add it to " +
-        "CLI_OWNED in this file with the reason. See #533.",
+        "CLI_OWNED in this file with the reason.",
     ).toEqual([]);
   });
 
@@ -352,8 +326,8 @@ describe("kit modules resolve from the project", () => {
 
   // `import.meta.resolve`'s base is the calling module, always, and Node 22 gives it no second parameter
   // to point anywhere else — which is the whole reason `kitResolve` is built on `createRequire`. So there
-  // is no correct use of it here, and the ban is on the call rather than on a literal inside it: the one
-  // site that had it passed a variable, and the gate that read literals could not see it (#533, round two).
+  // is no correct use of it here, and the ban is on the call rather than on a literal inside it, because a
+  // call handed a variable is the same defect.
   test("nothing resolves through import.meta.resolve, whatever it is handed", () => {
     const offenders = [...cliSources()].filter(([, text]) => metaResolves(text) > 0).map(([path]) => path);
     expect(
@@ -366,8 +340,8 @@ describe("kit modules resolve from the project", () => {
   // `capabilities/*` and `audit/*` and `doctor/*` all import it, and it must stay importable from each.
   //
   // So nothing from the CLI, ever. Two of core's modules are named, and only those two: the kit's one
-  // `packageOf` and its one unresolved-import probe (#709). A copy kept here to satisfy this gate is the
-  // drift #709 removed, and core cannot import the CLI, so neither can close a cycle.
+  // `packageOf` and its one unresolved-import probe. A copy kept here to satisfy this gate would
+  // drift, and core cannot import the CLI, so neither can close a cycle.
   test("the resolver imports node builtins, core's two pure helpers, and nothing else", () => {
     const allowed = new Set(["@pithy-sh/core/src/naming/packageName", "@pithy-sh/core/src/error/unresolved"]);
     const text = readSource(join(CLI_SRC, "project", "kitResolve.ts")) ?? "";
@@ -389,7 +363,7 @@ describe("the static residue, which no resolver can re-base", () => {
       found,
       "A static import cannot be resolved from the project — it is bound before any code runs. If this " +
         "file must read the adopter's copy, give it a project-based loader; otherwise record it in " +
-        "STATIC_RESIDUE with the packages it takes. See #533.",
+        "STATIC_RESIDUE with the packages it takes.",
     ).toEqual(recorded);
   });
 
@@ -430,9 +404,7 @@ describe("the static residue, which no resolver can re-base", () => {
     }
   });
 
-  // Named because round one closed #533 for every capability that had a loader and left this one with no
-  // project-based resolution at all — in neither list, reached only through the CLI's own copy, and
-  // therefore invisible to both halves of the gate.
+  // Named because it has no project-based loader at all: only the static half of this gate can see it.
   test("turnstile is a catalog capability an adopter installs, and it is accounted for", () => {
     expect(RESIDUE_PACKAGES["@pithy-sh/turnstile"]).toBeDefined();
     expect(STATIC_RESIDUE["commands/turnstile.ts"]).toContain("@pithy-sh/turnstile");
@@ -480,9 +452,7 @@ describe("the extractor itself", () => {
     expect(staticPackages('import {\n  a,\n  type b,\n} from "@pithy-sh/email/src/x";')).toEqual(["@pithy-sh/email"]);
   });
 
-  // The scaffolded-source case, which is the adopter's import and not ours. Both files that hold one are
-  // real, and reading their contents as the CLI's reach is how `@pithy-sh/payments` appeared in a residue
-  // it has no business being in.
+  // The scaffolded-source case, which is the adopter's import and not ours.
   test("an import inside a template literal is the adopter's code, not a reach", () => {
     const source = 'const seam = `import { unimplementedSubject } from "@pithy-sh/payments/src/index";\n`;\n';
     expect(staticPackages(source)).toEqual([]);

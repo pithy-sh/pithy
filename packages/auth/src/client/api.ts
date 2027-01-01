@@ -3,8 +3,9 @@
 
 /**
  * The browser half of `@pithy-sh/auth`: the one place that knows how a browser program makes a
- * same-origin, cookie-bearing request to this Worker, and the calls made through it — the six a
- * scaffolded screen makes, and {@link updateUser}, which an adopter's own screen calls.
+ * same-origin, cookie-bearing request to this Worker, and the calls made through it: the ones a
+ * scaffolded screen makes, and the ones an adopter's own screen does, such as {@link updateUser} and the
+ * guest account's {@link signInAsGuest}, {@link requestGuestEmail} and {@link confirmGuestEmail}.
  *
  * **It lives in the package because the screens do not.** `pithy ui add` copies the auth screens into the
  * adopter's repository once, and a request written out in one of them could never be fixed by a release. The
@@ -101,9 +102,9 @@ export type AuthGate = (body: Record<string, unknown>) => {
 };
 
 /**
- * A native app's attestation, for the two send routes: the headers that carry one over exactly `body`.
+ * A native app's attestation, for a gated route: the headers that carry one over exactly `body`.
  *
- * `./attestation` builds it from a challenge and the platform's assertion. When a call carries one, the send is
+ * `./attestation` builds it from a challenge and the platform's assertion. When a call carries one, the request is
  * judged by it alone and the humanity check is not applied.
  */
 export interface AuthAttestation {
@@ -111,7 +112,7 @@ export interface AuthAttestation {
   attest(body: string): Promise<AuthResult<Record<string, string>>>;
   /**
    * The Worker refused the attestation in `headers`, the very object {@link AuthAttestation.attest} answered for the
-   * refused send, with `auth/attestation_failed`, so a key it named is not used again.
+   * refused request, with `auth/attestation_failed`, so a key it named is not used again.
    */
   refused?(failure: AuthFailure, headers: Readonly<Record<string, string>>): void | Promise<void>;
 }
@@ -131,9 +132,9 @@ export interface AuthClientOptions {
   fetch?: AuthFetch;
   /** The global object the default fetch comes off. Defaults to `globalThis`. */
   global?: AuthGlobal;
-  /** The humanity check to satisfy, on the two routes that are gated by one. */
+  /** The humanity check to satisfy, on a gated route. See {@link gatedPost}. */
   gate?: AuthGate;
-  /** A native app's attestation, sent on those two routes in place of the humanity check. */
+  /** A native app's attestation, sent on a gated route in place of the humanity check. */
   attestation?: AuthAttestation;
 }
 
@@ -179,9 +180,9 @@ export const AUTH_CROSS_ORIGIN: AuthFailure = {
 };
 
 /**
- * Whether a refusal is the send gate's: Turnstile's `turnstile/*` or attestation's `auth/attestation_*`.
+ * Whether a refusal is the gate's: Turnstile's `turnstile/*` or attestation's `auth/attestation_*`.
  *
- * The gate refuses before the address is looked at, so a screen may name it without telling a registered address
+ * The gate refuses before the request is looked at, so a screen may name it without telling a registered address
  * from another. Every other refusal of a send is answered the same way whatever the address.
  */
 export function isGateRefusal(failure: AuthFailure): boolean {
@@ -340,16 +341,32 @@ function jsonPost(body: Record<string, unknown>, options: AuthClientOptions | un
 }
 
 /**
- * A send to a gated route: attested when `options.attestation` is set, and otherwise through {@link jsonPost}'s
+ * A JSON POST to a gated auth route: the kit's own, and any the project names in `attestation.routes`. `path` is
+ * under the base path, such as `/phone-number/send-otp`.
+ *
+ * Attested over the exact body when `options.attestation` is set, and otherwise sent through `options.gate`'s
  * humanity check. A refused attestation is reported back to it, so a key the Worker refused is not used again.
+ * `guard` narrows the answer; without one, any JSON object is taken.
  */
-async function gatedSend(
+export function gatedPost(
+  path: string,
+  body: Record<string, unknown>,
+  options?: AuthClientOptions,
+): Promise<AuthResult<Record<string, unknown>>>;
+export function gatedPost<T>(
   path: string,
   body: Record<string, unknown>,
   options: AuthClientOptions | undefined,
-): Promise<AuthResult<Record<string, unknown>>> {
+  guard: (value: unknown) => value is T,
+): Promise<AuthResult<T>>;
+export async function gatedPost(
+  path: string,
+  body: Record<string, unknown>,
+  options?: AuthClientOptions,
+  guard: (value: unknown) => value is unknown = isObject,
+): Promise<AuthResult<unknown>> {
   const attestation = options?.attestation;
-  if (!attestation) return callAuth(path, jsonPost(body, options), options, isObject);
+  if (!attestation) return callAuth(path, jsonPost(body, options), options, guard);
   const serialized = JSON.stringify(body);
   const attested = await attestation.attest(serialized);
   if (!attested.ok) return attested;
@@ -357,7 +374,7 @@ async function gatedSend(
     path,
     { method: "POST", headers: { "content-type": "application/json", ...attested.value }, body: serialized },
     options,
-    isObject,
+    guard,
   );
   if (!result.ok && result.failure.code === "auth/attestation_failed")
     await attestation.refused?.(result.failure, attested.value);
@@ -368,10 +385,12 @@ async function gatedSend(
 export interface AuthUser {
   /** The user's id. */
   id: string;
-  /** Their email address. */
+  /** Their email address. For a guest, a placeholder nobody can receive mail at: do not show it. */
   email: string;
   /** Their display name, when they have one. */
   name?: string;
+  /** `true` for a guest: an account with no email of its own yet. */
+  isAnonymous?: boolean;
 }
 
 /** A live session, or `null` when nobody is signed in. */
@@ -386,8 +405,12 @@ export type AuthSession = { user: AuthUser } | null;
 function isSession(value: unknown): value is AuthSession {
   if (value === null) return true;
   if (!isRecord(value)) return false;
-  const user = value.user;
-  return isRecord(user) && typeof user.id === "string" && typeof user.email === "string";
+  return isUser(value.user);
+}
+
+/** Whether a value is a user, as far as {@link AuthUser} promises one. */
+function isUser(value: unknown): value is AuthUser {
+  return isRecord(value) && typeof value.id === "string" && typeof value.email === "string";
 }
 
 /** Whether a value is any JSON object. The floor for a route whose success body a screen does not read. */
@@ -456,9 +479,8 @@ export function signOut(options?: AuthClientOptions): Promise<AuthResult<Record<
  * schema calls ordinary.
  *
  * **Not `jsonPost`, for the reason {@link signOut} is not.** That folds in the humanity check, and this
- * is not a gated route: `createAuthRoutes` stacks the Turnstile gate on `/sign-in/magic-link` and
- * `/email-otp/send-verification-otp` and on nothing else, so a token folded in here would be an
- * unexpected field on a request Better Auth validates itself. The content type and the `{}` body are
+ * is not a gated route, so a token folded in here would be an unexpected field on a request Better Auth
+ * validates itself. The content type and the `{}` body are
  * the same 415 story as sign-out — a declared JSON type with no body is refused just as an undeclared
  * one is.
  *
@@ -512,7 +534,7 @@ export function sendOtp(
   input: { email: string; type: "sign-in" },
   options?: AuthClientOptions,
 ): Promise<AuthResult<Record<string, unknown>>> {
-  return gatedSend("/email-otp/send-verification-otp", { ...input }, options);
+  return gatedPost("/email-otp/send-verification-otp", { ...input }, options);
 }
 
 /**
@@ -525,7 +547,76 @@ export function sendMagicLink(
   input: { email: string; callbackURL: string },
   options?: AuthClientOptions,
 ): Promise<AuthResult<Record<string, unknown>>> {
-  return gatedSend("/sign-in/magic-link", { ...input }, options);
+  return gatedPost("/sign-in/magic-link", { ...input }, options);
+}
+
+/** A sign-in's answer: the raw session token a bearer session adopts, and whose it is. */
+export interface SignedIn {
+  /** The raw session token. A native app adopts it; on the web the cookie is already set. */
+  token: string;
+  /** The user now signed in. */
+  user: AuthUser;
+}
+
+/** Whether a value is a sign-in with a token in it. */
+function isSignedIn(value: unknown): value is SignedIn {
+  return isRecord(value) && typeof value.token === "string" && value.token !== "" && isUser(value.user);
+}
+
+/**
+ * Open a guest account: a user with no email, signed in on this device. The caller adopts `value.token`.
+ *
+ * Gated the same way as {@link sendOtp}. Each call the Worker takes is a new account, and a guest whose token is
+ * lost cannot be recovered, so call it only when no session is held. A caller who is already a guest is refused
+ * with `ANONYMOUS_USERS_CANNOT_SIGN_IN_AGAIN_ANONYMOUSLY`.
+ */
+export function signInAsGuest(options?: AuthClientOptions): Promise<AuthResult<SignedIn>> {
+  return gatedPost("/sign-in/anonymous", {}, options, isSignedIn);
+}
+
+/** Whether a value is the answer to a request for a guest's email code. */
+function isRequested(value: unknown): value is { requested: true } {
+  return isRecord(value) && value.requested === true;
+}
+
+/**
+ * Mail a guest the code that proves an email address. Needs the guest's session, and is gated the same way as
+ * {@link sendOtp}. The answer is the same whether or not the address has an account.
+ */
+export function requestGuestEmail(
+  input: { email: string },
+  options?: AuthClientOptions,
+): Promise<AuthResult<{ requested: true }>> {
+  return gatedPost("/guest/email/request", { ...input }, options, isRequested);
+}
+
+/** What confirming a guest's email came to. */
+export interface GuestEmailConfirmed extends SignedIn {
+  /**
+   * `added` when the guest's own account now holds the email, under the same user id. `joined` when the email
+   * already had an account, and this device is now signed in to that one.
+   */
+  outcome: "added" | "joined";
+}
+
+/** Whether a value is a confirmed guest email. */
+function isGuestEmailConfirmed(value: unknown): value is GuestEmailConfirmed {
+  return isSignedIn(value) && "outcome" in value && (value.outcome === "added" || value.outcome === "joined");
+}
+
+/**
+ * Prove a guest's email with the code mailed to it. Needs the guest's session.
+ *
+ * The caller adopts `value.token` whichever outcome it is: the token is new, and the guest's old one is dead. A
+ * refusal with `auth/guest_merge_failed` changed nothing, so the guest asks for a new code and tries again.
+ */
+export function confirmGuestEmail(
+  input: { email: string; code: string },
+  options?: AuthClientOptions,
+): Promise<AuthResult<GuestEmailConfirmed>> {
+  // Not a gated route, so a check held for the whole page does not ride on it.
+  const ungated: AuthClientOptions | undefined = options && { ...options, gate: undefined, attestation: undefined };
+  return callAuth("/guest/email/confirm", jsonPost({ ...input }, undefined), ungated, isGuestEmailConfirmed);
 }
 
 /**
@@ -569,8 +660,7 @@ function isAuthorization(value: unknown): value is { url: string } {
  * Ask for a provider's authorization URL.
  *
  * **No humanity check, deliberately**: the redirect carries no token to check and the provider runs its
- * own bot defense, which is what `@pithy-sh/auth` already assumes when it stacks the check on the
- * magic-link route alone. Gating it would only stop people signing in.
+ * own bot defense. Gating it would only stop people signing in.
  *
  * **`errorCallbackURL` is how a refusal gets back to a screen at all.** Absent it, Better Auth sends a
  * refused callback to `${baseURL}${basePath}/error`, which in production redirects on to the adopter's

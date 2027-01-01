@@ -239,6 +239,7 @@ export const EXIT_CLASS_BY_CODE = {
   "testers/withdrawn": "precondition",
   "turnstile/failed": "precondition",
   "auth/attestation_failed": "precondition",
+  "auth/guest_required": "precondition",
   "auth/handle_cooldown": "precondition",
   "auth/handle_taken": "precondition",
   "vector/index_not_found": "precondition",
@@ -283,6 +284,7 @@ export const EXIT_CLASS_BY_CODE = {
   "testers/not_configured": "failed",
   "turnstile/config": "failed",
   "auth/attestation_config": "failed",
+  "auth/guest_merge_failed": "failed",
   "vector/metadata_index_drift": "failed",
 } as const satisfies Record<KitErrorCode, ExitClass>;
 

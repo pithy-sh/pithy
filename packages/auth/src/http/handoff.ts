@@ -10,14 +10,24 @@ import {
   ValidationError,
 } from "@pithy-sh/core/src/error/pithyError";
 import type { Context } from "hono";
-import { correlation, emitHandoffExchanged, emitHandoffIssued } from "../audit/emit";
+import { correlation, emitDenied, emitHandoffExchanged, emitHandoffIssued } from "../audit/emit";
 import type { AuthWiring } from "../capability";
 import { Session } from "../data/betterAuth";
 import { resolveDb } from "../data/binding";
 import { authDatabase } from "../data/tables";
 import { parseDeviceMeta, registerDevice } from "../device/registry";
+import { finishMerge } from "../guest/flow";
+import { completeIdentity } from "../guest/held";
+import { guestSeam } from "../guest/seam";
 import type { AuthInstance } from "../instance/auth";
-import { isHandoffChallenge, issueHandoff, redeemHandoff } from "../token/handoff";
+import {
+  HANDOFF_CHALLENGE_PARAM,
+  HANDOFF_CODE_PARAM,
+  isHandoffChallenge,
+  issueHandoff,
+  redeemHandoff,
+} from "../token/handoff";
+import { bearerToken } from "./bearerToken";
 import { guardErrorCallbackURL } from "./errorCallbackUrl";
 import { apiErrorToPithy } from "./errors";
 import { getAuthInstance } from "./resolve";
@@ -54,12 +64,6 @@ import type { HandoffExchangeBody, SocialSignInStartQuery } from "./schemas";
  * cookie and checks it at the provider's callback; set on the app's own request, that cookie would never reach
  * the sheet that completes the callback.
  */
-
-/** The deep-link query parameter the one-time code travels in. */
-export const HANDOFF_CODE_PARAM = "code";
-
-/** The `callbackURL` query parameter the app's S256 challenge travels in. */
-export const HANDOFF_CHALLENGE_PARAM = "handoff_challenge";
 
 /** The `error` a deep link gets back when it carried no challenge to bind a code to. */
 export const HANDOFF_UNBOUND_ERROR = "handoff_challenge_required";
@@ -182,7 +186,12 @@ export async function handOffToApp(
         ? null
         : HANDOFF_UNBOUND_ERROR;
   if (refusal === null && challenge !== null) {
-    const { code } = await issueHandoff(db, { sessionId: row.id, challenge, now: new Date() });
+    const { code } = await issueHandoff(db, {
+      sessionId: row.id,
+      ...(emailed ? { emailed: true } : {}),
+      challenge,
+      now: new Date(),
+    });
     target.searchParams.set(HANDOFF_CODE_PARAM, code);
   } else {
     // No code. The session the callback made is reachable by nothing once its cookie is dropped, so it goes too,
@@ -314,8 +323,28 @@ function handoffInvalid(reason: string): PithyError {
 }
 
 /**
+ * The guest whose bearer token came with the trade, or null. Only a bearer: a page can make a browser send its
+ * cookie, and a page that could trade its own code that way would move a stranger's guest into its own account.
+ */
+async function guestTrading(c: Ctx, wiring: AuthWiring): Promise<string | null> {
+  const token = bearerToken(c.req.raw.headers)?.split(".")[0];
+  const auth = c.var.auth;
+  if (!token || !auth) return null;
+  const held = await authDatabase(resolveDb(c.env, wiring.config.database))
+    .selectFrom("pithyAuthSessions")
+    .select("id")
+    .where("token", "=", token)
+    .executeTakeFirst();
+  return held?.id === auth.sessionId ? guestSeam(c, wiring).caller() : null;
+}
+
+/**
  * Trade a one-time code and its verifier for the session the code stands for. The code is spent by the attempt
  * whatever the answer, so a wrong verifier gets one guess.
+ *
+ * A guest that trades with its bearer token is adding the provider's email: it keeps its account when nobody has
+ * that email, and joins the account that does.
+ *
  * Device headers sent with the trade register the device and bind it to the session, as they would on any other
  * native sign-in; the browser that completed the redirect had none to send.
  */
@@ -328,15 +357,47 @@ export async function exchangeHandoff(c: Ctx, wiring: AuthWiring, body: HandoffE
     await emitHandoffExchanged(c.var.emit, { outcome: "denied", reason: redemption.reason, ...corr });
     throw handoffInvalid(redemption.reason);
   }
+  const guest = wiring.config.methods.guest ? await guestTrading(c, wiring) : null;
+  let sessionId: string;
+  if ("identity" in redemption) {
+    try {
+      const completed = await completeIdentity(await getAuthInstance(c, wiring), {
+        sealed: redemption.identity,
+        guestId: guest,
+        headers: c.req.raw.headers,
+      });
+      sessionId = completed.sessionId;
+    } catch (error) {
+      const refusal = apiErrorToPithy(error);
+      await emitDenied(c.var.emit, { ...corr, detail: refusal.payload.code });
+      throw refusal;
+    }
+  } else {
+    sessionId = redemption.sessionId;
+  }
   const row = await db
     .selectFrom("pithyAuthSessions")
     .select(["id", "token", "userId", "expiresAt", "deviceId"])
-    .where("id", "=", redemption.sessionId)
+    .where("id", "=", sessionId)
     .executeTakeFirst();
   const expiresAt = row ? Session.shape.expiresAt.parse(row.expiresAt) : null;
   if (!row || !expiresAt || expiresAt.getTime() <= now.getTime()) {
     await emitHandoffExchanged(c.var.emit, { outcome: "denied", reason: "unknown", ...corr });
     throw handoffInvalid("the session the code stood for has ended");
+  }
+
+  // A session the provider's callback opened, traded by a guest: the account already had the email.
+  if (guest !== null && "sessionId" in redemption && !redemption.emailed && row.userId !== guest) {
+    const merge = { guestId: guest, accountId: row.userId };
+    const seam = guestSeam(c, wiring);
+    const { internalAdapter } = await (await getAuthInstance(c, wiring)).$context;
+    try {
+      await seam.move(merge);
+    } catch (failure) {
+      await internalAdapter.deleteSession(row.token);
+      throw failure;
+    }
+    await finishMerge(db, seam, internalAdapter, merge, row.token);
   }
 
   const device = parseDeviceMeta(c.req.raw.headers);

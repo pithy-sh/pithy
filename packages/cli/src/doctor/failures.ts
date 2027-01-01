@@ -583,6 +583,9 @@ export const DOCTOR_GATES: { readonly [K in keyof DoctorReport]-?: DoctorGate } 
   keptSnapshots: {
     reportsOnly: "A table that keeps every snapshot is a choice its definition states, not a fault.",
   },
+  guestSignIn: {
+    reportsOnly: "The rate limit still stands, and an app may choose to open accounts with nothing else in front.",
+  },
   duplicateCapabilities: {
     reportsOnly: "Both declarations install and resolve, so the drift between them has not happened yet.",
   },

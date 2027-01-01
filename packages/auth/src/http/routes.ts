@@ -11,7 +11,7 @@ import { announceSessionRotated } from "@pithy-sh/core/src/session/rotated";
 import { workerIdentity } from "@pithy-sh/core/src/worker/identity";
 import { TURNSTILE_LOGIN_ACTION } from "@pithy-sh/turnstile/src/config/config";
 import { turnstile } from "@pithy-sh/turnstile/src/http/middleware";
-import type { Context, Hono } from "hono";
+import type { Context, Hono, MiddlewareHandler } from "hono";
 import { userSessionTokens } from "../admin/users";
 import { APPLE_APP_ATTESTATION_ROOT } from "../attestation/appAttest/root";
 import { registerAppAttestKey } from "../attestation/appAttest/verifier";
@@ -19,12 +19,15 @@ import { issueChallenge } from "../attestation/challenge";
 import { attestationIsConfigured } from "../attestation/config";
 import { AttestationFailedError } from "../attestation/errors";
 import { assertAttestationBlock, sendGate } from "../attestation/gate";
+import { pathGate } from "../attestation/routes";
 import { PLATFORM_VERIFIERS } from "../attestation/verifier";
 import { correlation, emitDenied, emitDeviceRevoked, emitTokenRefresh, emitTokenReuseDetected } from "../audit/emit";
 import type { AuthWiring } from "../capability";
 import { resolveDb } from "../data/binding";
 import { authDatabase } from "../data/tables";
 import { deleteDevice, deviceSessionTokens, listDevices } from "../device/registry";
+import { GUEST_SIGN_IN_PATH, guestEmailComposed } from "../guest/paths";
+import { guestSeam } from "../guest/seam";
 import { handleSettings } from "../handle/config";
 import type { SignInMethods } from "../instance/signInMethods";
 import { noticedRefusal } from "../lifecycle/enforce";
@@ -40,8 +43,10 @@ import {
   revokeFamily,
 } from "../token/rotation";
 import { registerAuthAdminRoutes } from "./adminRoutes";
+import { bearerToken } from "./bearerToken";
 import { guardErrorCallbackURL } from "./errorCallbackUrl";
 import { apiErrorToPithy } from "./errors";
+import { redirected, registerGuestRoutes } from "./guestRoutes";
 import { registerHandleRoutes } from "./handleRoutes";
 import { exchangeHandoff, handOffToApp, startNativeSignIn } from "./handoff";
 import { admitsRefusedAccount, lifecycleRedirect } from "./lifecycleGate";
@@ -79,16 +84,8 @@ const BETTER_AUTH_ANSWER: RouteResponse = {
   contentType: "application/json",
 };
 
-/** The routes that send a sign-in email, under `basePath`, for the methods composed: the ones Turnstile and attestation gate. */
-export function sendRoutesFor(methods: SignInMethods): string[] {
-  return [
-    ...(methods.magicLink ? ["/sign-in/magic-link"] : []),
-    ...(methods.emailOtp ? ["/email-otp/send-verification-otp"] : []),
-  ];
-}
-
-/** One of Better Auth's email sign-in endpoints, mounted ahead of the catch-all so the contract names it. */
-interface EmailSignInRoute {
+/** One of Better Auth's sign-in endpoints, mounted ahead of the catch-all so the contract names it. */
+interface SignInRoute {
   method: "get" | "post";
   path: string;
   summary: string;
@@ -96,9 +93,9 @@ interface EmailSignInRoute {
   responses: Record<number, RouteResponse>;
 }
 
-/** Better Auth's email sign-in endpoints for the methods composed. A method left out has none, and its paths answer 404. */
-export function emailSignInRoutes(methods: SignInMethods): EmailSignInRoute[] {
-  const routes: EmailSignInRoute[] = [];
+/** Better Auth's sign-in endpoints for the methods composed. A method left out has none, and its paths answer 404. */
+export function signInRoutes(methods: SignInMethods): SignInRoute[] {
+  const routes: SignInRoute[] = [];
   if (methods.magicLink) {
     routes.push(
       {
@@ -134,10 +131,20 @@ export function emailSignInRoutes(methods: SignInMethods): EmailSignInRoute[] {
         path: "/sign-in/email-otp",
         summary: "Trade a mailed one-time code for a session.",
         description:
-          "Better Auth's endpoint. A wrong or expired code is refused with its own `INVALID_OTP` or `OTP_EXPIRED`.",
+          "Better Auth's endpoint. A wrong or expired code is refused with its own `INVALID_OTP` or `OTP_EXPIRED`. Called with a guest's credential, it puts the email on the guest, or moves the device to the account that has it.",
         responses: { 200: BETTER_AUTH_ANSWER },
       },
     );
+  }
+  if (methods.guest) {
+    routes.push({
+      method: "post",
+      path: GUEST_SIGN_IN_PATH,
+      summary: "Open a guest account, with no email, and sign this device in.",
+      description:
+        "Better Auth's endpoint. Takes an empty JSON object and answers the session token and the new user, whose email is a placeholder no mail is ever sent to. Gated like the routes that send a sign-in email: by native app attestation in an environment with an attestation block, and by Turnstile when it is composed. A caller already signed in as a guest is refused.",
+      responses: { 200: BETTER_AUTH_ANSWER },
+    });
   }
   return routes;
 }
@@ -149,7 +156,7 @@ function db(c: Ctx, wiring: AuthWiring) {
 /**
  * Register the auth routes onto the backend's Hono app.
  *
- * Order matters: Turnstile and attestation gate the send routes ({@link sendRoutesFor}), Pithy's own
+ * Order matters: the path gate comes first (`../attestation/routes.ts`), Pithy's own
  * routes are registered before the catch-all so they win, and Better Auth owns everything else under
  * `basePath`. A handler that returns a Response ends the chain, so the specific routes never fall
  * through to the catch-all. (The tier-1 edge rate limiter is contributed as capability *middleware*, so
@@ -164,6 +171,7 @@ function db(c: Ctx, wiring: AuthWiring) {
  * | `POST /attestation/ios/keys` | public         | json `AppAttestKeyBody`     |
  * | `GET  /sign-in/social/start` | public        | query `SocialSignInStartQuery` |
  * | `POST /handoff`            | public          | json `HandoffExchangeBody`  |
+ * | `POST /guest/email/*`      | bearer/session, a guest | see `./guestRoutes` |
  * | `GET  /devices`            | bearer/session  | none                        |
  * | `POST /devices/revoke`     | bearer/session  | json `RevokeDeviceBody`     |
  * | `DELETE /account`          | bearer/session  | json `DeleteAccountBody`    |
@@ -189,7 +197,7 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
     // resolved, and reads it back here rather than binding a second copy of the same decision.
     const csrf = requireSameOrigin();
 
-    // The magic-link and OTP send routes are gated by Turnstile when it is composed, and by native app
+    // The magic-link and OTP send routes, guest sign-in and `attestation.routes` are gated by Turnstile when it is composed, and by native app
     // attestation once any environment has a block (`../attestation/gate.ts` holds the rule between the two).
     // The Turnstile action is `@pithy-sh/turnstile`'s constant, never a literal: the widget is solved for the
     // same string through the client projection, and two copies disagreeing refuses every sign-in.
@@ -210,9 +218,8 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
           turnstile: humanity,
         })
       : humanity;
-    if (guard) {
-      for (const path of sendRoutesFor(wiring.config.methods)) app.use(`${base}${path}`, guard);
-    }
+    // Ahead of every route, so nothing under `basePath` is reached by a spelling the gate did not read.
+    app.use(`${base}/*`, pathGate(wiring.config, guard));
     if (attestationIsConfigured(attestation)) {
       app.post(
         `${base}/attestation/challenge`,
@@ -335,10 +342,11 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
       describeRoute({
         summary: "Connect another sign-in provider to the caller's account.",
         description:
-          "Better Auth's endpoint, behind a kit gate: the caller must have signed in within the last fifteen minutes, or it is refused with `auth/session_not_fresh`.",
+          "Better Auth's endpoint, behind a kit gate: the caller must have signed in within the last fifteen minutes, or it is refused with `auth/session_not_fresh`. A guest is never refused for that. Its call is answered as `/sign-in/social`, because a guest linking a provider is adding the provider's email to its account, or joining the account that has it.",
         verification: ["bearer", "session"],
         responses: { 200: BETTER_AUTH_ANSWER },
       }),
+      guestLinksBySigningIn(wiring),
       requireFreshAuthentication("link"),
       (c) => handleBetterAuth(c, wiring),
     );
@@ -376,8 +384,12 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
     const handles = handleSettings(wiring.config.handles);
     if (handles) registerHandleRoutes(wiring, handles)(app);
 
-    // The email sign-in endpoints this composition offers, so the contract names each one. Better Auth answers them.
-    for (const route of emailSignInRoutes(wiring.config.methods)) {
+    if (guestEmailComposed(wiring.config.methods)) {
+      registerGuestRoutes(wiring, (c, request) => handleBetterAuth(c, wiring, request))(app);
+    }
+
+    // The sign-in endpoints this composition offers, so the contract names each one. Better Auth answers them.
+    for (const route of signInRoutes(wiring.config.methods)) {
       app[route.method](
         `${base}${route.path}`,
         describeRoute({
@@ -451,9 +463,9 @@ function isSignInAttempt(path: string): boolean {
  * Auth's own flat shape is a contract adopters read through `createAuthClient`, and the browser client
  * reads it too, so nothing here rewrites it.
  */
-async function auditRefusal(c: Ctx, response: Response): Promise<void> {
+async function auditRefusal(c: Ctx, pathname: string, response: Response): Promise<void> {
   if (!DENIED_STATUSES.has(response.status)) return;
-  if (!isSignInAttempt(new URL(c.req.raw.url).pathname)) return;
+  if (!isSignInAttempt(pathname)) return;
 
   let body: unknown;
   try {
@@ -486,7 +498,7 @@ async function auditRefusal(c: Ctx, response: Response): Promise<void> {
  * try. A failure building the instance does **not** come this way — `getAuthInstance` is called before
  * it, and what that throws is already a `PithyError` for `pithyErrorHandler` to render.
  */
-async function handleBetterAuth(c: Ctx, wiring: AuthWiring): Promise<Response> {
+async function handleBetterAuth(c: Ctx, wiring: AuthWiring, asked: Request = c.req.raw): Promise<Response> {
   const instance = await getAuthInstance(c, wiring);
 
   // **A suspended or deleted account does not reach Better Auth as itself.** The session middleware
@@ -494,7 +506,7 @@ async function handleBetterAuth(c: Ctx, wiring: AuthWiring): Promise<Response> {
   // would happily mint a `/token` for it. So its verdict is applied here too, on every endpoint that acts as
   // the credential's holder — and not on the ones that end a session or start a new one. `./lifecycleGate`
   // says which, and why a stale cookie must not stop somebody else signing in.
-  const pathname = new URL(c.req.raw.url).pathname;
+  const pathname = new URL(asked.url).pathname;
   const refusal = noticedRefusal(c.req.raw);
   if (refusal && !admitsRefusedAccount(pathname.slice(wiring.config.basePath.length))) throw refusal;
 
@@ -503,7 +515,7 @@ async function handleBetterAuth(c: Ctx, wiring: AuthWiring): Promise<Response> {
   // whether the collapse below is reading a query at all. `./errorCallbackUrl` normalizes it to something
   // the kit produced, or refuses it — and carries the argument for why guarding the input is not the same
   // job as reading the output, and why both stay.
-  const request = await guardErrorCallbackURL(c.req.raw, c.req.raw.url);
+  const request = await guardErrorCallbackURL(asked, asked.url);
 
   let response: Response;
   try {
@@ -544,7 +556,7 @@ async function handleBetterAuth(c: Ctx, wiring: AuthWiring): Promise<Response> {
   // so such a plugin is refused where it is composed instead — `../instance/refusalTransport`, gated in
   // `assertAdditivePlugins`. The guarantee is the kit's own routes plus any plugin that answers refusals
   // through `Location`; it is stated that way in `./providerRefusal` and it is bounded that way here.
-  const collapsed = collapseProviderRefusal(c.req.raw.url, response);
+  const collapsed = collapseProviderRefusal(asked.url, response);
   if (collapsed) {
     // **A 302 is not in `DENIED_STATUSES`, and this does not change that.** Widening it would be wrong:
     // a 302 is also what a *successful* OAuth callback answers with, so `auditRefusal` — which knows
@@ -558,14 +570,16 @@ async function handleBetterAuth(c: Ctx, wiring: AuthWiring): Promise<Response> {
   const handedOff = await handOffToApp(c, wiring, instance, response);
   if (handedOff) return handedOff;
 
-  await auditRefusal(c, response);
+  await auditRefusal(c, pathname, response);
   return response;
 }
 
-/** The raw bearer token presented on the Authorization header, or undefined when none/malformed. */
-function bearerToken(headers: Headers): string | undefined {
-  const match = headers.get("authorization")?.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() || undefined;
+/** Answer a guest's provider link as the sign-in it is, ahead of the recent sign-in rule that guards an account. */
+function guestLinksBySigningIn(wiring: AuthWiring): MiddlewareHandler<PithyHonoEnv> {
+  return async (c, next) => {
+    if (!wiring.config.methods.guest || (await guestSeam(c, wiring).caller()) === null) return next();
+    return handleBetterAuth(c, wiring, redirected(c, wiring, "/sign-in/social"));
+  };
 }
 
 /**

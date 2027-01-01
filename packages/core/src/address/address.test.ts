@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, test } from "vitest";
-import { MAX_ADDRESS_LENGTH, normalizeAddress, parseAddress } from "./address";
+import { isPlaceholderAddress, MAX_ADDRESS_LENGTH, normalizeAddress, parseAddress } from "./address";
 
 describe("normalizeAddress", () => {
   test("trims and lowercases, so case is never what tells two people apart", () => {
@@ -115,5 +115,38 @@ describe("parseAddress", () => {
     const once = parseAddress("Ada Lovelace <Ada+Shop@Example.com>");
     expect(once).toBe("ada+shop@example.com");
     expect(parseAddress(once)).toBe(once);
+  });
+});
+
+describe("isPlaceholderAddress", () => {
+  test("a domain under the reserved `.invalid` names no mailbox", () => {
+    expect(isPlaceholderAddress("abc123@anonymous.placeholder.invalid")).toBe(true);
+    expect(isPlaceholderAddress("someone@example.invalid")).toBe(true);
+    expect(isPlaceholderAddress("someone@invalid")).toBe(true);
+  });
+
+  test("reads the normalized address, so neither case nor padding hides one", () => {
+    expect(isPlaceholderAddress("  ABC@Anonymous.Placeholder.INVALID ")).toBe(true);
+  });
+
+  test("only the top-level domain counts", () => {
+    expect(isPlaceholderAddress("ada@example.com")).toBe(false);
+    expect(isPlaceholderAddress("ada@invalid.example.com")).toBe(false);
+    expect(isPlaceholderAddress("someone@notinvalid")).toBe(false);
+    expect(isPlaceholderAddress("someone@example.notinvalid")).toBe(false);
+    expect(isPlaceholderAddress("user.invalid@example.com")).toBe(false);
+  });
+
+  test("the domain is what follows the last `@`", () => {
+    expect(isPlaceholderAddress('"a@b.invalid"@example.com')).toBe(false);
+    expect(isPlaceholderAddress('"a@example.com"@b.invalid')).toBe(true);
+  });
+
+  test("a string with no domain is not a placeholder, and does not throw", () => {
+    expect(isPlaceholderAddress("")).toBe(false);
+    expect(isPlaceholderAddress("   ")).toBe(false);
+    expect(isPlaceholderAddress("invalid")).toBe(false);
+    expect(isPlaceholderAddress("example.invalid")).toBe(false);
+    expect(isPlaceholderAddress("ada@")).toBe(false);
   });
 });

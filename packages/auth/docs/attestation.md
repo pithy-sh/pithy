@@ -2,11 +2,36 @@
 
 _This copy ships in the package because `README.md` sends an adopter to it by name._
 
-A web page proves a human is there with Turnstile. A native app has no widget to solve. It proves something else instead: that the request came from your app, unmodified, on a real device. Apple calls that App Attest. Google calls it Play Integrity. Auth's send routes take either one in place of a Turnstile token.
+A web page proves a human is there with Turnstile. A native app has no widget to solve. It proves something else instead: that the request came from your app, unmodified, on a real device. Apple calls that App Attest. Google calls it Play Integrity. Auth's gated routes take either one in place of a Turnstile token.
 
 ## What it gates
 
-The two routes that send a sign-in email: `POST /auth/sign-in/magic-link` and `POST /auth/email-otp/send-verification-otp`. Signing up is the same two routes, so it is gated too. Nothing else.
+These routes, always, wherever they are composed. No setting opts one out.
+
+- **The sign-in emails**: `POST /auth/sign-in/magic-link` and `POST /auth/email-otp/send-verification-otp`. Signing up is the same two routes, so it is gated too.
+- **Guest sign-in**, with `methods.guest` on: `POST /auth/sign-in/anonymous`. Its body is `{}`.
+- **The code a guest asks for to add an email**: `POST /auth/guest/email/request`. [`guest-accounts.md`](guest-accounts.md) has both.
+
+And the routes you name in `attestation.routes`. Nothing else: a Better Auth plugin's route that you do not name is open to any caller its own checks admit.
+
+### Gating a plugin's route
+
+A Better Auth plugin can bring a route that costs you money or opens accounts, such as one that texts a code. Name it, and it is gated like the kit's own, by attestation or by Turnstile:
+
+```ts
+auth({
+  baseURL: "https://api.example.com",
+  plugins: [phoneNumber({ sendOTP })],
+  attestation: {
+    environments: { prod: { mode: "enforce", ios: [{ teamId: "ABCDE12345", bundleId: "com.example.app" }] } },
+    routes: ["/phone-number/send-otp"],
+  },
+});
+```
+
+A route is a path under auth's `basePath`, written exactly as the plugin declares it. Only a literal `POST` route of a plugin this config composes can be named. A `GET`, a path with a parameter or a wildcard, a route no composed plugin has, or another spelling of a real one is refused when the config loads. The error names the route and lists the ones you can use. Naming a route that is always gated changes nothing.
+
+The kit's own `/sign-in/email-otp` cannot be named. It redeems a code whose send was already gated.
 
 ## The rule: either passes
 
@@ -41,12 +66,15 @@ auth({
 - **`environments.<env>.ios`** lists the iOS apps allowed to attest: the Apple Team ID and the bundle identifier.
 - **`environments.<env>.android`** lists the Android apps allowed to attest: the package name.
 - **`challengeExpiresIn`** is how long a challenge stays usable, in seconds. Five minutes by default, ten at most.
+- **`routes`** names more routes to gate, from the plugins you compose. Empty by default. See [Gating a plugin's route](#gating-a-plugins-route).
 
-An `enforce` block must allow at least one app. A real assertion from a platform with no app listed is refused; the test assertion is judged by the mode and the environment alone. An environment with no block keeps its send routes exactly as they were.
+An `enforce` block must allow at least one app. A real assertion from a platform with no app listed is refused; the test assertion is judged by the mode and the environment alone. An environment with no block takes no attestation: its gated routes go to Turnstile when turnstile is composed, and are open without it.
 
 A project that never configures attestation installs nothing new and mounts no new route. `pithy migrate` creates two tables, `pithy_auth_attestation_challenges` and `pithy_auth_app_attest_keys`, and nothing writes to either. Verification runs on WebCrypto, with auth's own CBOR and certificate reader for App Attest and auth's own JWT signer for Play Integrity, and `@pithy-sh/auth` takes no dependency for either.
 
 ## The flow
+
+A send, here and below, is a request to any gated route.
 
 1. **Ask for a challenge.** `POST /auth/attestation/challenge` answers `{ challenge, expiresAt }`. The challenge is 32 random bytes as unpadded base64url. It is good once, until `expiresAt`. Auth stores only its SHA-256.
 2. **Attest over the request.** Hash the challenge's characters followed by the send's exact body bytes with SHA-256. That digest is App Attest's `clientDataHash`, and its unpadded base64url is Play Integrity's `requestHash`. It binds the attestation to this challenge and this body, so it cannot be lifted onto another address.
@@ -162,7 +190,7 @@ const attestation = createAttestation({ ...session.options, attester: testAttest
 const sent = await sendOtp({ email, type: "sign-in" }, { ...session.options, attestation });
 ```
 
-`createAttestation` asks the challenge route for a challenge before each send, hands the attester the challenge, the exact body, their binding and a transport for any call it must make first, and puts the result in `x-pithy-attestation`. With `attestation` set, the send carries no Turnstile token. The attester is injected:
+`createAttestation` asks the challenge route for a challenge before each send, hands the attester the challenge, the exact body, their binding and a transport for any call it must make first, and puts the result in `x-pithy-attestation`. With `attestation` set, the send carries no Turnstile token. `signInAsGuest` and `requestGuestEmail` take it the same way, and `gatedPost(path, body, options)` sends to any route you named in `attestation.routes`. The attester is injected:
 
 - **`testAttester(platform)`** sends the test assertion.
 - **`appAttestAttester({ module, store })`** is App Attest. `module` is `@expo/app-integrity`, and `store` keeps the key id. With no registered key, a send first [registers one](#registering-a-key): it calls `generateKeyAsync`, asks the challenge route for a challenge of its own, calls `attestKeyAsync` with that challenge, and posts the challenge, the key id and the attestation object to `POST /auth/attestation/ios/keys`. The key id goes into `store` only when that route answers success. Then the send, and every later one, calls `generateAssertionAsync` over its own challenge and the exact body and sends the assertion in the header. A registration the route refuses is not kept, the send answers the route's code with nothing sent, and the next send registers a new key. A key the device can no longer assert with, after a reinstall, a restore or a migration, is dropped and a new one registered on the same send. The module hashes the string it is handed into `clientDataHash`, so registration hands it the challenge alone and an assertion the challenge followed by the body: the two bindings auth checks.

@@ -105,9 +105,8 @@ beforeEach(async () => {
 });
 
 describe("enqueue", () => {
-  // This harness composes no send Workflow binding, so an immediate job is born `undispatched` —
-  // nothing is coming for it (pithy-sh/pithy#410). Everything below is about what the write path
-  // *stored*, which is unchanged.
+  // This harness composes no send Workflow binding, so an immediate job is born `undispatched`: nothing is coming
+  // for it.
   test("an immediate transactional job is stored undispatched and validated", async () => {
     const jobId = await enqueue({
       to: "u@example.com",
@@ -194,9 +193,7 @@ describe("runSend", () => {
   });
 
   test("a skipped send names the reason on the row and the event, not just the fact", async () => {
-    // The half of this bug that made it invisible. The caller saw an outcome that was not a failure and
-    // the person saw an empty inbox, so neither end had anything to look at. "Suppressed" alone still
-    // does not tell an operator whether to fix a typo, apologize, or leave it alone.
+    // "Suppressed" alone does not tell an operator whether to fix a typo, apologize, or leave it alone.
     const jobId = await enqueue({
       to: "gone@example.com",
       template: "welcome",
@@ -222,13 +219,75 @@ describe("runSend", () => {
     expect(event).toEqual({ type: "suppressed", detail: "complaint" });
   });
 
+  describe("a job already addressed to a placeholder", () => {
+    /** A row enqueue would withhold, as a Worker without that check would have written it. */
+    async function placeholderJob(status: string): Promise<string> {
+      const jobId = await enqueue({
+        to: "ada@example.com",
+        template: "welcome",
+        payload: { name: "Sam", ctaUrl: "https://acme.test/go", ctaLabel: "Go" },
+      });
+      await env.DB.prepare("update pithy_email_jobs set to_address = ?, recipient_key = ?, status = ? where id = ?")
+        .bind("guest1@anonymous.placeholder.invalid", "guest1@anonymous.placeholder.invalid", status, jobId)
+        .run();
+      return jobId;
+    }
+
+    async function storedState(jobId: string) {
+      return await env.DB.prepare("select status, error from pithy_email_jobs where id = ?").bind(jobId).first();
+    }
+
+    test("is withheld at the send, with the row and the event saying why", async () => {
+      const jobId = await placeholderJob("pending");
+      const { sender, sent } = fakeSender(() => ({ messageId: "should-not-send" }));
+
+      const outcome = await runSend(sendDeps(sender), jobId);
+
+      expect(outcome).toEqual({ jobId, status: "suppressed", skipped: true });
+      expect(sent).toHaveLength(0);
+      expect(await storedState(jobId)).toEqual({ status: "suppressed", error: "recipient has no mailbox" });
+      const event = await env.DB.prepare("select type, detail from pithy_email_events where job_id = ?")
+        .bind(jobId)
+        .first();
+      expect(event).toEqual({ type: "suppressed", detail: "no_mailbox" });
+    });
+
+    test("is refused a retry, and the row is left as it was", async () => {
+      const jobId = await placeholderJob("failed");
+      const before = await storedState(jobId);
+      const started: unknown[] = [];
+
+      const retried = retryJob(
+        {
+          db: emailDatabase(env.DB),
+          suppressionDb: emailSuppressionDatabase(env.EMAIL_SUPPRESSIONS),
+          sender: {
+            async create(options) {
+              started.push(options);
+            },
+          },
+          now,
+        },
+        jobId,
+      );
+
+      await expect(retried).rejects.toMatchObject({
+        payload: {
+          code: "email/suppressed",
+          message: "That recipient has no mailbox, so this job cannot be retried.",
+        },
+      });
+      expect(started).toEqual([]);
+      expect(await storedState(jobId)).toEqual(before);
+    });
+  });
+
   /**
    * The suppression matrix, end to end through a real D1 row.
    *
-   * Bounce and complaint are facts about a mailbox and block everything. An unsubscribe is a statement
-   * about mail somebody chose to receive, so it blocks elective mail and nothing else — the list is
-   * keyed by address and holds no memory of which message was refused, and without this distinction a
-   * digest opt-out silently withheld the same person's sign-in link.
+   * Bounce and complaint are facts about a mailbox and block everything. An unsubscribe is a statement about mail
+   * somebody chose to receive, so it blocks elective mail and nothing else: a digest opt-out must not withhold the
+   * same person's sign-in link.
    */
   describe("the suppression reason decides what it blocks", () => {
     const magicLink = {
@@ -266,9 +325,8 @@ describe("runSend", () => {
   });
 
   test("an unsubscribed address still receives its magic link", async () => {
-    // The case this whole change exists for, and the one that was broken and silent. Passwordless is the
-    // kit's sign-in and there is no password to fall back on, so an unsubscribe — from a newsletter, a
-    // digest, anything — used to make the account permanently unreachable with nothing reported anywhere.
+    // Passwordless is the kit's sign-in and there is no password to fall back on, so an unsubscribe that blocked
+    // this would make the account unreachable.
     const suppressionDb = emailSuppressionDatabase(env.EMAIL_SUPPRESSIONS);
     await suppress(suppressionDb, { email: "ada@example.com", reason: "unsubscribe", detail: "weekly digest" }, now);
 
@@ -343,8 +401,7 @@ describe("runSend", () => {
     const row = await env.DB.prepare("select status, attempts, error from pithy_email_jobs where id = ?")
       .bind(jobId)
       .first<{ status: string; attempts: number; error: string }>();
-    // The row records the provider's own words, not just the code it already had. `error` held the bare
-    // code until #555, which is how five failed attempts came to say `E_UNKNOWN` and nothing else.
+    // The row records the provider's own words, not just the code.
     expect(row).toEqual({
       status: "failed",
       attempts: 2,
@@ -353,10 +410,8 @@ describe("runSend", () => {
   });
 
   test("a terminal send code is never thrown, so no step ever retries it", async () => {
-    // The half `send/retryPolicy.ts` leans on: a validation/sender/content code is terminal in
-    // `classifySendError`, and this branch is what keeps it away from the durable step at all. Both
-    // codes carry `email/send_failed`, so if this ever threw, the step would retry a rejected sender
-    // address until the budget ran out (pithy-sh/pithy#338).
+    // The half `send/retryPolicy.ts` leans on. Retryable and terminal codes both carry `email/send_failed`, so if
+    // this ever threw, the durable step would retry a rejected sender address until the budget ran out.
     const jobId = await enqueue({
       to: "u@example.com",
       template: "welcome",
@@ -417,13 +472,11 @@ describe("runSend", () => {
   });
 
   /**
-   * A delivered job holds no live credential — the property, on the kit's own mail, against real D1.
+   * A delivered job holds no live credential: the property, on the kit's own mail, against real D1.
    *
-   * `enqueueEmail` writes the caller's payload into the row verbatim and nothing ever deleted a job, so
-   * every link the kit has ever mailed stayed in plaintext for the life of the table. An adopter
-   * storing an invitation token as a digest then mailed the plaintext into this table, and the digest
-   * bought nothing. The fix has one hard constraint — a payload dropped before the last attempt is a
-   * message that cannot be resent — so these tests are as much about what is *kept* as what is dropped.
+   * `enqueueEmail` writes the caller's payload into the row verbatim, sign-in links and invitation tokens included.
+   * A payload dropped before the last attempt is a message that cannot be resent, so these tests are as much about
+   * what is *kept* as what is dropped.
    */
   describe("a delivered job's inputs are spent", () => {
     const TOKEN = "eyJhbGciOiJIUzI1NiJ9.super-secret-sign-in-token";
@@ -488,8 +541,8 @@ describe("runSend", () => {
     });
 
     test("a payload survives a retryable failure, because another attempt is coming", async () => {
-      // "Spent" means after the last attempt this job will ever make, not after the first. A payload
-      // dropped here is a message that cannot be resent — a worse failure than the one being fixed.
+      // "Spent" means after the last attempt this job will ever make, not after the first. A payload dropped here
+      // is a message that cannot be resent.
       const jobId = await enqueue({
         to: "ada@example.com",
         template: "magicLink",
@@ -577,9 +630,8 @@ describe("runSend", () => {
     });
 
     test("the elective template whose payload does authenticate somebody is redacted anyway", async () => {
-      // `testerNudge` is the template that proves consent and credential-bearing are different axes. It
-      // is elective — somebody may say stop chasing me — and its CTA is an opt-in URL that authenticates
-      // a tester. Keying redaction on the kind would have left exactly this one live.
+      // Consent and credential-bearing are different axes. `testerNudge` is elective, and its CTA is an opt-in URL
+      // that authenticates a tester, so redaction cannot be keyed on the kind.
       const optIn = "https://acme.test/testers/opt-in/tester-token-9f2";
       const jobId = await enqueue({
         to: "tester@example.com",
@@ -593,8 +645,7 @@ describe("runSend", () => {
     });
 
     test("a job that somehow lost its payload fails terminally instead of mailing an empty message", async () => {
-      // Unreachable today: only a `sent` job is redacted, and `sent` short-circuits before this. The
-      // guard is here because the invariant is worth more executable than commented — and because the
+      // Nothing else reaches this guard: only a `sent` job is redacted, and `sent` short-circuits before it. The
       // failure it prevents is a real person receiving a magic-link email with no link in it.
       const jobId = await enqueue({
         to: "ada@example.com",
@@ -640,10 +691,8 @@ describe("runSend", () => {
 /**
  * The recipient's language, from the enqueue that knew them to the send that does not.
  *
- * The two render sites are in different Workers at different times — `renderSubject` inside a request
- * handler, `renderEmail` inside a Workflow hours later — and until the tag was on the row the only
- * thing making them agree was that both defaulted to English. These are the tests that say they agree
- * because of the column.
+ * The two render sites are in different Workers at different times: `renderSubject` inside a request handler,
+ * `renderEmail` inside a Workflow that may run hours later. The row's `locale` column is what makes them agree.
  */
 describe("a job carries its language from the enqueue to the send", () => {
   test("the subject is stored in the recipient's language, and the body arrives in it too", async () => {
@@ -664,8 +713,7 @@ describe("a job carries its language from the enqueue to the send", () => {
 
     expect(sent[0]?.subject).toBe("Te damos la bienvenida a Acme");
     expect(sent[0]?.html).toContain("Hola Sam: te damos la bienvenida a Acme.");
-    // The shell declares the language it is written in. There was no `dir` in it at all before
-    // pithy-sh/pithy#441.
+    // The shell declares the language it is written in, and its direction.
     expect(sent[0]?.html).toContain('<html lang="es" dir="ltr"');
   });
 
@@ -684,15 +732,9 @@ describe("a job carries its language from the enqueue to the send", () => {
   });
 
   test("the delivered subject is the send's own render, not the one enqueue answered with", async () => {
-    // `runSend` sends a *fresh* render rather than `job.subject`, so the column was only ever the
-    // enqueue's guess. A catalog sentence retranslated between the queue and the send used to leave the
-    // send log describing a message nobody received; now the row is rewritten from what went out.
-    //
-    // **And this is the boundary on `EnqueueResult.subject` (pithy-sh/pithy#443).** That field is the
-    // enqueue-time render — what a caller queued, and what its audit row can say it queued. It is not a
-    // promise about the delivered sentence, and a scheduled send whose catalog moved underneath it is
-    // where the two part company. Prose said so; this says so in a way that fails when it stops being
-    // true.
+    // `runSend` sends a fresh render rather than `job.subject`, and rewrites the row from what went out, so the send
+    // log describes the message somebody received. `EnqueueResult.subject` stays the enqueue-time render: what a
+    // caller queued, not a promise about the delivered sentence.
     const enqueued = await enqueueResult({
       to: "w@example.com",
       template: "welcome",
@@ -709,7 +751,7 @@ describe("a job carries its language from the enqueue to the send", () => {
       .first<{ subject: string }>();
     expect(sent[0]?.subject).toBe("Bienvenido a Acme");
     expect(row?.subject).toBe(sent[0]?.subject);
-    // What the caller was handed at enqueue, unchanged by any of that — and no longer the row's.
+    // What the caller was handed at enqueue, which is not the row's subject any more.
     expect(enqueued.subject).toBe("Te damos la bienvenida a Acme");
     expect(enqueued.subject).not.toBe(row?.subject);
   });

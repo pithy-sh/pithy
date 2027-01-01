@@ -7622,6 +7622,100 @@
         ]
       }
     },
+    "/auth/{path}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "getAuthByPath",
+        "summary": "Everything else under the auth path, answered by Better Auth.",
+        "description": "Sign-in, sign-up, verification, OAuth callbacks, sign-out, `/token`, `/jwks` and the rest of Better Auth's endpoints. Which credential an endpoint takes, if any, is its own decision.",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "The rest of the path, passed through to the handler.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Better Auth's own answer. See its endpoint reference.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-pithy-verification": [
+          "public",
+          "session",
+          "bearer"
+        ]
+      },
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthByPath",
+        "summary": "Everything else under the auth path, answered by Better Auth.",
+        "description": "Sign-in, sign-up, verification, OAuth callbacks, sign-out, `/token`, `/jwks` and the rest of Better Auth's endpoints. Which credential an endpoint takes, if any, is its own decision.",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "description": "The rest of the path, passed through to the handler.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Better Auth's own answer. See its endpoint reference.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "session": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "x-pithy-verification": [
+          "public",
+          "session",
+          "bearer"
+        ]
+      }
+    },
     "/auth/attestation/challenge": {
       "post": {
         "tags": [
@@ -7640,7 +7734,7 @@
                   "properties": {
                     "challenge": {
                       "type": "string",
-                      "description": "The challenge: 32 random bytes, unpadded base64url. Good once, on one send route, until `expiresAt`. The platform's assertion is made over SHA-256 of these characters followed by that request's exact body."
+                      "description": "The challenge: 32 random bytes, unpadded base64url. Good once, on one gated route, until `expiresAt`. The platform's assertion is made over SHA-256 of these characters followed by that request's exact body."
                     },
                     "expiresAt": {
                       "type": "string",
@@ -8252,7 +8346,7 @@
         ],
         "operationId": "postAuthLinkSocial",
         "summary": "Connect another sign-in provider to the caller's account.",
-        "description": "Better Auth's endpoint, behind a kit gate: the caller must have signed in within the last fifteen minutes, or it is refused with `auth/session_not_fresh`.",
+        "description": "Better Auth's endpoint, behind a kit gate: the caller must have signed in within the last fifteen minutes, or it is refused with `auth/session_not_fresh`. A guest is never refused for that. Its call is answered as `/sign-in/social`, because a guest linking a provider is adding the provider's email to its account, or joining the account that has it.",
         "responses": {
           "200": {
             "description": "Better Auth's own answer. See its endpoint reference.",
@@ -8570,6 +8664,189 @@
         }
       }
     },
+    "/auth/guest/email/request": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthGuestEmailRequest",
+        "summary": "Mail a guest a code that proves the email it wants to add.",
+        "description": "For a signed-in guest; an account that has an email is refused with `auth/guest_required`. It answers the same whether or not the address has an account. Gated like the routes that send a sign-in email: by native app attestation in an environment with an attestation block, and by Turnstile when it is composed.",
+        "requestBody": {
+          "required": true,
+          "description": "The email a guest wants to add.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                    "privacy": "pii",
+                    "description": "The email to add. A code is mailed to it."
+                  }
+                },
+                "required": [
+                  "email"
+                ],
+                "description": "The email a guest wants to add."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A guest's request for a code, taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "requested": {
+                      "type": "boolean",
+                      "const": true,
+                      "description": "Always true. It never says whether the address has an account, or whether a mail was sent."
+                    }
+                  },
+                  "required": [
+                    "requested"
+                  ],
+                  "description": "A guest's request for a code, taken."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ]
+      }
+    },
+    "/auth/guest/email/confirm": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthGuestEmailConfirm",
+        "summary": "Trade a guest's mailed code for an account with that email.",
+        "description": "An email nobody has goes on the guest, which keeps its user id and is a guest no longer: `added`. An email that belongs to an account signs the device in to that account, runs the app's `mergeGuest` hook and deletes the guest: `joined`. Either way the answer carries a new session token, and the guest's old one stops working. A wrong or expired code is Better Auth's own `INVALID_OTP` or `OTP_EXPIRED`. When the merge fails the answer is `auth/guest_merge_failed`, the guest is kept, and its session still works.",
+        "requestBody": {
+          "required": true,
+          "description": "The email a guest is adding and the code that proves it.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                    "privacy": "pii",
+                    "description": "The email the code was mailed to."
+                  },
+                  "code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "The one-time code from the mail."
+                  }
+                },
+                "required": [
+                  "email",
+                  "code"
+                ],
+                "description": "The email a guest is adding and the code that proves it."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What adding an email to a guest did, and the session that follows.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "added",
+                        "joined"
+                      ],
+                      "description": "`added`: the guest keeps its user id and now has the email. `joined`: the email belonged to an account, the device is signed in to it, and the guest is deleted."
+                    },
+                    "token": {
+                      "type": "string",
+                      "description": "The new session token, replacing the guest's. The credential for `Authorization: Bearer`."
+                    },
+                    "user": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "The user id the device is signed in as."
+                        },
+                        "email": {
+                          "type": "string",
+                          "description": "The email the code proved."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "The display name, empty when there is none."
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "email",
+                        "name"
+                      ],
+                      "description": "The account the device is signed in to."
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "token",
+                    "user"
+                  ],
+                  "description": "What adding an email to a guest did, and the session that follows."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-pithy-verification": [
+          "bearer",
+          "session"
+        ]
+      }
+    },
     "/auth/sign-in/magic-link": {
       "post": {
         "tags": [
@@ -8659,7 +8936,36 @@
         ],
         "operationId": "postAuthSignInEmailOtp",
         "summary": "Trade a mailed one-time code for a session.",
-        "description": "Better Auth's endpoint. A wrong or expired code is refused with its own `INVALID_OTP` or `OTP_EXPIRED`.",
+        "description": "Better Auth's endpoint. A wrong or expired code is refused with its own `INVALID_OTP` or `OTP_EXPIRED`. Called with a guest's credential, it puts the email on the guest, or moves the device to the account that has it.",
+        "responses": {
+          "200": {
+            "description": "Better Auth's own answer. See its endpoint reference.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {}
+        ],
+        "x-pithy-verification": [
+          "public"
+        ]
+      }
+    },
+    "/auth/sign-in/anonymous": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthSignInAnonymous",
+        "summary": "Open a guest account, with no email, and sign this device in.",
+        "description": "Better Auth's endpoint. Takes an empty JSON object and answers the session token and the new user, whose email is a placeholder no mail is ever sent to. Gated like the routes that send a sign-in email: by native app attestation in an environment with an attestation block, and by Turnstile when it is composed. A caller already signed in as a guest is refused.",
         "responses": {
           "200": {
             "description": "Better Auth's own answer. See its endpoint reference.",
@@ -8857,6 +9163,10 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "isGuest": {
+                            "description": "Whether the account is a guest: opened with no email, so `email` is a placeholder nobody can be mailed at. Absent when the Worker predates the field.",
+                            "type": "boolean"
                           }
                         },
                         "required": [
@@ -9079,6 +9389,10 @@
                                 "type": "null"
                               }
                             ]
+                          },
+                          "isGuest": {
+                            "description": "Whether the account is a guest: opened with no email, so `email` is a placeholder nobody can be mailed at. Absent when the Worker predates the field.",
+                            "type": "boolean"
                           }
                         },
                         "required": [
@@ -9243,6 +9557,10 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "isGuest": {
+                          "description": "Whether the account is a guest: opened with no email, so `email` is a placeholder nobody can be mailed at. Absent when the Worker predates the field.",
+                          "type": "boolean"
                         }
                       },
                       "required": [
@@ -10987,100 +11305,6 @@
         ],
         "x-pithy-scopes": [
           "auth:users:export"
-        ]
-      }
-    },
-    "/auth/{path}": {
-      "get": {
-        "tags": [
-          "auth"
-        ],
-        "operationId": "getAuthByPath",
-        "summary": "Everything else under the auth path, answered by Better Auth.",
-        "description": "Sign-in, sign-up, verification, OAuth callbacks, sign-out, `/token`, `/jwks` and the rest of Better Auth's endpoints. Which credential an endpoint takes, if any, is its own decision.",
-        "parameters": [
-          {
-            "name": "path",
-            "in": "path",
-            "required": true,
-            "description": "The rest of the path, passed through to the handler.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Better Auth's own answer. See its endpoint reference.",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {},
-          {
-            "session": []
-          },
-          {
-            "bearer": []
-          }
-        ],
-        "x-pithy-verification": [
-          "public",
-          "session",
-          "bearer"
-        ]
-      },
-      "post": {
-        "tags": [
-          "auth"
-        ],
-        "operationId": "postAuthByPath",
-        "summary": "Everything else under the auth path, answered by Better Auth.",
-        "description": "Sign-in, sign-up, verification, OAuth callbacks, sign-out, `/token`, `/jwks` and the rest of Better Auth's endpoints. Which credential an endpoint takes, if any, is its own decision.",
-        "parameters": [
-          {
-            "name": "path",
-            "in": "path",
-            "required": true,
-            "description": "The rest of the path, passed through to the handler.",
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Better Auth's own answer. See its endpoint reference.",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "default": {
-            "$ref": "#/components/responses/Error"
-          }
-        },
-        "security": [
-          {},
-          {
-            "session": []
-          },
-          {
-            "bearer": []
-          }
-        ],
-        "x-pithy-verification": [
-          "public",
-          "session",
-          "bearer"
         ]
       }
     },
