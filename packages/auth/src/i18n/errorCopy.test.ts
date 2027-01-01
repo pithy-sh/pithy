@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, expect, test } from "vitest";
+import type { AuthDatabase } from "../data/tables";
+import { guestFlow } from "../guest/flow";
 import { kitPlugins } from "../instance/plugins";
 import { authErrorTranslations, composedErrorCodes, ENGLISH_ON_PURPOSE } from "./errorCopy";
 import { AUTH_ERRORS_ES } from "./errorCopy.es";
@@ -11,6 +13,8 @@ const DEPS = {
   verificationExpiresIn: 300,
   otpLength: 6,
   disableSignUp: false,
+  flow: guestFlow(undefined as unknown as AuthDatabase, undefined),
+  methods: { magicLink: true, emailOtp: true, guest: true },
   sendEmail: async () => ({ delivery: "queued" as const }),
   emit: async () => undefined,
 };

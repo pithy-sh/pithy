@@ -4,19 +4,13 @@
 // LOCALE es — an unreviewed first pass. Not American English by design.
 
 /**
- * What this kit says in Spanish that `@better-auth/i18n` does not (#452).
+ * What this kit says in Spanish that `@better-auth/i18n` does not.
  *
- * **Only the gaps, and only the ones a reader meets.** The plugin ships 22 languages of its own, and
- * they are maintained upstream — copying them here would fork every one of them on the day it landed.
- * This layers over its `es`, which covers 34 of the 52 codes the kit's composed plugin set can raise.
+ * **Only the gaps, and only the ones a reader meets.** The plugin's own `es` is maintained upstream, and copying it
+ * here would fork it. This layers over it.
  *
- * The three that matter most were among the missing: `INVALID_OTP`, `OTP_EXPIRED` and
- * `TOO_MANY_ATTEMPTS` are the whole of `emailOTP`'s vocabulary, which is to say the whole of what a
- * person meets when a passwordless sign-in goes wrong. A reader who mistyped a code was reading English
- * on an otherwise Spanish screen.
- *
- * The rest of the gap is misconfiguration an adopter causes rather than anything a reader can act on,
- * and it stays English deliberately — see `ENGLISH_ON_PURPOSE` in `./errorCopy`.
+ * The rest of the gap is misconfiguration an adopter causes rather than anything a reader can act on, and it stays
+ * English deliberately. See `ENGLISH_ON_PURPOSE` in `./errorCopy`.
  */
 export const AUTH_ERRORS_ES = {
   /** A one-time code that is not the one. The commonest refusal there is. */
@@ -32,4 +26,6 @@ export const AUTH_ERRORS_ES = {
    * another site — so it says what to do rather than naming the mechanism.
    */
   CROSS_SITE_NAVIGATION_LOGIN_BLOCKED: "Por seguridad, abre el enlace directamente en tu navegador.",
+  /** A guest who asked for a guest account again. */
+  ANONYMOUS_USERS_CANNOT_SIGN_IN_AGAIN_ANONYMOUSLY: "Ya tienes una cuenta de invitado.",
 } as const satisfies Record<string, string>;

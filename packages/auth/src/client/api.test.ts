@@ -12,10 +12,14 @@ import {
   type AuthFetch,
   type AuthRequestInit,
   callAuth,
+  confirmGuestEmail,
+  gatedPost,
   getSession,
   isGateRefusal,
+  requestGuestEmail,
   sendMagicLink,
   sendOtp,
+  signInAsGuest,
   signInWithOtp,
   signOut,
   startSocialSignIn,
@@ -167,7 +171,7 @@ describe("the cookie mode never leaves this origin", () => {
   });
 });
 
-describe("the six calls a scaffolded screen makes", () => {
+describe("the calls a scaffolded screen makes", () => {
   test("the session route is a plain GET, and `null` is an answer rather than a failure", async () => {
     const { fetch: send, calls } = recorder({ "/auth/get-session": () => null });
     const result = await getSession({ fetch: send });
@@ -312,7 +316,7 @@ describe("the one home for a reader's language", () => {
     expect(calls[0]?.init?.headers?.["content-type"]).toBe("application/json");
   });
 
-  test("the humanity check never rides on it — this is not one of the two gated routes", async () => {
+  test("the humanity check never rides on it — this is not a gated route", async () => {
     const { fetch: send, calls } = recorder();
     await updateUser({ locale: "fr" }, { fetch: send, gate: everywhere });
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ locale: "fr" });
@@ -568,5 +572,192 @@ describe("a gate's refusal reaches the caller by its code", () => {
     for (const code of ["core/rate_limited", "INVALID_OTP", "client/unreachable", "auth/attestationx", "turnstile"]) {
       expect(isGateRefusal({ code, message: "m", action: null })).toBe(false);
     }
+  });
+});
+
+describe("a guest account", () => {
+  const USER = { id: "g1", email: "x1@anonymous.placeholder.invalid", name: "Anonymous", isAnonymous: true };
+  const MEMBER = { id: "g1", email: "ada@example.com", name: "Ada" };
+  const REFUSAL = { code: "auth/guest_required", message: "Only a guest can add an email.", action: null };
+
+  const gate = (body: Record<string, unknown>) => ({
+    body: { ...body, "cf-turnstile-response": "tok" },
+    headers: { "x-turnstile": "tok" },
+  });
+
+  /** An attestation that records each body it attested over and each refusal it was told of. */
+  function attesting(): AuthAttestation & { bodies: string[]; refusals: string[] } {
+    const bodies: string[] = [];
+    const refusals: string[] = [];
+    return {
+      bodies,
+      refusals,
+      async attest(body) {
+        bodies.push(body);
+        return { ok: true, value: { "x-pithy-attestation": "attested" } };
+      },
+      refused(failure) {
+        refusals.push(failure.code);
+      },
+    };
+  }
+
+  test("opens with an empty JSON body, attested over those exact bytes", async () => {
+    const { fetch: send, calls } = recorder({ "/auth/sign-in/anonymous": () => ({ token: "t1", user: USER }) });
+    const attestation = attesting();
+    expect(await signInAsGuest({ fetch: send, gate, attestation })).toEqual({
+      ok: true,
+      value: { token: "t1", user: USER },
+    });
+    expect(calls[0]?.init).toMatchObject({
+      method: "POST",
+      body: "{}",
+      headers: { "content-type": "application/json", "x-pithy-attestation": "attested" },
+    });
+    expect(calls[0]?.init?.headers?.["x-turnstile"]).toBeUndefined();
+    expect(attestation.bodies).toEqual(["{}"]);
+  });
+
+  test("opens through the humanity check where nothing attests", async () => {
+    const { fetch: send, calls } = recorder({ "/auth/sign-in/anonymous": () => ({ token: "t1", user: USER }) });
+    await signInAsGuest({ fetch: send, gate });
+    expect(calls[0]?.init?.body).toBe('{"cf-turnstile-response":"tok"}');
+    expect(calls[0]?.init?.headers?.["x-turnstile"]).toBe("tok");
+  });
+
+  test("a refused attestation is the answer, and is reported to the attestation", async () => {
+    const attestation = attesting();
+    const body = { error: { code: "auth/attestation_failed", message: "No.", action: null } };
+    const result = await signInAsGuest({ fetch: answering(403, body), attestation });
+    expect(result).toEqual({ ok: false, failure: body.error });
+    expect(attestation.refusals).toEqual(["auth/attestation_failed"]);
+  });
+
+  test("an attestation that could not be made sends nothing", async () => {
+    const { fetch: send, calls } = recorder();
+    const failure: AuthFailure = { code: "client/attestation_unavailable", message: "No.", action: null };
+    const attestation: AuthAttestation = { attest: async () => ({ ok: false, failure }) };
+    expect(await signInAsGuest({ fetch: send, attestation })).toEqual({ ok: false, failure });
+    expect(calls).toEqual([]);
+  });
+
+  test("a caller who is already a guest is refused with Better Auth's code", async () => {
+    const code = "ANONYMOUS_USERS_CANNOT_SIGN_IN_AGAIN_ANONYMOUSLY";
+    const result = await signInAsGuest({ fetch: answering(400, { code, message: "Already a guest." }) });
+    expect(result).toEqual({ ok: false, failure: { code, message: "Already a guest.", action: null } });
+  });
+
+  test("an answer with no usable token or user is unreadable, never a sign-in", async () => {
+    for (const body of [{}, { token: "", user: USER }, { user: USER }, { token: "t1" }, { token: "t1", user: {} }]) {
+      expect(await signInAsGuest({ fetch: answering(200, body) }), JSON.stringify(body)).toEqual({
+        ok: false,
+        failure: AUTH_UNREADABLE,
+      });
+    }
+  });
+
+  test("the session route says who is a guest", async () => {
+    const result = await getSession({ fetch: answering(200, { user: USER }) });
+    expect(result.ok && result.value?.user.isAnonymous).toBe(true);
+  });
+
+  test("asking for a code posts the address, attested over the exact body", async () => {
+    const { fetch: send, calls } = recorder({ "/auth/guest/email/request": () => ({ requested: true }) });
+    const attestation = attesting();
+    const result = await requestGuestEmail({ email: "ada@example.com" }, { fetch: send, gate, attestation });
+    expect(result).toEqual({ ok: true, value: { requested: true } });
+    expect(calls[0]?.init?.body).toBe('{"email":"ada@example.com"}');
+    expect(calls[0]?.init?.headers?.["x-pithy-attestation"]).toBe("attested");
+    expect(attestation.bodies).toEqual([calls[0]?.init?.body]);
+  });
+
+  test("asking for a code passes the humanity check where nothing attests", async () => {
+    const { fetch: send, calls } = recorder({ "/auth/guest/email/request": () => ({ requested: true }) });
+    await requestGuestEmail({ email: "ada@example.com" }, { fetch: send, gate });
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      email: "ada@example.com",
+      "cf-turnstile-response": "tok",
+    });
+  });
+
+  test("asking for a code is refused by code, and an answer that is not a request taken is unreadable", async () => {
+    const input = { email: "ada@example.com" };
+    expect(await requestGuestEmail(input, { fetch: answering(403, { error: REFUSAL }) })).toEqual({
+      ok: false,
+      failure: REFUSAL,
+    });
+    for (const body of [{}, { requested: false }]) {
+      expect(await requestGuestEmail(input, { fetch: answering(200, body) })).toEqual({
+        ok: false,
+        failure: AUTH_UNREADABLE,
+      });
+    }
+  });
+
+  test.each(["added", "joined"] as const)("confirming answers `%s` with the token to adopt", async (outcome) => {
+    const answer = { outcome, token: "t2", user: MEMBER };
+    const { fetch: send, calls } = recorder({ "/auth/guest/email/confirm": () => answer });
+    const result = await confirmGuestEmail({ email: "ada@example.com", code: "123456" }, { fetch: send });
+    expect(result).toEqual({ ok: true, value: answer });
+    expect(calls[0]?.init?.method).toBe("POST");
+    expect(calls[0]?.init?.headers?.["content-type"]).toBe("application/json");
+    expect(calls[0]?.init?.body).toBe('{"email":"ada@example.com","code":"123456"}');
+  });
+
+  test("confirming is never gated and never attested", async () => {
+    const answer = { outcome: "added", token: "t2", user: MEMBER };
+    const { fetch: send, calls } = recorder({ "/auth/guest/email/confirm": () => answer });
+    const attestation = attesting();
+    await confirmGuestEmail({ email: "ada@example.com", code: "123456" }, { fetch: send, gate, attestation });
+    expect(calls[0]?.init?.headers).toEqual({ "content-type": "application/json" });
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ email: "ada@example.com", code: "123456" });
+    expect(attestation.bodies).toEqual([]);
+  });
+
+  test("a confirmation the Worker refused is a failure with its code", async () => {
+    const input = { email: "ada@example.com", code: "123456" };
+    for (const [status, code] of [
+      [403, "auth/guest_required"],
+      [500, "auth/guest_merge_failed"],
+    ] as const) {
+      const error = { code, message: "No.", action: "Ask for a new code." };
+      expect(await confirmGuestEmail(input, { fetch: answering(status, { error }) })).toEqual({
+        ok: false,
+        failure: error,
+      });
+    }
+  });
+
+  test("a confirmation with no usable token, user or outcome is unreadable", async () => {
+    for (const body of [
+      { outcome: "added", token: "", user: MEMBER },
+      { outcome: "added", token: "t2" },
+      { outcome: "other", token: "t2", user: MEMBER },
+      { token: "t2", user: MEMBER },
+    ]) {
+      const result = await confirmGuestEmail({ email: "a@b.c", code: "1" }, { fetch: answering(200, body) });
+      expect(result, JSON.stringify(body)).toEqual({ ok: false, failure: AUTH_UNREADABLE });
+    }
+  });
+
+  test("any other gated route takes the same attestation, and the guard its caller passes", async () => {
+    const attestation = attesting();
+    const { fetch: send, calls } = recorder({ "/auth/phone-number/send-otp": () => ({ sent: 1 }) });
+    const isSent = (value: unknown): value is { sent: number } =>
+      typeof value === "object" && value !== null && "sent" in value;
+    const body = { phoneNumber: "+15550100" };
+    const result = await gatedPost("/phone-number/send-otp", body, { fetch: send, attestation }, isSent);
+    expect(result).toEqual({ ok: true, value: { sent: 1 } });
+    expect(attestation.bodies).toEqual([calls[0]?.init?.body]);
+    const refused = await gatedPost("/phone-number/send-otp", body, { fetch: answering(200, {}), attestation }, isSent);
+    expect(refused).toEqual({ ok: false, failure: AUTH_UNREADABLE });
+    expect(await gatedPost("/phone-number/send-otp", body, { fetch: answering(200, {}) })).toEqual({
+      ok: true,
+      value: {},
+    });
+    expect(await gatedPost("/phone-number/send-otp", body, { fetch: answering(200, []) })).toEqual({
+      ok: false,
+      failure: AUTH_UNREADABLE,
+    });
   });
 });

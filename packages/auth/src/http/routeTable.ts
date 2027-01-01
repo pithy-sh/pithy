@@ -7,6 +7,12 @@ import { adminRouteTable, type DeclaredRoute, declareRoutes } from "@pithy-sh/co
 import { DEV_LOGIN_ROUTE } from "@pithy-sh/core/src/seed/devLogin";
 import { attestationIsConfigured } from "../attestation/config";
 import type { AuthConfig } from "../capability";
+import {
+  GUEST_EMAIL_CONFIRM_PATH,
+  GUEST_EMAIL_REQUEST_PATH,
+  GUEST_SIGN_IN_PATH,
+  guestEmailComposed,
+} from "../guest/paths";
 import { handleSettings } from "../handle/config";
 import type { SignInMethods } from "../instance/signInMethods";
 import { authAdminRoutes } from "./guards";
@@ -20,8 +26,8 @@ export function devLoginMounts(env: AmbientEnv): boolean {
   return compositionEnvironment(env) === "dev" && !isContinuousIntegration(env);
 }
 
-/** Better Auth's email sign-in endpoints for the methods composed. A method left out has none. */
-function emailSignInTable(methods: SignInMethods): (readonly ["GET" | "POST", string])[] {
+/** Better Auth's sign-in endpoints for the methods composed, and the guest's own two. A method left out has none. */
+function signInTable(methods: SignInMethods): (readonly ["GET" | "POST", string])[] {
   return [
     ...(methods.magicLink
       ? ([
@@ -35,13 +41,14 @@ function emailSignInTable(methods: SignInMethods): (readonly ["GET" | "POST", st
           ["POST", "/sign-in/email-otp"],
         ] as const)
       : []),
+    ...(methods.guest ? ([["POST", GUEST_SIGN_IN_PATH]] as const) : []),
   ];
 }
 
 /**
  * Every route the auth capability mounts, in the order it mounts them: the dev sign-in when it mounts, the
  * attestation routes once any environment has an attestation block, the session and account routes, the handle
- * routes under `handles`, the email sign-in endpoints `methods` leaves on, the management surface, and Better Auth's catch-all last.
+ * routes under `handles`, the guest's email routes, the sign-in endpoints `methods` leaves on, the management surface, and Better Auth's catch-all last.
  */
 export function authRouteTable(config: AuthConfig, devLogin: boolean): DeclaredRoute[] {
   const base = config.basePath;
@@ -70,7 +77,13 @@ export function authRouteTable(config: AuthConfig, devLogin: boolean): DeclaredR
             ["PUT", HANDLE_PATHS.own],
             ["POST", HANDLE_PATHS.lookup],
           ] as const)),
-      ...emailSignInTable(config.methods),
+      ...(guestEmailComposed(config.methods)
+        ? ([
+            ["POST", GUEST_EMAIL_REQUEST_PATH],
+            ["POST", GUEST_EMAIL_CONFIRM_PATH],
+          ] as const)
+        : []),
+      ...signInTable(config.methods),
     ]),
     ...adminRouteTable(authAdminRoutes(base)),
     { method: "ALL", path: `${base}/*` },

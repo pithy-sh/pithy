@@ -1,9 +1,11 @@
-import type { AuthSession, AuthUser } from "@pithy-sh/auth/src/client/api";
+import type { AuthGate, AuthSession, AuthUser, GuestEmailConfirmed } from "@pithy-sh/auth/src/client/api";
 import {
   AUTH_UNREACHABLE,
   AUTH_UNREADABLE,
   callAuth,
+  confirmGuestEmail as confirmEmail,
   signOut as endSession,
+  signInAsGuest as openGuest,
   getSession as readSession,
 } from "@pithy-sh/auth/src/client/api";
 import { createHandoffVerifier, exchangeHandoff, handoffCallbackURL } from "@pithy-sh/auth/src/client/handoff";
@@ -14,6 +16,7 @@ import { useRead } from "@pithy-sh/ui-core/src/read";
 import { matchPath, type ScreenRole, screenPath } from "@pithy-sh/ui-core/src/routes";
 import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto";
 import { Linking } from "react-native";
+import { attestation } from "./attestation";
 import { authConfig, origin, universalLinkOrigin } from "./pithy-config";
 import { appLink, onDevice, openExternal, parseQuery, queryString } from "./platform";
 import { routeTable, useGo } from "./router";
@@ -96,6 +99,71 @@ export async function signInWithIdToken(
 }
 
 /**
+ * The code {@link signInAsGuest} answers when the secure store could not be read, such as while the phone is still
+ * locked. An earlier launch's credential may be in there, so nothing was opened. Call again once the app is in front.
+ */
+export const STORE_UNREADABLE = "client/store_unreadable";
+
+/** Read the secure store again when nothing is held, in case it could not be read when the app launched. */
+async function restoreStored(): Promise<"held" | "empty" | "unreadable"> {
+  const bearer = await transport.session();
+  if (bearer === null) return "empty";
+  return bearer.signedIn() ? "held" : bearer.load();
+}
+
+async function guest(gate: AuthGate | undefined): Promise<SignInOutcome> {
+  if ((await restoreStored()) === "unreadable") return { ok: false, code: STORE_UNREADABLE };
+  // On a phone this read drops a credential the Worker says has ended, and no other answer does. On the web it is
+  // the only way to know whether the page's cookie is a session.
+  const bearer = await transport.session();
+  if (bearer === null || bearer.signedIn()) {
+    const read = await readSession(transport.auth);
+    if (bearer?.signedIn() || (read.ok && read.value !== null)) return { ok: true };
+    if (!read.ok) return { ok: false, code: read.failure.code };
+  }
+  const opened = await openGuest({
+    ...transport.auth,
+    ...(gate ? { gate } : {}),
+    ...(attestation ? { attestation } : {}),
+  });
+  // Somebody signed in while the guest was being opened. Theirs is the account to keep.
+  if (bearer?.signedIn()) return { ok: true };
+  if (!opened.ok) return { ok: false, code: opened.failure.code };
+  return (await adoptSignIn(opened.value)) ? { ok: true } : { ok: false, code: AUTH_UNREADABLE.code };
+}
+
+let openingGuest: Promise<SignInOutcome> | null = null;
+
+/**
+ * Make sure somebody is signed in, opening a guest account when nobody is. Call it on launch, where
+ * `methods.guest` is on. A session this device already holds is kept, and calls made together share one answer.
+ *
+ * A phone attests, as `./attestation` is configured. Pass `gate`, a solved Turnstile check, for the web build and
+ * for a phone that does not attest. A guest's email is a placeholder: check `user.isAnonymous` before showing it.
+ */
+export function signInAsGuest(options: { gate?: AuthGate } = {}): Promise<SignInOutcome> {
+  openingGuest ??= guest(options.gate).finally(() => {
+    openingGuest = null;
+  });
+  return openingGuest;
+}
+
+/** How confirming a guest's email ended: what it came to, or the code the Worker refused it with. */
+export type GuestEmailOutcome = { ok: true; outcome: GuestEmailConfirmed["outcome"] } | { ok: false; code: string };
+
+/**
+ * Prove a guest's email with the code `requestGuestEmail` in `@pithy-sh/auth/src/client/api` had mailed, and hold
+ * the session it answers with. `added` kept this account; `joined` signed in to the one that already had the email.
+ */
+export async function confirmGuestEmail(input: { email: string; code: string }): Promise<GuestEmailOutcome> {
+  const result = await confirmEmail(input, transport.auth);
+  if (!result.ok) return { ok: false, code: result.failure.code };
+  return (await adoptSignIn(result.value))
+    ? { ok: true, outcome: result.value.outcome }
+    : { ok: false, code: AUTH_UNREADABLE.code };
+}
+
+/**
  * Where the verifier of a redirect sign-in waits while the system browser has it. The secure store rather than
  * memory, because a magic link is opened from the mail app, and the app may be gone by the time it returns.
  */
@@ -144,6 +212,8 @@ async function trade(code: string): Promise<SignInOutcome> {
     verifier = null;
   }
   if (verifier === null || verifier === "") return { ok: false, code: NO_HANDOFF };
+  // The trade carries whatever credential is held, which is how the Worker knows a guest is the one signing in.
+  await restoreStored();
   const traded = await exchangeHandoff({ code, verifier }, transport.auth);
   // A refused code may be a stray link's, so the verifier waits on for the code its own sign-in returns with.
   if (!traded.ok) return { ok: false, code: traded.failure.code };

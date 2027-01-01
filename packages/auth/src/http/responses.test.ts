@@ -370,6 +370,15 @@ describe("a response from a Worker that predates a field", () => {
  * Where the user stands, on both reads that return them — the organization view's shape, from
  * `accountStanding`, so a pane can offer suspend or reinstate without sending a write to find out.
  */
+describe("AdminUserView.isGuest", () => {
+  test("is always projected, and a Worker that predates it still parses", () => {
+    expect(userView({ ...USER, isGuest: true }, NOW).isGuest).toBe(true);
+    expect(userView(USER, NOW).isGuest).toBe(false);
+    const { isGuest: _, ...older } = userView(USER, NOW);
+    expect(AdminUserView.parse(older)).toEqual(older);
+  });
+});
+
 describe("AdminUserView's standing", () => {
   const HOUR = 60 * 60 * 1000;
   const later = new Date(NOW.getTime() + HOUR);

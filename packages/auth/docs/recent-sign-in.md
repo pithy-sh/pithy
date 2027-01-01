@@ -79,7 +79,7 @@ An on-device biometric prompt may come before step 2, to decide whether to offer
 
 ## The provider-change gate
 
-Connecting and disconnecting a sign-in provider (`POST /auth/link-social`, `POST /auth/unlink-account`) holds its own gate on the same check, with a fixed fifteen-minute window. It refuses with `auth/session_not_fresh` and records the provider-change audit event, not these. A client meets that code only on those two routes and handles it the same way: sign in again, then retry.
+Connecting and disconnecting a sign-in provider (`POST /auth/link-social`, `POST /auth/unlink-account`) holds its own gate on the same check, with a fixed fifteen-minute window. It refuses with `auth/session_not_fresh` and records the provider-change audit event, not these. A client meets that code only on those two routes and handles it the same way: sign in again, then retry. A [guest](guest-accounts.md) calling `/auth/link-social` is exempt: it is answered as a sign-in, which is how it adds an email.
 
 For a check outside a route, import the same test the gates use:
 

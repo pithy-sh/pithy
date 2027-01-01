@@ -28,11 +28,13 @@ export default function Home() {
   const t = useTranslator(EN);
   const { session: current } = useSession();
   const signOut = useSignOut();
+  // A guest's address is a placeholder, so it is not shown.
+  const email = current?.user.isAnonymous ? undefined : current?.user.email;
 
   return (
     <main className="screen">
       <h1>{t.t("app/home.title")}</h1>
-      <p className="muted">{t.t("app/home.signed_in_as", { email: current?.user.email ?? t.t("app/home.someone") })}</p>
+      <p className="muted">{t.t("app/home.signed_in_as", { email: email ?? t.t("app/home.someone") })}</p>
       <div className="stack">
         {signOut.failure ? <p role="alert">{t.t("app/home.sign_out_failed")}</p> : null}
         <button type="button" className="secondary" disabled={signOut.pending} onClick={() => void signOut.run()}>

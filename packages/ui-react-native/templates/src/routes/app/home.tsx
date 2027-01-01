@@ -26,6 +26,8 @@ export default function Home(): ReactNode {
   const theme = useTheme();
   const { session: current } = useSession();
   const signOut = useSignOut();
+  // A guest's address is a placeholder, so it is not shown.
+  const email = current?.user.isAnonymous ? undefined : current?.user.email;
 
   return (
     <View
@@ -35,7 +37,7 @@ export default function Home(): ReactNode {
         {t.t("app/home.title")}
       </Text>
       <Text style={[theme.type.body, { color: theme.colors.muted }]}>
-        {t.t("app/home.signed_in_as", { email: current?.user.email ?? t.t("app/home.someone") })}
+        {t.t("app/home.signed_in_as", { email: email ?? t.t("app/home.someone") })}
       </Text>
       {signOut.failure ? (
         <Text role="alert" style={[theme.type.body, { color: theme.colors.text }]}>

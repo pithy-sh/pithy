@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { normalizeAddress } from "@pithy-sh/core/src/address/address";
+import { isPlaceholderAddress, normalizeAddress } from "@pithy-sh/core/src/address/address";
 import type { ConsentReader, ConsentSubject } from "@pithy-sh/core/src/consent/reader";
 import type { MeterCharge, MeterSubject } from "@pithy-sh/core/src/entitlement/meter";
 import { isLocale } from "@pithy-sh/core/src/i18n/locale";
@@ -15,7 +15,7 @@ import { getTemplate, renderSubject, templateKind } from "../templates/engine";
 import { type EmailMessageLayers, emailTranslator, kitEmailLayers } from "../templates/messages";
 import type { EmailTheme } from "../templates/theme";
 import { mintBatchId } from "./batchIdentity";
-import { recordEvent } from "./events";
+import { NO_MAILBOX_DETAIL, NO_MAILBOX_ERROR, recordEvent } from "./events";
 import { resolveTimezoneSendAt } from "./sendAt";
 import { blockingSuppression } from "./suppression";
 
@@ -219,9 +219,11 @@ export interface EnqueueResult {
   /**
    * What the row was born as — and, for the caller, whether anything is coming for it.
    *
-   * `pending` and `scheduled` both mean a send is on its way. `suppressed` means the address is
-   * blocked. **`undispatched` means this composition binds no send Workflow**, so nothing was started
-   * and nothing is coming while it stays that way: a caller that renders "check
+   * `pending` and `scheduled` both mean a send is on its way. `suppressed` means the message is
+   * withheld: the address is blocked, consent is missing, or the address is a placeholder with no mailbox,
+   * which sets neither {@link suppressionReason} nor {@link consentWithheld}. **`undispatched` means this
+   * composition binds no send Workflow**, so nothing was started and nothing is coming while it stays
+   * that way: a caller that renders "check
    * your inbox" off it is reporting a delivery that cannot happen. It is the one status here that
    * describes the *deployment* rather than the message — and the scheduler drains those rows once a
    * host exists, so it is not the end of the job.
@@ -331,6 +333,8 @@ export async function enqueueEmail(deps: EnqueueDeps, input: EnqueueInput): Prom
   const subject = renderSubject(input.template, input.payload, deps.theme, translator);
   const { mode, sendAt, status: scheduled } = resolveSchedule(input, deps.now);
 
+  // Decided from the address alone, so it holds where no suppression database is bound.
+  const noMailbox = isPlaceholderAddress(input.to);
   /**
    * Whether the suppression list withholds *this* message from *this* address.
    *
@@ -338,9 +342,10 @@ export async function enqueueEmail(deps: EnqueueDeps, input: EnqueueInput): Prom
    * agreeing is what makes a hard bounce withhold an invitation while an unsubscribe does not. A caller
    * cannot influence this and is not asked to: it is the template's own declaration.
    */
-  const suppressed: SuppressionReason | null = deps.suppressionDb
-    ? await blockingSuppression(deps.suppressionDb, input.to, deps.now, templateKind(input.template))
-    : null;
+  const suppressed: SuppressionReason | null =
+    deps.suppressionDb && !noMailbox
+      ? await blockingSuppression(deps.suppressionDb, input.to, deps.now, templateKind(input.template))
+      : null;
   /**
    * What consent allows, when it is composed: a marketing message to a subject not consenting to it is
    * withheld like a suppressed one, and tracking runs only for a subject consenting to it. Transactional mail is
@@ -348,8 +353,8 @@ export async function enqueueEmail(deps: EnqueueDeps, input: EnqueueInput): Prom
    */
   const marketing = template.category === "marketing";
   const gate = await consentGate(deps.consent, input.consentSubject, marketing);
-  const withheld = suppressed === null ? gate.withheld : null;
-  const blocked = suppressed !== null || withheld !== null;
+  const withheld = suppressed === null && !noMailbox ? gate.withheld : null;
+  const blocked = noMailbox || suppressed !== null || withheld !== null;
   // The match key, on the same normalization the suppression list is written and read under. The row
   // keeps the address as the caller typed it in `toAddress` — an operator diagnosing a send needs the
   // string that was actually addressed — and carries this beside it as `recipientKey`, which is what
@@ -449,13 +454,15 @@ export async function enqueueEmail(deps: EnqueueDeps, input: EnqueueInput): Prom
     // The same sentence `runSend` writes when it skips one, so the send log reads the same whichever
     // pass caught it — and, for the undispatchable row, the one sentence that says why it stopped
     // here. The status is the state; this column is what an operator reads next to it.
-    error: suppressed
-      ? `recipient suppressed: ${suppressed}`
-      : withheld
-        ? `no consent: ${withheld}`
-        : undispatchable
-          ? "no EMAIL_SENDER binding: this composition can start no send Workflow"
-          : null,
+    error: noMailbox
+      ? NO_MAILBOX_ERROR
+      : suppressed
+        ? `recipient suppressed: ${suppressed}`
+        : withheld
+          ? `no consent: ${withheld}`
+          : undispatchable
+            ? "no EMAIL_SENDER binding: this composition can start no send Workflow"
+            : null,
     bounceCode: null,
     bounceType: null,
     replyTo: input.replyTo ?? null,
@@ -471,6 +478,10 @@ export async function enqueueEmail(deps: EnqueueDeps, input: EnqueueInput): Prom
   // A withheld message is on the record as an event, not merely as a status — the send log's history is
   // what an operator reads to find out that an advisory reached nobody, and a row with no event in it
   // looks exactly like a job still waiting its turn.
+  if (noMailbox) {
+    await recordEvent(deps.db, { jobId: job.id, recipient, type: "suppressed", detail: NO_MAILBOX_DETAIL }, deps.now);
+    return { jobId: job.id, status, subject };
+  }
   if (suppressed) {
     await recordEvent(deps.db, { jobId: job.id, recipient, type: "suppressed", detail: suppressed }, deps.now);
     return { jobId: job.id, status, subject, suppressionReason: suppressed };

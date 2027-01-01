@@ -55,6 +55,9 @@ export const esErrors: MessageCatalog = {
   "auth/attestation_missing": "Falta la verificación de la app.",
   "auth/attestation_failed": "No se ha podido verificar la app. Inténtalo de nuevo.",
   "auth/attestation_config": "La verificación de la app no está disponible ahora.",
+  "auth/guest_required": "Esta cuenta ya tiene un correo.",
+  "auth/guest_merge_failed":
+    "No hemos podido pasar tus datos a esa cuenta. No se ha perdido nada. Pide un código nuevo e inténtalo otra vez.",
   "auth/handle_length": "Ese nombre tiene una longitud no permitida.",
   "auth/handle_charset": "Usa solo letras, números, guiones y guiones bajos, y empieza por una letra o un número.",
   "auth/handle_taken": "Ese nombre ya está en uso.",

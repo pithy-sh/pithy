@@ -7,11 +7,12 @@ import { createMemoryAdapter, RouterProvider } from "../templates/src/router";
 
 const session = vi.hoisted(() => ({
   signOut: { run: vi.fn(async () => undefined), pending: false, failure: null as Error | null },
+  user: { id: "u1", email: "ada@example.com" } as { id: string; email: string; isAnonymous?: boolean },
 }));
 
 vi.mock("../templates/src/session", () => ({
   useSession: () => ({
-    session: { user: { id: "u1", email: "ada@example.com" } },
+    session: { user: session.user },
     loading: false,
     refresh: () => undefined,
   }),
@@ -22,6 +23,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   session.signOut = { run: vi.fn(async () => undefined), pending: false, failure: null };
+  session.user = { id: "u1", email: "ada@example.com" };
 });
 
 describe("the signed-in home screen", () => {
@@ -38,6 +40,17 @@ describe("the signed-in home screen", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     fireEvent.click(screen.getByRole("button"));
     expect(session.signOut.run).toHaveBeenCalled();
+  });
+
+  test("does not show a guest the placeholder address", async () => {
+    session.user = { id: "g1", email: "x1@anonymous.placeholder.invalid", isAnonymous: true };
+    const home = await import("../templates/src/routes/app/home");
+    render(
+      <RouterProvider adapter={createMemoryAdapter("/")}>
+        <home.default />
+      </RouterProvider>,
+    );
+    expect(screen.getByText("Signed in as someone.")).toBeTruthy();
   });
 
   test("a sign-out that did not finish says the person is still signed in, and offers it again", async () => {

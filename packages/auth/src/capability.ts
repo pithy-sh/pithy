@@ -22,10 +22,12 @@ import {
 import type { Context } from "hono";
 import { z } from "zod";
 import { AttestationConfig, attestationFor, testAssertionAllowedIn } from "./attestation/config";
+import { assertAttestationRoutes } from "./attestation/routes";
 import { type AttestationVerifiers, PLATFORM_VERIFIERS } from "./attestation/verifier";
 import { AuthAuditActions } from "./audit/actions";
 import type { AuthClientProjection } from "./client/projection";
 import { authHandleTables, authTables } from "./data/tables";
+import type { GuestMergeHook } from "./guest/seam";
 import { HandlesConfig, handleSettings } from "./handle/config";
 import type { HookRuntime } from "./hooks/runtime";
 import { baseURLResolver } from "./http/baseUrl";
@@ -86,6 +88,8 @@ export const AuthConfig = z
   .object({
     basePath: z
       .string()
+      // Hono and Better Auth each add a missing leading slash, and everything that compares a path needs the same one.
+      .overwrite((path) => (path === "" || path.startsWith("/") ? path : `/${path}`))
       .default("/auth")
       .describe(
         "The path the auth handler mounts under. Must match the OAuth redirect URIs you register. Defaults to `/auth`.",
@@ -145,7 +149,7 @@ export const AuthConfig = z
         "How often, in days, the secrets manager rotates `auth-session-secret` by itself. Unset by default, so nothing rotates it unattended. The previous version keeps verifying for the session lifetime, so nobody is signed out, and is retired once the JWKS keys sealed under it are re-encrypted. Must be longer than `sessionExpiresIn`.",
       ),
     methods: SignInMethods.prefault({}).describe(
-      "Which email sign-in methods to offer: `magicLink` and `emailOtp`, both on by default. One set to false is never composed, so its routes answer 404 and no mail is sent for it. Branch on `compositionEnvironment()` from `@pithy-sh/core/src/env/ambient` to offer email in `dev` only.",
+      "Which sign-in methods to offer: `magicLink` and `emailOtp`, both on by default, and `guest`, off by default, an account with no email opened behind the attestation or Turnstile gate. One set to false is never composed, so its routes answer 404 and no mail is sent for it. Branch on `compositionEnvironment()` from `@pithy-sh/core/src/env/ambient` to offer email in `dev` only.",
     ),
     verificationExpiresIn: z
       .number()
@@ -201,7 +205,7 @@ export const AuthConfig = z
         "Which account-lifecycle emails are sent. All four send by default, through `@pithy-sh/email`; switch one off by setting it to false.",
       ),
     attestation: AttestationConfig.prefault({}).describe(
-      "Native app attestation on the email send routes, per environment. An environment with a block takes an attestation in the `x-pithy-attestation` header in place of a Turnstile token, and requires one when turnstile is not composed. Apple App Attest and Google Play Integrity are verified, and the test assertion in a test environment. See the README's attestation section.",
+      "Native app attestation on the routes that send email, guest sign-in and any route `routes` names, per environment. An environment with a block takes an attestation in the `x-pithy-attestation` header in place of a Turnstile token, and requires one when turnstile is not composed. Apple App Attest and Google Play Integrity are verified, and the test assertion in a test environment. See the README's attestation section.",
     ),
     handles: HandlesConfig,
     plugins: z
@@ -264,6 +268,8 @@ export interface AuthWiring {
    * Optional on the wiring for the reason `onSessionRevoked` is: no resolver is the ordinary composition.
    */
   resolveScopes?: ScopeResolver | undefined;
+  /** The adopter's guest-merge hook, or absent. See {@link AuthOptions.mergeGuest}. */
+  mergeGuest?: GuestMergeHook | undefined;
   /**
    * The adopter's lifecycle hooks, or absent. See {@link UserLifecycleHooks}.
    *
@@ -385,6 +391,18 @@ export type AuthOptions<Env = Record<string, unknown>> = AuthConfigInput &
      * A function, so it is destructured off before `AuthConfig.parse` for the reason above.
      */
     resolveScopes?: ScopeResolver;
+    /**
+     * Move what a guest held to the account it joins, when a guest proves an email that already has an account.
+     *
+     * Handed both user ids, the D1 binding and the runtime, before anything is deleted. When it returns, the guest
+     * is soft-deleted and the device is the account's. When it throws, the sign-in is refused with
+     * `auth/guest_merge_failed`, the guest is kept and its session still works.
+     *
+     * **It can run more than once for one pair**, so make it safe to repeat. The kit moves nothing itself: a
+     * balance, a purchase or a score stays under the guest's id unless this moves it. Without a hook the guest is
+     * still deleted, and restorable until the purge window ends.
+     */
+    mergeGuest?: GuestMergeHook<Env>;
   };
 
 /** The auth capability, with its resolved config attached for inspection. */
@@ -490,6 +508,7 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
     resolveGithubUserInfo,
     onSessionRevoked,
     resolveScopes,
+    mergeGuest,
     onUserSuspended,
     onUserReinstated,
     onUserDeleted,
@@ -517,6 +536,14 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
   // plugin that answers a refused social sign-in somewhere `http/providerRefusal` cannot collapse it,
   // because composing that one would leave the guarantee stated and not held.
   assertAdditivePlugins(resolved.plugins);
+  if (resolved.methods.guest && resolved.disableSignUp) {
+    throw new ValidationError({
+      message: "`methods.guest` opens accounts and `disableSignUp` forbids new ones. Keep one of them.",
+      action: "Set `methods.guest` or `disableSignUp` to false in auth({ … }).",
+      detail: "methods.guest with disableSignUp",
+    });
+  }
+  assertAttestationRoutes(resolved);
   // And the tables those plugins imply, derived now so a collision is a config error at `auth()` rather
   // than a half-applied migration against a database with no transactional DDL.
   const pluginPlan = authPluginPlan(resolved.plugins);
@@ -529,6 +556,8 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
     turnstile: undefined,
     onSessionRevoked: sessionRevoked,
     resolveScopes,
+    // Handed the Worker's own env, which is what `Env` names, as the lifecycle hooks are.
+    mergeGuest: mergeGuest as GuestMergeHook | undefined,
     lifecycleHooks,
     purgeSteps: [],
   };
@@ -706,7 +735,11 @@ export function auth<Env = Record<string, unknown>>(options: AuthOptions<Env>): 
       otpLength: resolved.otpLength,
       signUpEnabled: !resolved.disableSignUp,
       // What the Worker composed, so a screen offers only an email method that will answer.
-      methods: { magicLink: resolved.methods.magicLink, emailOtp: resolved.methods.emailOtp },
+      methods: {
+        magicLink: resolved.methods.magicLink,
+        emailOtp: resolved.methods.emailOtp,
+        guest: resolved.methods.guest,
+      },
       ...attestationProjection(
         resolved.attestation,
         context.environment,

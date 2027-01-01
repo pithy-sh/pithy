@@ -4,15 +4,18 @@
 import { i18n } from "@better-auth/i18n";
 import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
 import type { BetterAuthPlugin } from "better-auth";
+import { anonymous } from "better-auth/plugins/anonymous";
 import { bearer } from "better-auth/plugins/bearer";
 import { emailOTP } from "better-auth/plugins/email-otp";
 import { jwt } from "better-auth/plugins/jwt";
 import { magicLink } from "better-auth/plugins/magic-link";
 import { type AuthEmailDelivery, markMessageDelivery, SEND_FAULT } from "../audit/evidence";
+import type { GuestFlow } from "../guest/flow";
+import { heldIdentities } from "../guest/held";
 import { authErrorTranslations } from "../i18n/errorCopy";
 import type { VerificationLedger } from "../ledger/record";
 import type { AuthEmailMessage, SendAuthEmail } from "./auth";
-import { providerSignInGate } from "./providerSignInGate";
+import { type HoldIdentity, providerSignInGate } from "./providerSignInGate";
 import { ALL_SIGN_IN_METHODS, type SignInMethods } from "./signInMethods";
 
 /** What the kit's own plugins need to be constructed. The subset of `AuthInstanceDeps` they read. */
@@ -31,23 +34,15 @@ export interface KitPluginDeps {
   /** Deliver a magic link or OTP. Enqueues an email job; never sends inline. */
   sendEmail: SendAuthEmail;
   /**
-   * The catalog locale this request negotiated, or `null`/absent when nothing did.
+   * The catalog locale this request negotiated, or `null`/absent when nothing did, which means English.
    *
-   * Read from `c.var.locale` where the instance is built, which is per request — so this is the locale
-   * the *project* resolved through its own configured chain, never a second negotiation of Better
-   * Auth's own. Without that a reader who chose Spanish with `?lang=es` would get Spanish screens and
-   * English refusals on the same page, because the two chains ask different signals in different
-   * orders (#452).
-   *
-   * `null` is the ordinary state of a project that never composed `i18n`, and it means English — which
-   * is what the plugin answers with anyway, so its absence is not a special case.
+   * Read from `c.var.locale`, the project's own configured chain. Better Auth must not negotiate a second one: the two
+   * ask different signals in different orders, so a page could be Spanish with English refusals on it.
    */
   locale?: string | null;
   /**
-   * Audit seam — where a refused provider sign-in records which refusal it really was (#625).
-   *
-   * Read by `./providerSignInGate` and by nothing else in this list. The browser gets one code for rows
-   * 3 and 4 alike, so the trail is the only place the distinction survives.
+   * Audit seam: where `./providerSignInGate` records which refusal it really was. The browser gets one code for an
+   * address with an account and one without, so only the trail holds the distinction.
    */
   emit: AuditEmit;
   /**
@@ -56,10 +51,14 @@ export interface KitPluginDeps {
    */
   requestHeaders?: Headers;
   /**
-   * The verification ledger (#829) — told what each send was and which mail carries it, once the email seam
-   * has answered. Absent where no instance will ever send: the schema baseline in `../migrations/pluginTables.ts`.
+   * The verification ledger, told what each send was and which mail carries it once the email seam has answered. Absent
+   * where no instance will ever send: the schema baseline in `../migrations/pluginTables.ts`.
    */
   ledger?: VerificationLedger;
+  /** What a guest's provider sign-in does. Absent where guests are off and where no request built the instance. */
+  flow?: GuestFlow;
+  /** Keep a native sign-in's identity until the app trades its code. Present only with guests on. */
+  holdIdentity?: HoldIdentity;
 }
 
 /**
@@ -69,10 +68,9 @@ export interface KitPluginDeps {
  * spreads the two lists together.
  */
 export type KitPlugins = [
-  // Widened where the other four are not, and it costs nothing: the translator contributes no
-  // endpoints and no `$Infer` surface, so there is no adopter-visible type to erase. Its own return
-  // type names an internal `MiddlewareOptions` that cannot be named from here, which is a TS4058 on
-  // `makeAuth`'s declaration emit rather than anything about the composition.
+  // Widened, and it costs nothing: the translator contributes no endpoints and no `$Infer` surface, so there is no
+  // adopter-visible type to erase. Its own return type names an internal `MiddlewareOptions` that cannot be named from
+  // here, which fails `makeAuth`'s declaration emit with TS4058.
   BetterAuthPlugin,
   ReturnType<typeof bearer>,
   ReturnType<typeof jwt>,
@@ -85,24 +83,21 @@ export type KitPlugins = [
 ];
 
 /**
- * Build the kit's own plugins. **One definition, two readers**: `makeAuth` composes these into the
- * live instance, and the migration builder composes the same four into the baseline schema it diffs an
- * adopter's plugins against. Two copies of this list would be drift that no test could see — the
- * baseline would claim a table the instance never created, or miss one it did.
+ * Build the kit's own plugins. **One definition, two readers**: `makeAuth` composes these into the live instance, and
+ * the migration builder composes them into the baseline schema it diffs an adopter's plugins against. With two lists,
+ * the baseline could claim a table the instance never created, or miss one it did.
  */
 export function kitPlugins(deps: KitPluginDeps): KitPlugins {
   const methods = deps.methods ?? ALL_SIGN_IN_METHODS;
   const composed: KitPlugins = [
     /**
-     * Better Auth's own refusals, in the reader's language (#452).
+     * Better Auth's own refusals, in the reader's language.
      *
-     * **First in the list deliberately.** It works by wrapping the error rendering of the plugins
-     * registered around it, so anything composed before it answers in English regardless.
+     * **First in the list deliberately.** It wraps the error rendering of the plugins registered around it, so anything
+     * composed before it answers in English regardless.
      *
-     * `getLocale` is the whole of the integration: one chain, the project's, resolved before this
-     * instance was built. The plugin's own `header`/`cookie`/`session` strategies are deliberately
-     * unused — each is a second negotiation, and two chains over one page is the bug where the screens
-     * and the errors disagree about who is reading.
+     * `getLocale` is the whole integration. The plugin's own `header`/`cookie`/`session` strategies stay unused,
+     * because each would be a second negotiation beside the project's.
      */
     i18n({
       translations: authErrorTranslations(),
@@ -115,10 +110,9 @@ export function kitPlugins(deps: KitPluginDeps): KitPlugins {
       expiresIn: deps.verificationExpiresIn,
       disableSignUp: deps.disableSignUp,
       /**
-       * **The only place that knows whether a message exists** — hence `sendAndRecord`, and see
-       * `../audit/evidence.ts` for why the two send events need it. `auth/magic_link_sent` claims a
-       * message; the endpoint answers `200 {"status":true}` whether or not one was made, and the `after`
-       * hook that writes the row cannot see the difference.
+       * **The only place that knows whether a message exists**, hence `sendAndRecord`. The endpoint answers `200
+       * {"status":true}` whether or not one was made, and the `after` hook that writes `auth/magic_link_sent` cannot
+       * see the difference. See `../audit/evidence.ts`.
        */
       sendMagicLink: async ({ email, url, token }, ctx) => {
         await sendAndRecord(deps, { to: email, template: "magicLink", token, url }, ctx);
@@ -129,19 +123,13 @@ export function kitPlugins(deps: KitPluginDeps): KitPlugins {
       expiresIn: deps.verificationExpiresIn,
       disableSignUp: deps.disableSignUp,
       /**
-       * **Two ways this declines, and neither shows on the wire.** Better Auth calls this only after its
-       * own user-enumeration guard has passed — an unregistered address that is not signing up gets the
-       * verification row dropped and `200 {"success":true}`, deliberately, so a caller cannot tell a
-       * registered address from a stranger's. And the kit declines again below: an OTP is a sign-in
-       * credential here, and no other `type` is a message this product sends.
+       * **A send can be declined four ways, and none shows on the wire.** Better Auth does not call this for an
+       * unregistered address that is not signing up, and answers `200 {"success":true}` so a caller cannot tell it from
+       * a registered one. The kit declines any `type` but a sign-in, because no other is a message it sends. The email
+       * capability withholds a message to a suppressed address. And an enqueue can fail, which `runInBackgroundOrAwait`
+       * only logs.
        *
-       * So the mark sits past the early return, beside the send itself. That is what `auth/otp_sent` has
-       * to mean, and reading it off the status wrote `success` for every one of these (#627).
-       *
-       * **And two more ways it declines, below this callback rather than above it.** The email capability
-       * withholds a message to a suppressed address, and an enqueue can simply fail; `runInBackgroundOrAwait`
-       * logs that failure and the endpoint still answers `200 {"success":true}`. Neither is visible from
-       * here except in what `sendEmail` answers, which is why the mark is the answer and comes after it.
+       * So `sendAndRecord` comes after the early return, and records what `sendEmail` answered.
        */
       sendVerificationOTP: async ({ email, otp, type }, ctx) => {
         if (type !== "sign-in") return;
@@ -149,39 +137,45 @@ export function kitPlugins(deps: KitPluginDeps): KitPlugins {
       },
     }),
     /**
-     * The provider sign-in gate (#625). **Last in the list deliberately**, and it is not a preference:
-     * `runPluginInit` walks the plugins in order, so wrapping `getUserInfo` after every other kit plugin
-     * has had its `init` means the wrap sits outside anything one of them did to the same objects. The
-     * adopter's plugins come after this in `makeAuth`, which is the residue `./providerSignInGate`
-     * states rather than hides.
+     * The provider sign-in gate. **Last in the list deliberately**: `runPluginInit` walks the plugins in order, so its
+     * wrap of `getUserInfo` sits outside anything another kit plugin did to the same objects. The adopter's plugins
+     * come after it in `makeAuth`; `./providerSignInGate` states what that leaves uncovered.
      */
-    providerSignInGate({ emit: deps.emit, headers: deps.requestHeaders }),
+    providerSignInGate({
+      emit: deps.emit,
+      headers: deps.requestHeaders,
+      flow: deps.flow,
+      holdIdentity: deps.holdIdentity,
+    }),
   ];
+  // Widened as the translator is. Its own route deletes the user row for good, so it stays off: a guest leaves
+  // through the kit's lifecycle, like every other account. Its hooks stay out too. They only link accounts, which
+  // `../guest/flow.ts` does, and the one after a sign-in looks up the request's old session cookie: when that session
+  // has ended, Better Auth clears the cookie the sign-in has just set.
+  const { hooks: _linking, ...guest }: BetterAuthPlugin = anonymous({
+    disableDeleteAnonymousUser: true,
+    schema: { user: { fields: { isAnonymous: "isGuest" } } },
+  });
   const absent = new Set<string>([
     ...(methods.magicLink ? [] : ["magic-link"]),
     ...(methods.emailOtp ? [] : ["email-otp"]),
   ]);
-  if (absent.size === 0) return composed;
+  const set = methods.guest ? [...composed, guest, ...(deps.flow ? [heldIdentities(deps.flow)] : [])] : composed;
+  if (absent.size === 0) return set as unknown as KitPlugins;
   // The tuple type stays the full set, so a composed instance's type surface still names an email method it left
   // out; the routes are what answer 404.
-  return composed.filter((plugin) => !absent.has(plugin.id)) as unknown as KitPlugins;
+  return set.filter((plugin) => !absent.has(plugin.id)) as unknown as KitPlugins;
 }
 
 /**
  * Hand one message to the email seam and record what the seam answered.
  *
- * **After the await, and the answer rather than the attempt — that pair is #627's last hole.** The
- * previous revision marked the evidence *before* `sendEmail` was awaited and discarded its result, so
- * `@pithy-sh/email` deciding to withhold a message, or failing to queue one at all, was invisible to the
- * event that claims the message exists. Both wrote `auth/otp_sent outcome=success` over a
- * `200 {"success":true}`, for an unauthenticated caller, on the default composition.
+ * **After the await, and the answer rather than the attempt.** A message can be withheld or fail to queue under a 200,
+ * and a mark made before the await would record a send that never happened.
  *
- * **A throw is marked and re-thrown, never swallowed.** Swallowing would move the wire —
- * `/sign-in/magic-link` awaits this callback directly and answers 500 when it throws, while
- * `/email-otp/send-verification-otp` routes it through `runInBackgroundOrAwait`, which logs and answers
- * 200 either way. Nothing here decides a status; it records what happened underneath one. The recorded
- * reason is {@link SEND_FAULT} and never the error's own text: an audit row is long-lived and queryable,
- * and a thrown message is the one value in reach that nobody has vetted.
+ * **A throw is marked and re-thrown, never swallowed.** `/sign-in/magic-link` awaits this callback and answers 500 when
+ * it throws, so swallowing would change the response. The recorded reason is {@link SEND_FAULT} and never the error's
+ * own text: an audit row is long-lived and queryable, and nobody has vetted a thrown message.
  */
 async function sendAndRecord(
   deps: KitPluginDeps,

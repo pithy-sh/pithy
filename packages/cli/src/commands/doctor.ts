@@ -103,6 +103,7 @@ import {
   upgradeFix,
   varStanzaFix,
 } from "../doctor/findingFixes";
+import { checkGuestSignIn, describeGuestSignIn, type GuestSignInCheck } from "../doctor/guestSignIn";
 import {
   buildProjectHealth,
   type MigrationHealth,
@@ -604,6 +605,12 @@ export interface DoctorReport {
    */
   attestation: AttestationCheck | null;
   /**
+   * Every production environment that offers guest sign-in with neither attestation nor Turnstile in front of it.
+   * `null` outside a project, and `could-not-check` when a composition threw and nothing was found. A finding prints
+   * in both forms and never fails the exit.
+   */
+  guestSignIn: GuestSignInCheck | null;
+  /**
    * What an adopter plugged into a capability — a Better Auth plugin composed through the auth
    * capability's config is the first. `null` outside a readable project, on the same
    * `loadProject` outcome as the checks above: with no Workers there is nothing composed to read.
@@ -1057,6 +1064,8 @@ export interface DoctorReportOptions {
   checkWorkflows?: (projectDir: string) => Promise<WorkflowsCheck>;
   /** Attestation-mode seam; defaults to {@link checkAttestation}. Reads each composition — no account call. */
   checkAttestation?: (options: AttestationModeOptions) => Promise<AttestationCheck>;
+  /** Guest sign-in seam; defaults to {@link checkGuestSignIn}. Reads each composition — no account call. */
+  checkGuestSignIn?: (options: AttestationModeOptions) => Promise<GuestSignInCheck>;
   /**
    * Dev-login preference seam; defaults to {@link checkDevPreferences} resolved against the same `homedir`
    * and `env` the config directory is, so the line can never name a path this report did not resolve.
@@ -1243,6 +1252,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
   const probeOrigins = options.checkOrigins ?? checkOrigins;
   const probeWorkflows = options.checkWorkflows ?? checkWorkflows;
   const probeAttestation = options.checkAttestation ?? checkAttestation;
+  const probeGuestSignIn = options.checkGuestSignIn ?? checkGuestSignIn;
   const probeDevPreferences =
     options.checkDevPreferences ??
     ((dir: string) => checkDevPreferences(dir, { ...(options.homedir ? { homedir: options.homedir } : {}), env }));
@@ -1808,6 +1818,30 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
           { state: "could-not-check", findings: [] },
         )
       : null;
+  // A production environment where guest sign-in has no gate, read off the same compositions.
+  const guestSignIn =
+    inProject && workersResolved
+      ? await probed<GuestSignInCheck>(
+          () =>
+            probeGuestSignIn({
+              workers: resolvedWorkers.map((worker) => ({ name: worker.name, dir: worker.dir })),
+              environments: declaredEnvironments,
+              productionEnvironments,
+              composeWorker: async (worker, environment) => {
+                const match =
+                  composeResolvedFor !== undefined
+                    ? await composeResolvedFor(worker, environment)
+                    : (await resolve(environment, { projectDir: options.projectDir, worker: worker.name })).find(
+                        (candidate) => candidate.dir === worker.dir,
+                      );
+                if (match === undefined)
+                  throw new ValidationError({ message: `${worker.name} did not resolve for ${environment}.` });
+                return { capabilities: match.capabilities };
+              },
+            }),
+          { state: "could-not-check", findings: [] },
+        )
+      : null;
   // How long each Worker keeps what it keeps, and every legal hold standing, on the same `remoteSkip`.
   const retention =
     inProject && workersResolved
@@ -2032,6 +2066,7 @@ export async function buildDoctorReport(options: DoctorReportOptions): Promise<D
     origins,
     workflows,
     attestation,
+    guestSignIn,
     extensions,
     devPreferences,
     portsRegistry,
@@ -3259,6 +3294,11 @@ function attestationBlock(check: AttestationCheck): string {
   return ["Attestation:", ...check.findings.map((finding) => `  ${describeTestAttestation(finding)}`)].join("\n");
 }
 
+/** The `Guest sign-in:` lines, one per Worker and production environment with no gate. */
+function guestSignInBlock(check: GuestSignInCheck): string {
+  return ["Guest sign-in:", ...check.findings.map((finding) => `  ${describeGuestSignIn(finding)}`)].join("\n");
+}
+
 function workflowsBlock(check: WorkflowsCheck): string {
   const lines = ["Workflows:"];
   for (const worker of [...new Set(check.drift.map((drift) => drift.worker))]) {
@@ -4062,6 +4102,7 @@ export function renderDoctorText(report: DoctorReport, home = process.env.HOME ?
   // about the same environment, one declaration further in.
   if (report.workflows && report.workflows.drift.length > 0) blocks.push(workflowsBlock(report.workflows));
   if (report.attestation?.state === "findings") blocks.push(attestationBlock(report.attestation));
+  if (report.guestSignIn?.state === "findings") blocks.push(guestSignInBlock(report.guestSignIn));
 
   // And what an adopter plugged into a capability. Beside the blocks above because it is the same
   // subject — what this project actually composes — and unlike them it prints when there is nothing
@@ -4502,6 +4543,16 @@ export function renderDoctorJson(report: DoctorReport): Record<string, unknown> 
           findings: report.attestation.findings.map((finding) => ({
             ...finding,
             detail: describeTestAttestation(finding),
+            fix: null,
+          })),
+        }
+      : null,
+    guestSignIn: report.guestSignIn
+      ? {
+          state: report.guestSignIn.state,
+          findings: report.guestSignIn.findings.map((finding) => ({
+            ...finding,
+            detail: describeGuestSignIn(finding),
             fix: null,
           })),
         }
@@ -5156,6 +5207,24 @@ const DoctorPayload = z
       state: State("`ok`, `findings`, `could-not-check`"),
       findings: Fixed("Worker-and-environment set to test"),
     }),
+    guestSignIn: Check(
+      "Production environments offering guest sign-in with neither attestation nor Turnstile, or `null` outside a project.",
+      {
+        state: State("`ok`, `findings`, `could-not-check`"),
+        findings: z
+          .array(
+            z
+              .looseObject({
+                worker: z.string().describe("The Worker's `apps/` directory name."),
+                environment: z.string().describe("The production environment with no gate."),
+                detail: z.string().describe("The sentence, with the remedy."),
+                fix: DoctorFix,
+              })
+              .describe("One Worker and production environment where anyone can open accounts."),
+          )
+          .describe("Every Worker and production environment with no gate."),
+      },
+    ),
     extensions: Check("The capability extensions each Worker composes, or `null`.", {
       extensions: Findings("extension"),
     }),

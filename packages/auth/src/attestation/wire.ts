@@ -6,9 +6,9 @@ import { z } from "zod";
 import { AttestationPlatform } from "./config";
 
 /**
- * The one header a native app's attestation travels in, on a send route.
+ * The one header a native app's attestation travels in, on a gated route.
  *
- * A header rather than body fields: the send routes' bodies are Better Auth's, forwarded untouched, and the
+ * A header rather than body fields: the gated routes' bodies are Better Auth's, forwarded untouched, and the
  * attestation signs over those exact bytes ({@link requestBinding}), so it cannot sit inside them.
  */
 export const ATTESTATION_HEADER = "x-pithy-attestation";

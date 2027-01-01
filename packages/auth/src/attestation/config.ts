@@ -62,7 +62,7 @@ export const AttestationEnvironment = z
     message: "An enforce block must allow at least one app, or no attestation could ever pass it.",
   })
   .describe(
-    "One environment's attestation: the apps allowed to attest and the mode. With a block, the send routes accept an attestation in place of a Turnstile token, and require one when turnstile is not composed.",
+    "One environment's attestation: the apps allowed to attest and the mode. With a block, the gated routes accept an attestation in place of a Turnstile token, and require one when turnstile is not composed.",
   );
 export type AttestationEnvironment = z.output<typeof AttestationEnvironment>;
 
@@ -76,6 +76,17 @@ export const AttestationConfig = z
       .max(600)
       .default(300)
       .describe("How long a challenge from the challenge route stays usable, in seconds. Defaults to 5 minutes."),
+    routes: z
+      .array(
+        z
+          .string()
+          .regex(/^\/[^\s?#]+$/, "A route is a path under auth's base path, such as `/phone-number/send-otp`.")
+          .describe("One POST path, relative to auth's `basePath`."),
+      )
+      .default([])
+      .describe(
+        "More of auth's own public POST routes to gate like the send routes: paths a composed plugin adds, such as `/phone-number/send-otp`, relative to `basePath`. They take the same attestation, or a Turnstile token where turnstile is composed. Guest sign-in and the routes that send email are always gated and need no entry. A path that is not composed, or is not a POST, fails when `auth()` is called.",
+      ),
     environments: z
       .record(
         z.string().refine(isValidEnvironment, "Not an environment name.").describe("An environment name."),
@@ -83,11 +94,11 @@ export const AttestationConfig = z
       )
       .default({})
       .describe(
-        "The attestation block per environment, keyed by the name the Worker is stamped with: `dev`, `staging`, `prod`, `feature` or one you declared. An environment with no block gates its send routes as before.",
+        "The attestation block per environment, keyed by the name the Worker is stamped with: `dev`, `staging`, `prod`, `feature` or one you declared. An environment with no block leaves those routes to Turnstile where it is composed, and ungated where it is not.",
       ),
   })
   .describe(
-    "Native app attestation on the email send routes, per environment: Apple App Attest and Google Play Integrity in place of a Turnstile token.",
+    "Native app attestation, per environment, on the routes that send email, guest sign-in and the routes you name: Apple App Attest and Google Play Integrity in place of a Turnstile token.",
   );
 export type AttestationConfig = z.output<typeof AttestationConfig>;
 

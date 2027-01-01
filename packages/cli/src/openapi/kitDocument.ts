@@ -119,13 +119,14 @@ export const KIT_COMPOSITION: Readonly<Record<string, () => Capability>> = {
   email: () => email({ fromAddress: "noreply@example.com", baseUrl: ORIGIN }),
   // Its dev sign-in mounts in a `dev` composition only, so the `prod` document has no route for it. The attestation
   // routes, the challenge and the iOS key registration, mount once any environment has an attestation block, and the
-  // handle routes under `handles`.
+  // handle routes under `handles`. Guests are off by default, and on here so their routes are in the contract.
   auth: () =>
     auth({
       baseURL: ORIGIN,
       trustedOrigins: [ORIGIN],
       attestation: { environments: { prod: { ios: [{ teamId: "ABCDE12345", bundleId: "com.example.app" }] } } },
       handles: true,
+      methods: { guest: true },
     }),
   // Contributes middleware and a translator, and no route.
   i18n: () => i18n(),

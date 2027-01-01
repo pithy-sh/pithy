@@ -34,6 +34,8 @@ export interface UserLifecycleHookEvent {
   readonly suspendedUntil?: Date | null;
   /** For a deletion, when the account's data may be erased. */
   readonly purgeAfter?: Date | null;
+  /** For a guest deleted because it joined an account, that account's id. Absent for every other deletion. */
+  readonly mergedInto?: string;
 }
 
 /**

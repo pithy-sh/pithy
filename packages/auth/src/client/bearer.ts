@@ -58,6 +58,12 @@ export interface DeviceInfo {
   model?: string;
 }
 
+/**
+ * What looking for a stored credential found. `unreadable` is a store that refused the read, such as a locked
+ * Keychain: a credential may still be there, so it is no reason to open a new account over it.
+ */
+export type StoredCredential = "held" | "empty" | "unreadable";
+
 /** A bearer session: the transport every client call takes, and the credential behind it. */
 export interface BearerSession {
   /** `{ origin, basePath, fetch }`. Pass it to every auth call. */
@@ -69,6 +75,8 @@ export interface BearerSession {
   readonly fetch: AuthFetch;
   /** Load the credential an earlier launch stored. `true` when one was found. */
   restore(): Promise<boolean>;
+  /** {@link BearerSession.restore}, telling an empty store from one that could not be read. */
+  load(): Promise<StoredCredential>;
   /** Hold the raw session token a sign-in answered with. Resolves once it is stored. */
   adopt(token: string): Promise<void>;
   /** Trade the credential for its successor. Concurrent calls share one request. */
@@ -347,29 +355,32 @@ export function createBearerSession(input: {
     await forget();
   }
 
+  async function load(): Promise<StoredCredential> {
+    // An adopt, a clear or a rotation while the store is read makes what it reads stale: after a rotation it
+    // is the spent credential, and presenting that to a later rotation revokes the family.
+    const started = generation;
+    const before = held;
+    let raw: string | null;
+    try {
+      raw = await store.getItem(key);
+    } catch {
+      return "unreadable";
+    }
+    if (started !== generation || held !== before) return held === null ? "empty" : "held";
+    const restored = readHeld(raw);
+    if (restored === null) {
+      if (raw !== null) await forget();
+      return "empty";
+    }
+    held = restored;
+    return "held";
+  }
+
   return {
     options: { origin, basePath, fetch: sessionFetch },
     fetch: sessionFetch,
-    async restore() {
-      // An adopt, a clear or a rotation while the store is read makes what it reads stale: after a rotation it
-      // is the spent credential, and presenting that to a later rotation revokes the family.
-      const started = generation;
-      const before = held;
-      let raw: string | null;
-      try {
-        raw = await store.getItem(key);
-      } catch {
-        return false;
-      }
-      if (started !== generation || held !== before) return held !== null;
-      const restored = readHeld(raw);
-      if (restored === null) {
-        if (raw !== null) await forget();
-        return false;
-      }
-      held = restored;
-      return true;
-    },
+    restore: async () => (await load()) === "held",
+    load,
     async adopt(token) {
       generation += 1;
       const next = { token, expiresAt: null };

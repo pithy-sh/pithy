@@ -168,7 +168,8 @@ describe("authSchemaOptions()", () => {
     // really is built from that module rather than from a literal that happens to match it today —
     // reverting either call site to an inline object fails here.
     const fields = getSchema(authSchemaOptions([])).pithyAuthUsers?.fields ?? {};
-    for (const name of Object.keys(KIT_USER_FIELDS)) {
+    for (const [key, field] of Object.entries(KIT_USER_FIELDS)) {
+      const name = "fieldName" in field ? field.fieldName : key;
       expect(Object.keys(fields), `the baseline dropped \`${name}\``).toContain(name);
     }
     const sessionFields = getSchema(authSchemaOptions([])).pithyAuthSessions?.fields ?? {};

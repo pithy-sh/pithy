@@ -13,34 +13,17 @@ import { type EnqueueDeps, type EnqueueInput, enqueueEmail, type SendWorkflowBin
 import { suppress } from "./suppression";
 
 /**
- * **The gate for pithy-sh/pithy#443: a caller can read what it just sent.**
+ * A caller can read what it just sent: `EnqueueResult.subject` is the subject on the row.
  *
- * `enqueueEmail` renders the subject in the recipient's language and writes it to
- * `pithy_email_jobs.subject`. For as long as the result carried only the id and the status, the caller
- * that has to *record* what it queued could not read that sentence. The workaround was to render the
- * same key a second time — the adopter restating the theme it configured and the layer stack it
- * composed, and holding a test pinning its own copy against the kit's catalog. `pithy-sh/dashboard#89`
- * did exactly that on the invitation path.
+ * Every assertion compares the returned subject with the stored one, read back out of D1, and not with a literal: a
+ * literal would still pass if the result stopped following the row. The literals in the last test of the language
+ * group prove the comparison can fail.
  *
- * So every assertion here is the same shape, deliberately: **the returned subject is compared against
- * the stored one, read back out of D1.** Not against a literal — a literal would pass on the day the
- * result stopped following the row, which is the day this file exists for. The one literal in the file
- * is the anti-vacuity check below, and it is there to prove the comparison can fail.
+ * The field is the enqueue-time render and claims nothing about the delivered one. `runSend` renders again when the
+ * message leaves and rewrites the column; `runSend.workers.test.ts` covers that boundary.
  *
- * **What is pinned here is the enqueue-time render, which is all the field claims to be.** `runSend`
- * renders again at the moment the message leaves and rewrites the column from that, so a scheduled job
- * whose catalog moved in between delivers a sentence this value never held. That boundary is asserted
- * where both renders are in one place — `runSend.workers.test.ts`, "the delivered subject is the send's
- * own render, not the one enqueue answered with".
- *
- * **Every return path, because a suppressed send is the one that most needs auditing.** A blocked
- * recipient's row is born `suppressed` and still carries a rendered subject, and the caller writing an
- * audit trail for a message that reached nobody needs the sentence as much as any other. An
- * `undispatched` row is the same case for the same reason (pithy-sh/pithy#410): the deployment binds no
- * send Workflow, and the row is a real row all the same.
- *
- * **Not the body.** A body is large, it is the thing this capability is careful never to log, and no
- * caller has a reason to hold one. Nothing here asks for it.
+ * Every return path is covered, because a caller auditing a `suppressed` or `undispatched` send needs the sentence
+ * as much as any other. The body is never returned, and nothing here asks for it.
  */
 
 /** The three facts the kit's `invite` template takes. Transactional, so a hard bounce withholds it. */
@@ -151,26 +134,97 @@ describe("and it is the recipient's language, never the kit's English by default
     const result = await enqueueEmail(deps({ sender: recordingSender() }), invite("fresh@example.test", "es"));
 
     expect(result.subject).toBe(await storedSubject(result.jobId));
-    // Rendered through the same key, the same registry and the same catalogs the enqueue walked —
-    // which is what the adopter was doing by hand, and what it no longer has to do.
+    // Rendered through the same key, the same registry and the same catalogs the enqueue walked.
     expect(result.subject).toBe(
       renderSubject("invite", INVITE_PAYLOAD, defaultTheme, emailTranslator("es", kitEmailLayers)),
     );
   });
 
-  /**
-   * **Anti-vacuity, and the whole reason the field is not cosmetic.**
-   *
-   * The dashboard's audit row matched the delivered subject by coincidence for as long as there was one
-   * language: its own wording happened to be the kit's English, word for word. Pass a locale and the two
-   * diverge silently — an audit row claiming a sentence nobody was ever sent. The two strings below have
-   * to differ, or every comparison above would hold no matter which language the row was written in.
-   */
+  /** Were the two strings equal, every comparison above would hold whichever language the row was written in. */
   test("the two languages differ, so matching the row is a real claim", async () => {
     const english = await enqueueEmail(deps({ sender: recordingSender() }), invite("fresh@example.test"));
     const spanish = await enqueueEmail(deps({ sender: recordingSender() }), invite("fresh@example.test", "es"));
 
     expect(english.subject).toBe("Sam invited you to Acme");
     expect(spanish.subject).toBe("Sam te ha invitado a Acme");
+  });
+});
+
+describe("a placeholder address is never queued", () => {
+  const PLACEHOLDER = "Guest1@anonymous.placeholder.invalid";
+
+  /** A binding that counts what it was asked to start. */
+  function countingSender(): { sender: SendWorkflowBinding; started: unknown[] } {
+    const started: unknown[] = [];
+    return {
+      started,
+      sender: {
+        async create(options) {
+          started.push(options);
+          return undefined;
+        },
+      },
+    };
+  }
+
+  async function stored(jobId: string) {
+    const row = await env.DB.prepare("select status, error, batch_id from pithy_email_jobs where id = ?")
+      .bind(jobId)
+      .first();
+    const { results: events } = await env.DB.prepare(
+      "select type, recipient, detail from pithy_email_events where job_id = ?",
+    )
+      .bind(jobId)
+      .all();
+    return { row, events };
+  }
+
+  const WITHHELD = {
+    row: { status: "suppressed", error: "recipient has no mailbox", batch_id: null },
+    events: [{ type: "suppressed", recipient: PLACEHOLDER.toLowerCase(), detail: "no_mailbox" }],
+  };
+
+  test("with no suppression database, the row is born suppressed and no Workflow starts", async () => {
+    const { sender, started } = countingSender();
+    const result = await enqueueEmail(deps({ sender }), invite(PLACEHOLDER));
+
+    expect(result).toEqual({ jobId: result.jobId, status: "suppressed", subject: await storedSubject(result.jobId) });
+    expect(started).toEqual([]);
+    expect(await stored(result.jobId)).toEqual(WITHHELD);
+  });
+
+  test("with a suppression database, it is withheld the same way and names no suppression reason", async () => {
+    const { sender, started } = countingSender();
+    const suppressionDb = emailSuppressionDatabase(env.EMAIL_SUPPRESSIONS);
+    const result = await enqueueEmail(deps({ sender, suppressionDb }), invite(PLACEHOLDER));
+
+    expect(result.status).toBe("suppressed");
+    expect(result).not.toHaveProperty("suppressionReason");
+    expect(started).toEqual([]);
+    expect(await stored(result.jobId)).toEqual(WITHHELD);
+  });
+
+  test("a scheduled send is withheld too, so the scheduler never claims it", async () => {
+    const result = await enqueueEmail(deps(), {
+      ...invite(PLACEHOLDER),
+      mode: "scheduled",
+      sendAt: new Date("2026-06-19T12:00:00.000Z"),
+    });
+
+    expect(result.status).toBe("suppressed");
+    expect(await stored(result.jobId)).toEqual(WITHHELD);
+  });
+
+  test("it charges no meter", async () => {
+    const charges: unknown[] = [];
+    const meter: EnqueueDeps["meter"] = async (charge) => {
+      charges.push(charge);
+    };
+    await enqueueEmail(deps({ meter }), {
+      ...invite(PLACEHOLDER),
+      subject: { subjectType: "organization", subjectId: "acme" },
+    });
+
+    expect(charges).toEqual([]);
   });
 });

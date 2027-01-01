@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
+import { isPlaceholderAddress } from "@pithy-sh/core/src/address/address";
 import type { AuditEventInput } from "@pithy-sh/core/src/audit/auditEvent";
 import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
 import { SQLiteBoolean, SQLiteDate } from "@pithy-sh/core/src/data/codecs";
@@ -280,7 +281,7 @@ async function audit(
   }
 }
 
-/** One lifecycle mail, when the config sends it. Swallowed on failure, like the audit write. Says whether it was enqueued. */
+/** One lifecycle mail, when the config sends it and the address has a mailbox: a guest's does not. Swallowed on failure, like the audit write. Says whether it was enqueued. */
 async function mail(
   deps: LifecycleDeps,
   enabled: boolean,
@@ -289,7 +290,7 @@ async function mail(
   template: "accountSuspended" | "accountReinstated" | "deletionScheduled" | "deletionComplete",
   payload: Record<string, unknown>,
 ): Promise<boolean> {
-  if (!enabled || !deps.enqueueEmail) return false;
+  if (!enabled || !deps.enqueueEmail || isPlaceholderAddress(to)) return false;
   try {
     await deps.enqueueEmail({ to, template, payload, ...(locale ? { locale } : {}) });
     return true;
@@ -572,14 +573,26 @@ export interface DeleteTransition extends LifecycleTransition {
  *
  * A suspension the account was under is left in place, so restoring the account does not lift it.
  * `notify: false` sends no mail, whatever the config says.
+ *
+ * **`mergedInto` deletes a guest that joined an account**, and deletes nothing else: always soft, audited as the
+ * merge with both ids, and the update itself matches only a row still marked a guest, so an account that gained an
+ * email while the merge ran is a conflict rather than a deletion.
  */
 export async function deleteUser(
   deps: LifecycleDeps,
-  input: { userId: string; actor: LifecycleActor; reason: string | null; mode?: DeletionMode; notify?: boolean },
+  input: {
+    userId: string;
+    actor: LifecycleActor;
+    reason: string | null;
+    mode?: DeletionMode;
+    notify?: boolean;
+    mergedInto?: string;
+  },
 ): Promise<DeleteTransition> {
   const at = (deps.now ?? (() => new Date()))();
   const reason = reasonOf(input.reason);
-  const hard = input.mode === "hard";
+  const { mergedInto } = input;
+  const hard = input.mode === "hard" && mergedInto === undefined;
   const purgeAfter = hard ? at : new Date(at.getTime() + userPurgeWindowDays(deps.config) * 86_400_000);
   const subject = await subjectOf(deps.db, input.userId);
   // A hard deletion's `notify` is the purge's to read, so it is written on the row: the purge that sends the last
@@ -623,11 +636,12 @@ export async function deleteUser(
     });
     return { changed: false, mailed: false, outcome: "brought_forward", deletedAt: existing, purgeAfter: at };
   }
-  const update = deps.db
+  const standing = deps.db
     .updateTable("pithyAuthUsers")
     .set({ deletedAt: SQLiteDate.encode(at), purgeAfter: SQLiteDate.encode(purgeAfter) })
     .where("id", "=", input.userId)
     .where("deletedAt", "is", null);
+  const update = mergedInto === undefined ? standing : standing.where("isGuest", "=", SQLiteBoolean.encode(true));
   if (!(await move(deps, update, row))) {
     // Another deletion landed first. The account is where this call asked to put it, so it is no transition;
     // anything else moved it is a conflict, and a retry reads it afresh.
@@ -638,12 +652,19 @@ export async function deleteUser(
   }
 
   const self = input.actor.type === "user" && input.actor.id === input.userId;
-  const action = hard
-    ? AuthAuditActions.adminUserHardDeleted
-    : self
-      ? AuthAuditActions.userSelfDeleted
-      : AuthAuditActions.adminUserSoftDeleted;
-  await audit(deps, action, input.userId, input.actor, { reason, purgeAfter: purgeAfter.toISOString() });
+  const action =
+    mergedInto !== undefined
+      ? AuthAuditActions.guestMerged
+      : hard
+        ? AuthAuditActions.adminUserHardDeleted
+        : self
+          ? AuthAuditActions.userSelfDeleted
+          : AuthAuditActions.adminUserSoftDeleted;
+  await audit(deps, action, input.userId, input.actor, {
+    reason,
+    purgeAfter: purgeAfter.toISOString(),
+    ...(mergedInto === undefined ? {} : { guestId: input.userId, mergedInto }),
+  });
   const restoreUrl = deps.config.retention.restoreUrl;
   const mailed = hard
     ? false
@@ -665,6 +686,7 @@ export async function deleteUser(
     reason,
     at,
     purgeAfter,
+    ...(mergedInto === undefined ? {} : { mergedInto }),
   });
   return { changed: true, mailed, outcome: "deleted", deletedAt: at, purgeAfter };
 }
@@ -833,12 +855,12 @@ export async function purgeSubject(
 }
 
 /**
- * The account's address, as a purge step reads it — `null` when there is no account, or no address. Read
+ * The account's address, as a purge step reads it — `null` when there is no account, or only a guest's placeholder. Read
  * inside the step that asks, so it is never carried in a Workflow's journal.
  */
 export async function purgeAddress(db: AuthDatabase, userId: string): Promise<string | null> {
   const row = await db.selectFrom("pithyAuthUsers").select("email").where("id", "=", userId).executeTakeFirst();
-  return row?.email ?? null;
+  return row && !isPlaceholderAddress(row.email) ? row.email : null;
 }
 
 /** One account whose purge is due: which, and the deletion it is due under — ms-epoch, so a Workflow journal holds it. */

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { normalizeAddress } from "@pithy-sh/core/src/address/address";
+import { isPlaceholderAddress, normalizeAddress } from "@pithy-sh/core/src/address/address";
 import { SQLiteDate } from "@pithy-sh/core/src/data/codecs";
 import { ConflictError, NotFoundError } from "@pithy-sh/core/src/error/pithyError";
 import type { EmailJob } from "../data/emailJob";
@@ -53,18 +53,13 @@ import { getJob } from "./read";
  *
  * ## The batch id is re-minted, and the old one must not survive
  *
- * A `failed` row still names the batch that failed it (pithy-sh/pithy#342), and that id is about to
- * become wrong in both directions at once. `batchId` means *the instance coming for this row* — see
- * `send/batchIdentity.ts` — and after a retry the instance coming for it is the one this function
- * starts, not the one that gave up on it.
+ * A `failed` row still names the batch that failed it. `batchId` means *the instance coming for this row* (see
+ * `send/batchIdentity.ts`), and after a retry that is the instance this function starts.
  *
- * Leaving the old id there is not a stale label. It hands the scheduler's veto the wrong Workflow to ask
- * about, and a failure inside a batch is exactly the case where that Workflow is *still running*: a
- * batch of fifty that failed job seven walks on to job fifty. So the tick that should re-drive the retry
- * asks about the batch that abandoned it, is told "alive", and holds — the operator's click sends
- * nothing for as long as the old batch runs. Then the old batch ends, the same row reads as stranded,
- * and the tick starts a second Workflow behind the one this function already started. Held when it
- * should send, then sent twice: one wrong id, both failures.
+ * The old id would hand the scheduler's veto the wrong Workflow to ask about. A batch that failed one job walks on
+ * to the rest, so it is often still running: the scheduler would be told "alive" and hold the retry for as long as
+ * the old batch runs. Once it ended, the row would read as stranded and the scheduler would start a second Workflow
+ * behind the one this function already started.
  *
  * So a retry mints its own, writes it in the same statement that makes the row queryable again, and
  * creates the instance under it. Null when there is no binding to dispatch on, because then nothing is
@@ -85,8 +80,8 @@ export interface RetryDeps {
   sender?: SendWorkflowBinding;
   now: Date;
   /**
-   * Mint the id of the batch this retry dispatches — **the send Workflow instance's id**
-   * (pithy-sh/pithy#342). Defaults to {@link mintBatchId}; injected only so a test can name it.
+   * Mint the id of the batch this retry dispatches — **the send Workflow instance's id**. Defaults to
+   * {@link mintBatchId}; injected only so a test can name it.
    */
   newBatchId?: () => string;
 }
@@ -105,10 +100,10 @@ export interface RetryResult {
 /**
  * Re-queue one failed job.
  *
- * Reads before it writes: the job must exist, be `failed`, and its recipient must not have been
- * suppressed in the meantime. That last check is not redundant with `runSend`'s — `runSend` would mark
- * the row `suppressed` and skip, which reports to the operator as a successful retry that silently sent
- * nothing. Refusing here says what actually happened.
+ * Reads before it writes: the job must exist, be `failed`, and its recipient must have a mailbox and must
+ * not have been suppressed in the meantime. Those last checks are not redundant with `runSend`'s —
+ * `runSend` would mark the row `suppressed` and skip, which reports to the operator as a successful retry
+ * that silently sent nothing. Refusing here says what actually happened.
  */
 export async function retryJob(deps: RetryDeps, jobId: string): Promise<RetryResult> {
   const existing = await getJob(deps.db, jobId);
@@ -129,6 +124,13 @@ export async function retryJob(deps: RetryDeps, jobId: string): Promise<RetryRes
   }
 
   const recipient = normalizeAddress(existing.toAddress);
+  if (isPlaceholderAddress(recipient)) {
+    throw new EmailSuppressedError({
+      message: "That recipient has no mailbox, so this job cannot be retried.",
+      action: "Send a new email once the account has a real address.",
+      detail: `recipient of email job '${jobId}' is a placeholder address`,
+    });
+  }
   // Asked the same way `runSend` asks it, kind included. An operator retrying a failed magic link to
   // somebody who unsubscribed from a newsletter must not be told the address is unreachable — the send
   // would go through, so refusing it here would be this capability inventing a block of its own.
@@ -156,24 +158,17 @@ export async function retryJob(deps: RetryDeps, jobId: string): Promise<RetryRes
       // re-arming a `scheduled` job to a `sendAt` that is already in the past would say the same thing
       // less clearly, and re-deriving a `timezone` job's local slot would move the send to tomorrow.
       //
-      // With no binding it is `undispatched` instead — the same word `enqueueEmail` writes for the very
-      // same env (pithy-sh/pithy#410). One deployment must not have two names for one configuration
-      // fact: `pending` here would tell an operator their click queued a send while an enqueue two
-      // lines away was recording that this composition can start none. The scheduler claims either, so
-      // the retry is deferred and not dropped.
+      // With no binding it is `undispatched` instead, the same word `enqueueEmail` writes for the same env:
+      // `pending` would tell an operator their click queued a send that this composition cannot start. The
+      // scheduler claims either, so the retry is deferred and not dropped.
       status: deps.sender ? "pending" : "undispatched",
       sendAt: SQLiteDate.encode(deps.now),
       attempts: 0,
       updatedAt: SQLiteDate.encode(deps.now),
-      // **`createdAt` is reset too, and it is load-bearing.** The scheduler's safety net for an
-      // immediate job is `status = 'pending' AND createdAt <= now - graceMs`, and that grace exists so a
-      // job that has just been dispatched by whoever wrote it is not re-dispatched while its own
-      // Workflow is still starting. A retried row's original `createdAt` is by definition old, so
-      // leaving it would give the row *zero* grace: the next cron tick would claim it and dispatch a
-      // second send Workflow for a job this function had already dispatched successfully. `runSend`
-      // short-circuits only on `sent`/`canceled`, so both instances would render and send, and the
-      // recipient would get two copies. Re-stamping it puts the retry inside the same window a fresh
-      // enqueue gets, which is exactly what a retry is.
+      // **`createdAt` is reset too, and it is load-bearing.** The scheduler re-drives a `pending` job whose
+      // `createdAt` is older than its grace and whose batch is not alive. Between this write and the `create` below
+      // the batch does not exist yet, so a row that kept its old `createdAt` could be claimed by a tick in that gap
+      // and sent twice. `runSend` short-circuits only on `sent` and `canceled`, so it would not stop the second copy.
       createdAt: SQLiteDate.encode(deps.now),
     })
     .where("id", "=", jobId)

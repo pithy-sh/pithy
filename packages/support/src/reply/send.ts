@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
-import { normalizeAddress } from "@pithy-sh/core/src/address/address";
+import { isPlaceholderAddress, normalizeAddress } from "@pithy-sh/core/src/address/address";
 import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
 import { commandName } from "@pithy-sh/core/src/cli/command";
 import type { Logger } from "@pithy-sh/core/src/logger/logger";
@@ -49,8 +49,9 @@ import { claimedSenders, replyFromName } from "./fromName";
  *   Email Routing takes over a zone's MX, so a project already running mail on that domain cannot
  *   receive support replies without disturbing everything else on it — and a fallback conditioned on
  *   mail being *impossible* is unreachable by exactly the adopter who most wants this.
- * - **There is nothing to send with.** No address a reply could come back to, or no email capability
- *   composed at all. Storing the answer beats refusing it, because the person can still read it.
+ * - **Mail cannot carry it.** No address a reply could come back to, no email capability composed at
+ *   all, or a submitter whose account address is a placeholder with no mailbox behind it. Storing the
+ *   answer beats refusing it, because the person can still read it.
  *
  * An `email` thread never takes it. Its sender has no read-back — there is no session, only an
  * address — so an answer stored there is one nobody would ever see, and a missing reply address on a
@@ -215,10 +216,12 @@ export async function sendReply(deps: ReplyDeps, input: ReplyInput): Promise<Rep
   const enqueue = deps.enqueue;
 
   // The one decision in this function. An `app` thread has a second destination — the submitter's own
-  // read-back — so it takes in-app delivery whenever the adopter asked for it, and whenever there is
-  // nothing to send with. An `email` thread has only the one, so a missing address there is still a
-  // misconfiguration to fail on rather than an answer to file where its reader cannot reach it.
-  const deliverable = enqueue !== undefined && replyTo !== null && replyTo !== undefined;
+  // read-back — so it takes in-app delivery whenever the adopter asked for it, and whenever mail
+  // cannot carry it: nothing to send with, or a placeholder address with no mailbox to send to. An
+  // `email` thread has only the one, so a missing address there is still a misconfiguration to fail on
+  // rather than an answer to file where its reader cannot reach it.
+  const deliverable =
+    enqueue !== undefined && replyTo !== null && replyTo !== undefined && !isPlaceholderAddress(thread.fromAddress);
   const inApp = thread.channel === "app" && (deps.config.reply.deliverInApp || !deliverable);
 
   // One branch, so that refusing and sending are the same decision. Split into a guard block and a

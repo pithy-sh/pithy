@@ -5,115 +5,98 @@ import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
 import type { AuthContext, BetterAuthPlugin, OAuthProvider } from "better-auth";
 import { APIError, getOAuthState } from "better-auth/api";
 import { correlation, emitDenied } from "../audit/emit";
+import type { GuestFlow } from "../guest/flow";
+import { sealIdentity } from "../guest/held";
+import type { ProvenIdentity } from "../guest/identity";
 import { NEUTRAL_PROVIDER_REFUSAL } from "../http/providerRefusal";
+import { HANDOFF_CHALLENGE_PARAM, HANDOFF_CODE_PARAM, isHandoffChallenge } from "../token/handoff";
 import { PROVIDER_SIGN_IN_GATE_ID } from "./pluginPolicy";
 
 /**
- * One answer for both provider sign-in refusals, decided before Better Auth branches (#625).
+ * One answer for both provider sign-in refusals, decided before Better Auth branches.
  *
- * ## Reach, first, because that is the claim
+ * ## What it protects
  *
- * This plugin decorates `getUserInfo` on **every provider object Better Auth already built** — the live
- * `ctx.socialProviders` array, wrapped rather than replaced. So the guarantee is: **on the OAuth redirect
- * callback, for every provider this instance serves, rows 3 and 4 below are refused with one answer, and
- * neither `account_not_linked` nor `signup_disabled` is produced at all.**
- *
- * It does not reach three things, named here rather than left for a ninth round to find:
- *
- * - **`POST /sign-in/social` carrying an `idToken`** (`api/routes/sign-in.mjs:154-200`). That request
- *   returns before `generateState`, so there is no OAuth state and the gate cannot tell it from
- *   `/link-social`'s own id-token branch, which must be passed through. It reaches the same two codes.
- *   The mitigating fact is that it requires a provider-signed, audience-bound assertion of the address,
- *   so it is not an address an attacker picks — which is why the claim above says *the redirect
- *   callback* and not *provider sign-in*.
- * - **A plugin that calls `handleOAuthUserInfo` outside the redirect callback.** `plugins/one-tap/index.mjs:64`
- *   resolves a verified Google id token through Google's own `getUserInfo` with no OAuth state, which
- *   this gate passes through, or builds the user info itself when Google is not configured;
- *   `plugins/oauth-proxy/index.mjs:127` lifts it out of an encrypted proxy payload. The kit composes
- *   neither. `./refusalTransport` is where a composed plugin is ruled on.
- * - **An adopter plugin that replaces `ctx.socialProviders` in its own `init`.** Kit plugins run first
- *   by contract (`./auth.ts` composes them ahead of the adopter's), so the wrap is installed before
- *   anything an adopter adds — but the plugin contract permits the replacement and nothing can detect
- *   it from in here. Same class of escape `./refusalTransport` already exists to bound.
- *
- * ## The defect
- *
- * Signing in with a provider while not signed in has four outcomes, and the first two are untouched by
- * everything below:
+ * Signing in with a provider while not signed in has four outcomes:
  *
  * | # | Situation | Outcome |
  * | --- | --- | --- |
  * | 1 | The provider identity is already attached to an account | Signs in |
  * | 2 | Not attached, and the provider's **verified** address matches an account | Links and signs in |
  * | 3 | Not attached, address unverified at the provider, an account exists there | Refused |
- * | 4 | Not attached, no account at that address | Refused |
+ * | 4 | Not attached, no account at that address, and none may be created | Refused |
  *
- * Rows 3 and 4 differ only in whether a row exists at an address **the caller chose**, and Better Auth
- * answers them with two different codes — `account_not_linked` (`oauth2/link-account.mjs:142`, returned
- * only inside `if (dbUser)`) and `signup_disabled` (`:257`, the `else` of that same branch). Both reach
- * the browser as `?error=<code>`. That is an account-enumeration oracle needing one provider account,
- * none on the target, and no page render.
+ * Rows 3 and 4 differ only in whether a row exists at an address **the caller chose**. Better Auth answers them with
+ * two codes, `account_not_linked` and `signup_disabled`, so anybody with one provider account could ask which addresses
+ * have an account here.
  *
- * ## Why here, and not on the way out
+ * ## Reach
  *
- * Eight earlier rounds rewrote the response instead. Each closed one transport and the next found
- * another, and the last keyed on a value `callbackURL` supplies, so it rewrote *successful* sign-ins.
- * By the time a response exists the fact that distinguished the two cases is gone and what is left is
- * partly the caller's. `getUserInfo` is the last seam that holds the fact itself: `callback.mjs:120`
- * calls it, `:172` calls `handleOAuthUserInfo`, and **nothing between them reads a user row** — so a refusal thrown
- * here means neither of those two lines is ever reached and there is no pair left to collapse.
+ * `getUserInfo` is wrapped on every provider object in the live `ctx.socialProviders`. **On the OAuth redirect
+ * callback, for every provider this instance serves, rows 3 and 4 are refused with one answer, and neither code is
+ * produced.**
  *
- * ## Why a wrapper, and not a `getUserInfo` supplied in the config block
+ * With guests on, the gate decides two more sign-ins:
  *
- * `options.getUserInfo` short-circuits each provider's own resolver on its first line
- * (`social-providers/google.mjs:118`, `facebook.mjs:93`, `apple.mjs:62`, `github.mjs:65`,
- * `microsoft-entra-id.mjs:99`), so supplying one means reimplementing the profile fetch it replaced —
- * Google's id-token decode, Facebook's access-token-owner check. `./githubUserInfo.ts` already records
- * what that costs: replacing GitHub's resolver silently dropped `name` and `image`, which had to be
- * re-derived. Wrapping calls the dependency's own resolver and reads its result, so nothing is
- * reimplemented and nothing reconstructed.
+ * - **A guest's**, on the redirect callback and on `POST /sign-in/social` with an `idToken`. `gateGuest` rules on it.
+ *   An unverified address gets one answer whether or not it has an account.
+ * - **A native app's**, when its `callbackURL` carries a handoff challenge and the provider verified an address nobody
+ *   holds. `holdForApp` seals the identity and redirects with a one-time code. No account is opened until the app
+ *   trades it.
  *
- * **And it is the wrapping that makes the predicate read the right flag.** `mapProfileToUser` is applied
- * *inside* each provider's own `getUserInfo` — every one of the five spreads `...userMap` over the
- * `emailVerified` it computed — so the value this module reads is by construction the **effective** flag.
- * Facebook is the trap that makes this load-bearing: it sits outside `trustedProviders` like GitHub, but
- * `./auth.ts` asserts its address as verified with a documented reason, and its OAuth response carries no
- * `email_verified` claim at all. A predicate reading the raw provider payload would see nothing, conclude
- * unverified, and refuse a Facebook sign-in that works today. From in here the raw payload is not even in
- * scope to read by mistake.
+ * It does not reach:
+ *
+ * - **`POST /sign-in/social` with an `idToken` when the caller is not a guest.** That request has no OAuth state, so
+ *   the gate cannot tell it from `/link-social`'s id-token branch, which must pass. Better Auth's answer still tells
+ *   rows 3 and 4 apart. The request needs a provider-signed assertion of the address for this app, so the caller cannot
+ *   pick any address they like.
+ * - **A plugin that calls `handleOAuthUserInfo` outside the redirect callback**, as `one-tap` and `oauth-proxy` do. The
+ *   kit composes neither. `./refusalTransport` is where a composed plugin is ruled on.
+ * - **An adopter plugin that replaces `ctx.socialProviders` in its own `init`.** Kit plugins run first, so such a
+ *   plugin drops the wrap, and nothing here can detect it.
+ *
+ * ## Why `getUserInfo`
+ *
+ * It is the last seam before Better Auth reads a user row. By the time a response exists, the fact that separated rows
+ * 3 and 4 is gone, and part of what is left is the caller's own `callbackURL`.
+ *
+ * It is wrapped rather than supplied as `options.getUserInfo`, which would replace each provider's own profile fetch
+ * and the checks inside it: Google's id-token decode, Facebook's access-token-owner check.
+ *
+ * The wrap also reads the **effective** `emailVerified`, because each provider applies `mapProfileToUser` inside its
+ * own `getUserInfo`. Facebook depends on this: `./auth.ts` asserts its address as verified and its raw payload carries
+ * no such claim, so a check on the raw payload would refuse a sign-in that is allowed.
  */
 
 /**
- * What the trail records, which is the half the browser does not get.
- *
- * Two values, because the whole point is that the distinction survives *server-side*. They are the kit's
- * own words rather than Better Auth's two codes: those codes are no longer produced anywhere, and
- * recording a string the dependency can no longer emit would send the next reader looking for it.
+ * What the trail records, which is the half the browser does not get. These are the kit's own words, not Better Auth's
+ * two codes, because the gate refuses before either is produced.
  */
 export const PROVIDER_SIGN_IN_REFUSAL_REASONS = {
   /** Row 3: an account exists at the address the provider asserted, and nothing licensed a link to it. */
   accountExists: "unlinked_identity_account_exists",
   /** Row 4: no account at that address, and this attempt may not create one. */
   noAccount: "unlinked_identity_no_account",
+  /** The guest that started the sign-in was suspended before it came back. */
+  guestSuspended: "auth/account_suspended",
 } as const;
 
 /** What the gate needs from the instance: the audit seam, and enough of the request to attribute a row. */
 export interface ProviderSignInGateDeps {
-  /** Audit seam — where the true reason for a refusal goes, since the browser no longer gets it. */
+  /** Audit seam: where the true reason for a refusal goes, since the browser does not get it. */
   emit: AuditEmit;
   /**
-   * This request's headers, for the `ip` and `user-agent` every other denial row carries.
+   * This request's headers, for the `ip` and `user-agent` every other denial row carries. `getUserInfo` is handed the
+   * OAuth tokens and nothing else, so they come from where the instance is built, per request (`../http/resolve.ts`).
+   * Without them a refused sign-in could not be counted per caller.
    *
-   * **Threaded rather than read from the flow, and it has to be.** `getUserInfo` is handed the OAuth
-   * tokens and nothing else — no request, no endpoint context — so the only way this correlation reaches
-   * the row is from where the instance is built, which is per request (`../http/resolve.ts`). Without it
-   * these refusals would be the one kind of denial in the trail that cannot be counted per caller, which
-   * is most of what a trail of refused sign-ins is for.
-   *
-   * `undefined` where no request built the instance — a seed, a test harness — and `correlation` already
-   * answers that with two absent fields rather than a throw.
+   * `undefined` where no request built the instance: a seed, a test harness.
    */
   headers: Headers | undefined;
+  /** What this request does for a guest who signs in with a provider. Absent where no request built the instance. */
+  flow: GuestFlow | undefined;
+  /** Keep a native sign-in's identity until the app trades its code. Present only with guests on. */
+  holdIdentity: HoldIdentity | undefined;
 }
 
 /** The token bag Better Auth hands `getUserInfo`, named off the dependency so it cannot drift. */
@@ -121,6 +104,12 @@ type UserInfoToken = Parameters<OAuthProvider["getUserInfo"]>[0];
 
 /** What `getUserInfo` answers: the mapped user and the raw profile, or `null`. */
 type UserInfoResult = Awaited<ReturnType<OAuthProvider["getUserInfo"]>>;
+
+/** The state a provider's callback came back with, or null outside one. */
+type OAuthState = Awaited<ReturnType<typeof getOAuthState>>;
+
+/** Store a sealed identity against an app's challenge, and answer the one-time code for it. */
+export type HoldIdentity = (held: { sealed: string; challenge: string }) => Promise<string>;
 
 /**
  * Build the redirect a refusal leaves by.
@@ -136,19 +125,16 @@ type UserInfoResult = Awaited<ReturnType<OAuthProvider["getUserInfo"]>>;
  * The value being appended to is the OAuth state's own `errorURL`, which is where `redirectOnError`
  * reads it from too, and which `../http/errorCallbackUrl` has already normalized on the way in.
  */
-function refusalRedirect(errorURL: string): APIError {
+function refusalRedirect(errorURL: string, code: string): APIError {
   const separator = errorURL.includes("?") ? "&" : "?";
-  const query = new URLSearchParams({ error: NEUTRAL_PROVIDER_REFUSAL }).toString();
+  const query = new URLSearchParams({ error: code }).toString();
   return new APIError("FOUND", undefined, new Headers({ location: `${errorURL}${separator}${query}` }));
 }
 
 /**
- * The refusal when the state carried no `errorURL` to redirect to.
- *
- * Unreachable on the callback — `parseState` fills `errorURL` from `onAPIError.errorURL` or
- * `${baseURL}/error` before it returns (`oauth2/state.mjs:61`) — and written anyway, because the
- * alternative to a refusal with nowhere to send it is passing the attempt through, which is the one
- * direction this module must never fail in.
+ * The refusal when there is no `errorURL` to redirect to. That is a guest's id-token sign-in, which has no OAuth state.
+ * On the callback `parseState` always fills `errorURL`, and a state without one is still refused: passing the attempt
+ * through is the one direction this module must never fail in.
  */
 function refusalWithoutRedirect(): APIError {
   return new APIError("FORBIDDEN", {
@@ -160,18 +146,14 @@ function refusalWithoutRedirect(): APIError {
 /**
  * Is this provider identity already attached to some account here? Row 1.
  *
- * **Keyed on `(providerId, accountId)`, which is Better Auth's own account key.** 1.7.0–1.7.2 keyed an
- * account on `(issuer, accountId)` instead, and this gate read the wider pair rather than copy how Better
- * Auth derived an issuer. 1.7.3 reverted to the 1.6 model (better-auth/better-auth#11153), and the lookup
- * the callback makes is now `findAccountOwnerByKey({ providerId, accountId })` (`link-account.mjs:80`), so
- * the two ask the same question of the same columns (#787). A false match here would pass the attempt
- * through and let Better Auth decide, which is the safe direction; a false *miss* is what would be
- * dangerous, and an identical key cannot cause one.
+ * **Keyed on `(providerId, accountId)`, the key Better Auth's callback looks an account up by.** The two must match. A
+ * false match only passes the attempt through for Better Auth to decide. A false miss would refuse somebody whose
+ * provider is attached.
  *
  * It reads no address and no verified flag, which is what keeps an `allowDifferentEmails` link signing in.
  *
- * `ctx.adapter` rather than a Kysely query: the adapter already maps `account` to `pithyAuthAccounts`
- * and camelCase to snake_case, and a query written here would be a second spelling of that mapping.
+ * `ctx.adapter` rather than a Kysely query: the adapter already maps `account` to `pithyAuthAccounts` and camelCase to
+ * snake_case, and a query written here would be a second spelling of that mapping.
  */
 async function identityAlreadyAttached(
   ctx: AuthContext,
@@ -195,11 +177,10 @@ async function identityAlreadyAttached(
 }
 
 /**
- * Decide one social sign-in callback: pass it through, or refuse it identically whichever row it is.
+ * Decide one provider sign-in: pass it through, refuse it identically whichever row it is, or hold it for a native app.
  *
- * **Scope first, then decide, and the default is pass-through**, because pass-through is today's
- * behavior and is the only safe mispredict: an attempt this lets past is one Better Auth then rules on
- * exactly as it does now.
+ * **The default is pass-through**, because Better Auth then rules on the attempt itself. A refusal needs a reason; a
+ * pass does not.
  */
 async function gateProviderSignIn(args: {
   ctx: AuthContext;
@@ -210,29 +191,28 @@ async function gateProviderSignIn(args: {
 }): Promise<void> {
   const { ctx, provider, token, result, deps } = args;
 
-  // No OAuth state: `/link-social` and `/account-info` with an id token (`api/routes/account.mjs:172`,
-  // `:604`), which never generate one, and `/sign-in/social`'s own id-token branch, which returns before
-  // `generateState`. The first two must be untouched — linking from inside the account is a different
-  // flow with both sides already proven — and the third is the uncovered path named in the reach section.
-  //
-  // **`getOAuthState()` throws where no request state was established**, which is every caller reaching
-  // a provider object by hand rather than through an endpoint (`to-auth-endpoints.mjs:52` wraps them
-  // all, `auth.api.*` included). Deliberately not caught: a missing store cannot be a callback today,
-  // and swallowing it would turn a dependency that stopped establishing one into a silent pass-through
-  // instead of a loud failure. There is no such caller in this kit.
+  // **`getOAuthState()` throws where no request state was established**, which is a caller reaching a provider object
+  // by hand rather than through an endpoint. Deliberately not caught: swallowing it would turn a dependency that
+  // stopped establishing one into a silent pass-through instead of a loud failure.
   const state = await getOAuthState();
+  const link = nativeLink(state);
+  // The browser that ends a native sign-in says nothing about the app, so a guest named by its state is not read:
+  // the app's own request names the guest when it trades the code.
+  const guest = link.native ? null : ((await deps.flow?.providerGuest(state)) ?? null);
+  if (guest !== null && !isLinking(state)) {
+    if (guest.suspended) return refuseSuspendedGuest(deps, state);
+    return gateGuest({ ...args, guest: guest.id, state });
+  }
+  // No OAuth state: `/link-social` and `/account-info` with an id token, which must be untouched because both sides are
+  // already proven, and `/sign-in/social` with one from a caller who is not a guest, which the reach section names.
   if (state === null) return;
 
-  // The link flow, which cannot be forged. `generateState` builds `{ ...options.additionalData, …,
-  // link: options?.link, … }` (`oauth2/state.mjs:22-32`): the caller's `additionalData` is spread
-  // **first** and `link` is assigned last, so a `/sign-in/social` always overwrites an injected `link`
-  // with `undefined`, which `JSON.stringify` then drops from both the database and cookie strategies.
-  // Verified, load-bearing, and planted against — the gate keys on this field.
-  if (state.link !== undefined && state.link !== null) return;
+  // The link flow, which cannot be forged: `generateState` spreads the caller's `additionalData` first and assigns
+  // `link` last, so a `/sign-in/social` always overwrites an injected `link` with `undefined`.
+  if (isLinking(state)) return;
 
-  // No address at all. Better Auth answers `email_not_found` from `callback.mjs:168`, which is the same
-  // string on both sides of the fork, so there is nothing here to collapse and nothing to decide. The
-  // kit's own GitHub resolver fails closed to exactly this shape (`./githubUserInfo.ts`).
+  // No address at all. Better Auth answers `email_not_found` whether or not an account exists, so there is nothing to
+  // hide. The kit's own GitHub resolver fails closed to this shape (`./githubUserInfo.ts`).
   const email = result.user.email;
   if (!email) return;
 
@@ -241,62 +221,167 @@ async function gateProviderSignIn(args: {
 
   const local = await ctx.internalAdapter.findUserByEmail(email);
 
-  // Row 2, as the two halves of `link-account.mjs:139` — read from the dependency's own resolved values
-  // rather than restated. `emailVerified` here is the **effective** flag: this is the return of the
-  // provider's own `getUserInfo`, so `mapProfileToUser` has already run and Facebook's forced `true` is
-  // already in it.
+  // Row 2, as `handleOAuthUserInfo` decides it, read from the dependency's own resolved values. `emailVerified` is the
+  // effective flag, so Facebook's forced `true` is already in it.
   //
-  // The third half of that condition, `requireLocalEmailVerified && !dbUser.user.emailVerified`, is
-  // mirrored rather than assumed away. It is the corner the issue names: without it, a local row with
-  // `emailVerified: false` would be read as row 2, passed through, and refused by Better Auth as
-  // `account_not_linked` — the oracle intact in a corner. The kit's own doors cannot write such a row
-  // (passwordless sign-up writes `true`; `isUnverifiedSignup` refuses any unverified social create), and
-  // that assertion is tested — but mirroring costs one clause and does not depend on the assertion
-  // holding for an adopter's plugin.
+  // The local row's own flag is part of that decision. Without it, a local row with `emailVerified: false` would be
+  // passed through as row 2 and refused by Better Auth as `account_not_linked`, which reveals the account. The kit's
+  // own doors write no such row, but an adopter's plugin may.
   const providerVouches = ctx.trustedProviders.includes(provider.id) || result.user.emailVerified === true;
   const requireLocalEmailVerified = ctx.options.account?.accountLinking?.requireLocalEmailVerified ?? true;
   const localVouches = !requireLocalEmailVerified || local?.user.emailVerified === true;
   if (local && providerVouches && localVouches) return;
 
-  // Rows 3 and 4. **Refuse only where Better Auth certainly would**, or a legitimate sign-up dies:
-  // `allowSignUp` defaults to true (`../capability.ts`), so a verified address with no account is an
-  // ordinary sign-up on the default configuration and a blanket "neither row 1 nor row 2" would turn
-  // every first provider sign-up into a refusal. Three ways the refusal is certain:
+  // A verified address nobody holds, signed in to from a native app: held, so the app's own request can say whether a
+  // guest is adding it. This comes before the refusal because the trade applies the provider's sign-up policy itself.
+  if (local === null && result.user.emailVerified === true && link.challenge !== null && deps.holdIdentity) {
+    throw await holdForApp({
+      ctx,
+      provider,
+      token,
+      result,
+      hold: deps.holdIdentity,
+      link: link.url,
+      challenge: link.challenge,
+    });
+  }
+  // Rows 3 and 4. **Refuse only where Better Auth certainly would**, or an ordinary first sign-up is refused too. Three
+  // ways it is certain:
   //
-  // - **A local row exists.** Better Auth never creates a user when one matched, and row 2 has just
-  //   failed, so `link-account.mjs:142` is where that attempt ends.
-  // - **Sign-up is disabled for this provider** — `provider.options.disableSignUp`, which is the kit's
-  //   own `signUpOption()` output (`./auth.ts`) read back off the object rather than restated.
-  //   `callback.mjs:181` also ORs in `disableImplicitSignUp && !requestSignUp`; ignoring that half is
-  //   deliberate, since the kit never sets it and ignoring it can only cause a pass-through.
+  // - **A local row exists.** Better Auth never creates a user when one matched, and row 2 has just failed.
+  // - **Sign-up is disabled for this provider**, read back off the object `signUpOption()` wrote to (`./auth.ts`).
+  //   Better Auth also honors `disableImplicitSignUp`, which the kit never sets; ignoring it only passes through.
   // - **The address is not verified**, which the kit's own `user.create.before` hook refuses anyway.
   const certain = local !== null || provider.options?.disableSignUp === true || result.user.emailVerified !== true;
   if (!certain) return;
 
-  // The true reason, server-side, where the acceptance criteria want it and the browser does not get it.
-  // Emitted before the throw so the trail holds the attempt whether or not anything logs the refusal;
-  // `emitDenied` swallows its own failure by contract.
+  await refuse(deps, state, local !== null);
+}
+
+/**
+ * Refuse, with one answer for the browser and the true reason on the trail. Recorded before the throw, so the trail
+ * holds the attempt whether or not anything logs it; `emitDenied` swallows its own failure by contract.
+ */
+async function refuse(deps: ProviderSignInGateDeps, state: OAuthState, accountExists: boolean): Promise<never> {
   await emitDenied(deps.emit, {
     ...correlation(deps.headers),
-    detail: local ? PROVIDER_SIGN_IN_REFUSAL_REASONS.accountExists : PROVIDER_SIGN_IN_REFUSAL_REASONS.noAccount,
+    detail: accountExists ? PROVIDER_SIGN_IN_REFUSAL_REASONS.accountExists : PROVIDER_SIGN_IN_REFUSAL_REASONS.noAccount,
   });
-  const errorURL = typeof state.errorURL === "string" ? state.errorURL : undefined;
-  throw errorURL ? refusalRedirect(errorURL) : refusalWithoutRedirect();
+  const errorURL = typeof state?.errorURL === "string" ? state.errorURL : undefined;
+  throw errorURL ? refusalRedirect(errorURL, NEUTRAL_PROVIDER_REFUSAL) : refusalWithoutRedirect();
+}
+
+/**
+ * Refuse a guest suspended while it was at the provider. Merging it would move what it holds out of reach of the
+ * suspension. This is the browser's redirect only: a native app names its guest when it trades the code, by a session
+ * the suspension has ended, so that trade is one with no guest.
+ */
+async function refuseSuspendedGuest(deps: ProviderSignInGateDeps, state: OAuthState): Promise<never> {
+  const reason = PROVIDER_SIGN_IN_REFUSAL_REASONS.guestSuspended;
+  await emitDenied(deps.emit, { ...correlation(deps.headers), detail: reason });
+  if (typeof state?.errorURL === "string") throw refusalRedirect(state.errorURL, reason);
+  throw new APIError("FORBIDDEN", { code: "auth/account_suspended", message: "This account is suspended." });
+}
+
+/** Whether this flow links a provider to an account from inside it. */
+function isLinking(state: OAuthState): boolean {
+  return state?.link !== undefined && state.link !== null;
+}
+
+/**
+ * What the sign-in's `callbackURL` says about where it ends: whether that is a native app, and the handoff challenge
+ * it carried when that is well formed.
+ */
+function nativeLink(
+  state: OAuthState,
+): { native: boolean; url: URL; challenge: string } | { native: boolean; url: URL | null; challenge: null } {
+  let url: URL;
+  try {
+    url = new URL(String(state?.callbackURL));
+  } catch {
+    return { native: false, url: null, challenge: null };
+  }
+  const challenge = url.searchParams.get(HANDOFF_CHALLENGE_PARAM);
+  const native = challenge !== null || !/^https?:$/.test(url.protocol);
+  return challenge !== null && isHandoffChallenge(challenge)
+    ? { native, url, challenge }
+    : { native, url, challenge: null };
+}
+
+/**
+ * Decide a provider sign-in a guest made. The provider proves the email or it proves nothing: a provider trusted by
+ * name to link by address is still held to its own verified flag here, because the guest's account would take the
+ * address as its own.
+ */
+async function gateGuest(args: {
+  ctx: AuthContext;
+  provider: OAuthProvider;
+  token: UserInfoToken;
+  result: NonNullable<UserInfoResult>;
+  deps: ProviderSignInGateDeps;
+  guest: string;
+  state: OAuthState;
+}): Promise<void> {
+  const { ctx, provider, token, result, deps, guest, state } = args;
+  const { flow } = deps;
+  const { email, emailVerified, name, image } = result.user;
+  if (!flow || !email) return;
+  if (await identityAlreadyAttached(ctx, provider, token, result.data)) return flow.join(guest);
+  const holder = async () => (await ctx.internalAdapter.findUserByEmail(email.toLowerCase()))?.user;
+  let owner = await holder();
+  if (emailVerified !== true) return refuse(deps, state, owner !== undefined);
+  // Given even where this provider may open no account: the guest's is open already.
+  if (owner === undefined && (await flow.give(guest, { email, name, image }))) return;
+  // Somebody took the email between the two statements, and theirs is the account to sign in to.
+  owner ??= await holder();
+  if (owner?.emailVerified !== true) return refuse(deps, state, owner !== undefined);
+  flow.join(guest);
+}
+
+/**
+ * Keep a verified identity nobody has for the app that asked, and answer the redirect that carries its code. No
+ * account is opened yet: {@link ProvenIdentity} says why.
+ */
+async function holdForApp(args: {
+  ctx: AuthContext;
+  provider: OAuthProvider;
+  token: UserInfoToken;
+  result: NonNullable<UserInfoResult>;
+  hold: HoldIdentity;
+  link: URL;
+  challenge: string;
+}): Promise<APIError> {
+  const { ctx, provider, token, result, hold, link, challenge } = args;
+  const sealed = await sealIdentity(ctx, {
+    providerId: provider.id,
+    accountId: String(await provider.accountSubject({ tokens: token, profile: result.data })),
+    email: String(result.user.email).toLowerCase() as ProvenIdentity["email"],
+    name: (result.user.name || null) as ProvenIdentity["name"],
+    image: (result.user.image ?? null) as ProvenIdentity["image"],
+    accessToken: (token.accessToken ?? null) as ProvenIdentity["accessToken"],
+    refreshToken: (token.refreshToken ?? null) as ProvenIdentity["refreshToken"],
+    idToken: (token.idToken ?? null) as ProvenIdentity["idToken"],
+    accessTokenExpiresAt: token.accessTokenExpiresAt ?? null,
+    refreshTokenExpiresAt: token.refreshTokenExpiresAt ?? null,
+    scope: token.scopes?.join(",") ?? null,
+  });
+  const target = new URL(link);
+  target.searchParams.delete(HANDOFF_CHALLENGE_PARAM);
+  target.searchParams.set(HANDOFF_CODE_PARAM, await hold({ sealed, challenge }));
+  const headers = new Headers({ location: target.href, "cache-control": "no-store", "referrer-policy": "no-referrer" });
+  return new APIError("FOUND", undefined, headers);
 }
 
 /**
  * The kit's provider sign-in gate, as a Better Auth plugin.
  *
- * `init` is handed the live `AuthContext` — `runPluginInit` runs after `create-context.mjs` has built
- * every provider and stored the finished array on `ctx.socialProviders`, and `Object.assign`s whatever
- * the plugin returns. So this is the one seam that reaches **all** providers without naming any of them:
- * a provider an adopter's config adds later is wrapped by the same loop.
+ * `init` is handed the live `AuthContext`, with every provider already built on `ctx.socialProviders`, so the loop
+ * reaches all of them without naming any.
  *
- * **`ctx.internalAdapter` is read at call time and never captured**, because `runPluginInit` *replaces*
- * `context.internalAdapter` after the plugin loop (`context/helpers.mjs:47`). Capturing it in `init`
- * would hold the pre-hook adapter. `ctx.trustedProviders` is closed over, which is sound while the kit's
- * own value is the static `["google", "apple"]` it sets in `./auth.ts`; `auth/base.mjs` recomputes it on
- * a per-request clone, so this would need revisiting if it ever became a function of the request.
+ * **`ctx.internalAdapter` is read at call time and never captured**, because `runPluginInit` replaces it after the
+ * plugin loop, and the one `init` sees was built before the plugins' database hooks were added. `ctx.trustedProviders`
+ * is closed over, which is sound while `./auth.ts` sets a static list. Better Auth recomputes a list that is a function
+ * of the request on a per-request clone, which this would not see.
  */
 export function providerSignInGate(deps: ProviderSignInGateDeps): BetterAuthPlugin {
   return {

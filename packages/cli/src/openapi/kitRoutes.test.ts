@@ -76,6 +76,11 @@ const ROUTE_VARIANTS: readonly Composition[] = [
     environment: "prod",
     compose: () => auth({ baseURL: ORIGIN, methods: { emailOtp: false } }),
   },
+  {
+    name: "auth with guests and no email code",
+    environment: "prod",
+    compose: () => auth({ baseURL: ORIGIN, methods: { guest: true, emailOtp: false } }),
+  },
   { name: "auth at another base path", environment: "prod", compose: () => auth({ baseURL: ORIGIN, basePath: "/id" }) },
   { name: "storage moved", environment: "prod", compose: () => storage({ basePath: "/files", sharePath: "/share" }) },
   {

@@ -1574,6 +1574,22 @@
       "remedy": "Run the `fix` command"
     },
     {
+      "code": "auth/guest_merge_failed",
+      "status": 500,
+      "exitClass": "failed",
+      "exit": 1,
+      "retryable": false,
+      "remedy": "Read the error"
+    },
+    {
+      "code": "auth/guest_required",
+      "status": 403,
+      "exitClass": "precondition",
+      "exit": 3,
+      "retryable": false,
+      "remedy": "Run the `fix` command"
+    },
+    {
       "code": "auth/handle_charset",
       "status": 400,
       "exitClass": "usage",

@@ -55,9 +55,9 @@ import type {
  * English emails" needs to see whether they ever chose, and null — never chosen — is the answer half
  * the time. It is a preference, not a credential.
  *
- * Where the account stands is projected too (#813), judged at `now`: the listing does not filter a suspended or
- * deleted account out, so without it a pane sees the person and cannot tell whether to offer suspend or reinstate.
- * Not the reason and not who acted — those are the trail's.
+ * Where the account stands is projected too, judged at `now`: the listing does not filter a suspended or deleted
+ * account out, so without it a pane cannot tell whether to offer suspend or reinstate. Not the reason and not who
+ * acted: those are the trail's.
  */
 export function userView(user: User, now: Date): AdminUserView {
   return {
@@ -70,12 +70,13 @@ export function userView(user: User, now: Date): AdminUserView {
     createdAt: user.createdAt.toISOString(),
     updatedAt: user.updatedAt.toISOString(),
     ...standingView(accountStanding(user, now)),
+    isGuest: user.isGuest ?? false,
   };
 }
 
 /**
- * Where an account stands, as the wire carries it (#813) — the organization view's shape: the state, the end of a
- * suspension in force, and the last day a deletion can be undone. Read through `accountStanding`, the function
+ * Where an account stands, as the wire carries it: the state, the end of a suspension in force, and the last day
+ * a deletion can be undone. The organization view has the same shape. Read through `accountStanding`, the function
  * every enforcement point reads, so a suspension past its end reads `active` here exactly as it does at the door.
  */
 export function standingView(
@@ -137,8 +138,8 @@ export function deviceView(device: Device): AdminDeviceView {
 }
 
 /**
- * One verification ledger row, as a management client sees it (#829). `state` is judged at `now`, the moment the
- * read took, so it agrees with the counts beside it.
+ * One verification ledger row, as a management client sees it. `state` is judged at `now`, the moment the read
+ * took, so it agrees with the counts beside it.
  */
 export function verificationView(row: VerificationOutcome, now: Date): AdminVerificationView {
   return {
@@ -154,8 +155,8 @@ export function verificationView(row: VerificationOutcome, now: Date): AdminVeri
 }
 
 /**
- * The suspension projection (#621): the suspension the transition left in force, and the sessions the route
- * revoked after it. Dates cross as ISO-8601, like every other response here.
+ * The suspension projection: the suspension the transition left in force, and the sessions the route revoked
+ * after it. Dates cross as ISO-8601, like every other response here.
  */
 export function suspensionView(
   userId: string,
@@ -173,7 +174,7 @@ export function suspensionView(
   };
 }
 
-/** The reinstatement projection (#621). A call that found no suspension in force is `unchanged`. */
+/** The reinstatement projection. A call that found no suspension in force is `unchanged`. */
 export function reinstatementView(userId: string, result: LifecycleTransition): AdminUserReinstateResponse {
   return {
     userId,
@@ -187,8 +188,8 @@ export function reinstatementView(userId: string, result: LifecycleTransition): 
 export type PurgeDisposition = AdminUserDeleteResponse["purge"];
 
 /**
- * The deletion projection (#622): the deletion the transition left in force, the sessions the route revoked
- * after it, and what became of the purge.
+ * The deletion projection: the deletion the transition left in force, the sessions the route revoked after it,
+ * and what became of the purge.
  */
 export function deletionView(
   userId: string,
@@ -210,12 +211,12 @@ export function deletionView(
   };
 }
 
-/** The restoration projection (#622). A call that found the account not deleted is `unchanged`. */
+/** The restoration projection. A call that found the account not deleted is `unchanged`. */
 export function restorationView(userId: string, result: RestoreTransition): AdminUserRestoreResponse {
   return { userId, state: result.state, outcome: result.changed ? "restored" : "unchanged" };
 }
 
-/** The self-service deletion projection (#622). */
+/** The self-service deletion projection. */
 export function accountDeletionView(result: DeleteTransition): AccountDeleteResponse {
   return { state: "deleted", purgeAfter: result.purgeAfter.toISOString(), mailed: result.mailed };
 }
@@ -226,10 +227,10 @@ function iso(date: Date | null | undefined): string | null {
 }
 
 /**
- * What auth holds about one account, as its export carries it (#622) — the person's own data, projected through
- * the same views a support pane sees, so a session token, a provider token and a push token are absent here by
- * the same construction that keeps them out of every other response. The operator who made a transition is
- * theirs to disclose, not the person's, so the history carries the kind of actor and not its id.
+ * What auth holds about one account, as its export carries it: the person's own data, projected through the same
+ * views a support pane sees, so a session token, a provider token and a push token are absent here as they are
+ * from every other response. The operator who made a transition is theirs to disclose, not the person's, so the
+ * history carries the kind of actor and not its id.
  */
 export function authUserExportView(input: {
   /** The instant the export was taken, which its `state` is judged at. */
@@ -272,7 +273,7 @@ export function authUserExportView(input: {
   };
 }
 
-/** The export document (#622): who it is about, when it was read, and every capability's part. */
+/** The export document: who it is about, when it was read, and every capability's part. */
 export function exportView(
   userId: string,
   exportedAt: Date,

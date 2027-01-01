@@ -402,7 +402,7 @@ Then store the credentials as the `auth-google-credentials` secret and redeploy.
 
 Turnstile is correctness here, not polish.
 
-When your project composes `@pithy-sh/turnstile`, `@pithy-sh/auth` automatically gates its magic-link and OTP send routes with the humanity check — no wiring, no opt-in. A sign-in form that does not render the widget therefore **cannot sign anyone in**: the request arrives without a token and is refused. This is why the widget is part of the scaffolded screen rather than something to add later.
+When your project composes `@pithy-sh/turnstile`, `@pithy-sh/auth` automatically gates its magic-link and OTP send routes, and guest sign-in where it is on, with the humanity check — no wiring, no opt-in. A sign-in form that does not render the widget therefore **cannot sign anyone in**: the request arrives without a token and is refused. This is why the widget is part of the scaffolded screen rather than something to add later.
 
 Two boundaries the stub respects:
 
@@ -646,7 +646,7 @@ The screens are the DOM set's, in React Native primitives, under the same file n
 
 **Turnstile runs in a WebView on a phone.** The app draws no widget of its own. It loads the Worker's `GET /turnstile/widget` in `react-native-webview`, a page on the Worker's own origin that renders the login widget for that environment and posts the solved token back, and sends it where the Worker reads it. The WebView loads nothing but that page and Cloudflare's challenge, and drops a message from any other page. The prod widget's allowed hostnames must include the Worker's origin, or production refuses the challenge. The web build renders the widget into the page.
 
-**A phone attests where the environment takes it.** Where auth's config has an attestation block for the build's environment, the generated config's `auth.<env>.attestation` names its mode and which platforms can pass by attesting, and the email send asks the Worker for a challenge and sends the platform's proof in the `x-pithy-attestation` header instead of a Turnstile token. No WebView renders. [`packages/auth/docs/attestation.md`](../packages/auth/docs/attestation.md) is the server side.
+**A phone attests where the environment takes it.** Where auth's config has an attestation block for the build's environment, the generated config's `auth.<env>.attestation` names its mode and which platforms can pass by attesting, and every gated request, the email send among them, asks the Worker for a challenge and sends the platform's proof in the `x-pithy-attestation` header instead of a Turnstile token. No WebView renders. [`packages/auth/docs/attestation.md`](../packages/auth/docs/attestation.md) is the server side.
 
 | Where | What the app sends |
 |---|---|
@@ -657,6 +657,8 @@ The screens are the DOM set's, in React Native primitives, under the same file n
 | A phone that cannot attest when it tries, such as Android without Google Play services | `client/attestation_unavailable` on that send, then Turnstile for the rest of the launch. |
 
 `src/attestation.ts` makes that choice when the app loads, and falls back to Turnstile when the device fails to attest. `@expo/app-integrity` is the app's own dependency, at `~57.0.2`, the release line versioned with Expo SDK 57; Expo's `bundledNativeModules.json` does not list it, so the scaffold pins it; `@pithy-sh/auth` takes the platform as an injected adapter and never depends on it, so a web-only or server-only project installs nothing for attestation. An enforcing environment adds App Attest's entitlement to `app.config.ts`, `development` for every build but `prod`; enable App Attest on the App ID before a store build.
+
+**A guest on first launch.** With `methods.guest` on in the Worker's config, call `signInAsGuest()` from `src/session.tsx` when the app starts. It keeps a session the phone already holds, and opens a guest account when there is none, attesting as the table says. Pass it a solved Turnstile check as `gate` for the web build. When the guest wants an email, `requestGuestEmail` from `@pithy-sh/auth/src/client/api` mails the code and `confirmGuestEmail` in `src/session.tsx` takes it and holds the new session. A redirect sign-in carries the guest too. No guest screen is scaffolded: that screen is yours. The scaffolded home hides a guest's placeholder address. [`packages/auth/docs/guest-accounts.md`](../packages/auth/docs/guest-accounts.md) is the server side.
 
 **A refused send names the gate.** On the phone and on the web, the sign-in and code screens show the gate's sentence and its code, `turnstile/failed`, `turnstile/missing_token`, `auth/attestation_failed`, `auth/attestation_missing` or `auth/attestation_config`, and, on a phone, `client/attestation_unavailable` when the device would not attest and nothing was sent. The form stays. Every other answer goes on to the inbox or the code screen as before, so no answer tells a registered address from another. A caller reads the same code off the send's `AuthResult`; `isGateRefusal` in `@pithy-sh/auth/src/client/api` says whether it is the gate's.
 

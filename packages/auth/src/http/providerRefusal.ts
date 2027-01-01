@@ -2,98 +2,36 @@
 // SPDX-License-Identifier: MIT
 
 /**
- * One answer for every refusal the user table decided, on every transport the kit can hold (#625).
+ * One answer for every social sign-in refusal the user table decided.
  *
- * ## This is the second line now, and the first one is upstream
+ * ## What it protects
  *
- * `../instance/providerSignInGate` decides a refused provider sign-in **before** Better Auth branches,
- * so `account_not_linked` and `signup_disabled` — the pair this module was written for — are no longer
- * produced anywhere on the redirect callback. The roster below still carries them, because a roster
- * whose completeness is gated against the dependency's own error tables has to name every code the
- * dependency can emit, not every code the kit can currently reach.
+ * A refused social sign-in redirects to the adopter's `errorCallbackURL` with `?error=<code>`. Some of those codes
+ * can only be produced when a row exists at the address the provider handed over, and some only when none does. A
+ * caller who can tell the two apart has an account-enumeration oracle that needs one provider account and no account
+ * on the target. So the question a code has to answer is not "is this sentence sensitive" but "could the Worker
+ * have produced it without looking in its own user table". Every code that fails it leaves as
+ * {@link NEUTRAL_PROVIDER_REFUSAL}, and {@link CollapsedRefusal}'s `reason` keeps the real one for the audit trail.
  *
- * **What is left for this module is the rest of the roster**, and it is not nothing: `unable_to_create_user`
- * and `validation_context_missing` are raised inside `createUser`, which is the no-row side, and
- * `INVALID_PROFILE_FIELD` on the matched-row side — all three downstream of a gate decision the gate
- * passed through, because passing through is what it does whenever Better Auth might have succeeded.
- * So both ends stay: the gate stops the pair being produced, and this checks what the dependency
- * answered against the roster.
+ * ## Reach
  *
- * ## Reach, stated before the argument, because six rounds have turned on this
+ * This module reads one thing: the `Location` header of the Response `instance.handler()` returned. A refusal that
+ * leaves through that header is collapsed, from the kit's own routes and from any composed plugin.
  *
- * This module reads exactly one thing: the `Location` header of the Response `instance.handler()`
- * returned. So the guarantee is **a refusal that leaves this Worker through that header is collapsed** —
- * which covers the kit's own routes, because Better Auth's social callback answers that way, and covers
- * any composed plugin that answers refusals through `Location` too.
+ * It cannot reach a code that a plugin moved into a response body. `../instance/refusalTransport` refuses the known
+ * plugins that do so, `oauthPopup()` among them, at composition. **An adopter's own plugin doing the same is not
+ * detectable at `auth()` and is not covered.**
  *
- * It does not cover a plugin that replaces the callback's response with something else. There is no way
- * for a header rewrite to reach a code that is now in a body, so the guarantee is bounded at the other
- * end instead: `../instance/refusalTransport` refuses such a plugin at composition, by a reviewed roster
- * whose completeness is gated against the dependency's own sources. `oauthPopup()` is the shipped
- * instance and is refused. **An adopter's own plugin doing the same thing is not detectable at `auth()`
- * and is not covered** — that residue is named here rather than left for a seventh round to find.
+ * ## The two guards upstream, and why this one stays
  *
- * ## The defect
+ * `../instance/providerSignInGate` decides a refused provider sign-in before Better Auth branches, so the kit does
+ * not produce `account_not_linked` or `signup_disabled` on the redirect callback. It passes through whenever Better
+ * Auth might succeed, and codes raised after that, `unable_to_create_user` and `INVALID_PROFILE_FIELD` among them,
+ * are collapsed only here.
  *
- * A refused social sign-in redirects to the adopter's `errorCallbackURL` with `?error=<code>`, and two
- * of those codes are decided by **whether a row exists at the address the provider handed over**:
- *
- * | Code | Emitted only when |
- * | --- | --- |
- * | `account_not_linked` | a user row **did** match (`better-auth/dist/oauth2/link-account.mjs:142`) |
- * | `signup_disabled` | **no** row matched (`:257`) |
- *
- * Both leave through one line — `redirectOnError(result.error.split(" ").join("_"))`,
- * `dist/api/routes/callback.mjs:197` — so from outside the Worker they are one question with two
- * answers. Press the provider button, read the `Location` header, repeat: an account-enumeration oracle
- * needing one GitHub account, no account on the target, and no page render. It works against the
- * configuration the kit's own security guidance recommends (`allowSignUp: false`, #554), so the
- * projects that followed the advice are the exposed ones.
- *
- * ## Two more producers, found by asking the question instead of reading the issue
- *
- * The issue named two codes and cleared `EMAIL_NOT_VERIFIED` as "the provider's own state". The *text*
- * is the provider's state; its **reachability** is not. The kit throws it from `user.create.before`
- * (`instance/auth.ts`), and creating a user is something the callback only ever attempts when no row
- * matched. So with sign-up permitted — the default — the pair is `account_not_linked` against
- * `EMAIL_NOT_VERIFIED`, and it is the same oracle wearing a different name. Measured, not reasoned:
- * `providerRefusal.workers.test.ts` drives both sign-up policies. `unable_to_create_user` sits on the
- * same side of the same branch and joins them.
- *
- * That is why this module is a **roster with a verdict per code** rather than a pair of strings. The
- * question a code has to answer is not "is this sentence sensitive" but "could the Worker have produced
- * it without looking in its own user table".
- *
- * ## Why this is the kit's job and not an adopter's
- *
- * An adopter can only put middleware in front of the same Response and rewrite the header — collapsing
- * the code *and losing the reason with it*. Held here, at the one place the capability hands a Better
- * Auth response back, both halves survive: the browser gets one code, and {@link CollapsedRefusal}'s
- * `reason` says which refusal it really was, for `handleBetterAuth` to put on the audit trail.
- * Composing `auth` is the whole of what an adopter does to get it, and there is no option to forget.
- *
- * ## This module is the second line of defense, not the only one
- *
- * It reads the `Location` a refused callback answered with — which is the output of
- * `redirectOnError` (`callback.mjs:78`), built on a value the caller supplied. 1.7.1 concatenated it raw;
- * 1.7.11 parses it with `new URL` in `@better-auth/core`'s `appendQueryParams`, which sets the query
- * before any fragment and throws on a `//` or `/\` input. It was walked around twice on 1.7.1, and the second bypass
- * was the diagnosis: **every input shape where that construction and this parsing disagree is another one**, so patching the parsing
- * again only moves the report later. `./errorCallbackUrl` therefore guards the value on the way *in*,
- * and by the time this module runs the string being parsed is one the kit produced.
- *
- * **Both stay.** That module decides what the dependency is handed; this one still checks what it
- * answered. An input guard that depends on out-guessing a dependency's string handling is exactly what
- * round 3 exists to stop relying on — so the guess is made once, about a value the kit then owns, and
- * checked again here against the roster. Neither is asked to carry the whole load.
- *
- * ## And the third line is not a guard at all
- *
- * Round 6 found a refusal that needs no malformed input: a composed `oauthPopup()` turns the callback's
- * redirect into a 200 HTML page carrying the code in its body, and neither guard above can see a header
- * that was never sent. Guarding a sixth channel would have been the same move a sixth time. Instead the
- * composition is refused — `../instance/refusalTransport` — and this module's claim is bounded to what it
- * can actually hold. See the reach section at the top; it is the contract, not a caveat.
+ * `./errorCallbackUrl` guards the URL the redirect is built on, because every input shape the dependency's URL
+ * building and this parsing read differently is a bypass. This module still checks what the dependency answered, so
+ * neither guard depends on predicting its string handling alone.
  */
 
 /**
@@ -120,25 +58,19 @@ interface RefusalVerdict {
 /**
  * Every `error` code reachable on the social callback's redirect, with its verdict.
  *
- * **Completeness is gated, which is what keeps this from being a list of forbidden strings.**
- * `providerRefusal.test.ts` reads Better Auth's own `OAUTH_CALLBACK_ERROR_CODES`, scans the
- * `result.error` literals out of `link-account.mjs`, and scans the `new APIError(…, { code })` sites in
- * both codebases — `better-auth`'s on the callback's path and the kit's across this whole package,
- * because `callback.mjs:192` re-emits *anything* thrown inside `handleOAuthUserInfo` as `?error=`. Every
- * code any of them can produce must appear here. A dependency bump that adds one turns that red, and
- * somebody writes a verdict for it. So the roster records a *review*, and the review cannot silently fall
- * behind the thing it reviews.
+ * **Completeness is gated.** `providerRefusal.test.ts` reads Better Auth's own `OAUTH_CALLBACK_ERROR_CODES`, scans
+ * the `result.error` literals out of `link-account.mjs`, and scans the `new APIError(…, { code })` sites in both
+ * codebases, because `callback.mjs` re-emits anything thrown inside `handleOAuthUserInfo` as `?error=`. Every code
+ * any of them can produce must appear here, whether or not the kit can currently reach it, so a dependency bump
+ * that adds one fails until somebody writes its verdict.
  *
- * **Off-roster codes travel, and that is a decision rather than an oversight.** Collapsing the unknown
- * would be the safer default for our own codes and the wrong one overall: `callback.mjs:85` forwards the
- * provider's own `error` parameter verbatim, and RFC 6749 §4.1.2.1 leaves that an open set. A reader who
- * pressed Cancel at GitHub would get `provider_sign_in_refused` — "we could not sign you in" for an act
- * they know perfectly well they performed — and every adopter screen that reads `access_denied` would go
- * quiet. Nothing in that set can be decided by our user table, because it is decided before this Worker
- * looks at anything. The completeness gate is what covers the half that can.
+ * **Off-roster codes travel, on purpose.** `callback.mjs` forwards the provider's own `error` parameter verbatim,
+ * and RFC 6749 §4.1.2.1 leaves that an open set. Collapsing the unknown would tell a reader who pressed Cancel at
+ * the provider that sign-in failed, and would hide `access_denied` from every adopter screen that reads it. None of
+ * those codes can be decided by our user table, because they are decided before this Worker looks at anything.
  */
 const PROVIDER_REFUSAL_VERDICTS: Readonly<Record<string, RefusalVerdict>> = {
-  // ── Decided by the user table. These are the defect. ───────────────────────────────────────────
+  // ── Decided by the user table. ─────────────────────────────────────────────────────────────────
   account_not_linked: {
     collapse: true,
     why: "link-account.mjs:142 — returned only inside `if (dbUser)`, so it is literally the statement that a row matched.",
@@ -177,6 +109,11 @@ const PROVIDER_REFUSAL_VERDICTS: Readonly<Record<string, RefusalVerdict>> = {
   "auth/account_deleted": {
     collapse: false,
     why: "The same hook, for an account inside its purge window, and the same reasoning: it is reached only after the caller authenticated as the account, so it names the state of their own account to them.",
+  },
+
+  "auth/guest_merge_failed": {
+    collapse: false,
+    why: "The kit's own `session.create.before` and `after` hooks, when the app's `mergeGuest` or the guest's deletion fails. The session belongs to an account the caller has just proved they hold, so nothing is told to somebody probing an address, and the person has to hear that signing in again is the remedy.",
   },
 
   // ── The caller's own request, or the provider's. Nothing to do with our rows. ──────────────────
@@ -331,42 +268,27 @@ export interface CollapsedRefusal {
  * collapsing `error` — which is nearly all of them, including every successful sign-in, since a
  * completed callback redirects to `callbackURL` with no `error` at all.
  *
- * **`undefined` also for a callback answered with no `Location` at all**, which is what a composed plugin
- * that replaced the response leaves behind. That is not this function failing open by oversight: a code
- * moved into a body is not reachable from a header rewrite, so the composition is refused at `auth()`
- * instead (`../instance/refusalTransport`). The module docblock's reach section is the whole claim.
+ * **`undefined` also for a callback answered with no `Location` at all**, which is what a composed plugin that
+ * replaced the response leaves behind. `../instance/refusalTransport` refuses that composition at `auth()` instead;
+ * the module docblock's reach section is the whole claim.
  *
- * **`error_description` goes with it.** Nothing sets one for these today, and a description is a whole
- * sentence written by whoever raises the code next — so it is dropped rather than carried past a header
- * that was just made deliberately uninformative.
+ * **`error_description` goes with it.** A description is a whole sentence written by whoever raises the code, so it
+ * is dropped rather than carried past a header that was just made deliberately uninformative.
  *
- * **Set-Cookie is re-attached one header at a time.** A callback response expires the state cookie, and
- * folding several cookies into one comma-joined header is how a browser that would have accepted them
- * silently keeps them instead.
+ * **Set-Cookie is re-attached one header at a time.** A callback response expires the state cookie, and a browser
+ * does not read several cookies folded into one comma-joined header.
  *
  * ## Two things the caller chooses, and neither may choose the answer
  *
- * The `Location` this reads is built from `errorCallbackURL`, which arrives in the body of
- * `POST /sign-in/social`. An earlier draft read it as though Better Auth had built the whole thing, and
- * both halves of that assumption were wrong:
+ * The `Location` this reads is built from `errorCallbackURL`, which arrives in the body of `POST /sign-in/social`:
  *
- * - **It need not be absolute.** `api/middlewares/origin-check.mjs` passes `allowRelativePaths: true`,
- *   `matchesOriginPattern` admits `/path?query`, `oauth2/state.mjs` stores the value as a bare
- *   `z.string().optional()`, and `redirectOnError` keeps it root-relative. So a relative `Location` is a
- *   supported answer, and returning `undefined` to one sent the true code to the browser and wrote no
- *   audit row.
- * - **`error` need not be the only one.** `redirectOnError` *appends* `&error=<code>`. An
- *   `errorCallbackURL` ending `?error=access_denied` therefore answers
- *   `?error=access_denied&error=account_not_linked`, and `searchParams.get` reads the planted value.
+ * - **It need not be absolute.** Better Auth accepts a root-relative `errorCallbackURL` and `redirectOnError` keeps
+ *   it root-relative, so a relative target is resolved against the request the way a browser resolves it.
+ * - **`error` need not be the only one.** `redirectOnError` keeps the query already there, so a target can answer
+ *   `?error=access_denied&error=account_not_linked`. Every `error` value is put to the roster, not the first.
  *
- * So: a relative target is resolved against the request the way a browser resolves it, and **every**
- * `error` value is put to the roster rather than the first.
- *
- * **Both of those shapes are now refused or normalized before the flow starts** (`./errorCallbackUrl`),
- * and this handling stays anyway — the collapse still has to work on a `Location` whose `errorURL`
- * came from `defaultErrorURL` rather than from a caller, and on whatever a future dependency writes
- * there. What it cannot do is be the only guard: the third bypass was a fragment, and a fragment is
- * precisely the shape a query parser cannot see. That is the whole argument for the other end.
+ * `./errorCallbackUrl` refuses or normalizes both shapes before the flow starts. They are handled here as well
+ * because `errorURL` can also come from `defaultErrorURL`, which no caller's request supplied.
  *
  * @param requestUrl The absolute URL of the request being answered — the callback's own, which a relative
  *   `Location` resolves against. Callers pass `c.req.raw.url`.

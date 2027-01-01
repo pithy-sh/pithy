@@ -4,6 +4,7 @@
 import { JsonDate } from "@pithy-sh/core/src/data/codecs";
 import { MAX_PAGE_SIZE } from "@pithy-sh/core/src/data/cursor";
 import { freeText } from "@pithy-sh/core/src/http/freeText";
+import { pii } from "@pithy-sh/core/src/privacy/classes";
 import { z } from "zod";
 import { DevicePlatform } from "../data/device";
 import { VerificationState, VerificationType } from "../data/verificationOutcome";
@@ -61,6 +62,23 @@ export const HandoffExchangeBody = z
   })
   .describe("The code a native app trades for its session after a redirect sign-in, with the verifier that binds it.");
 export type HandoffExchangeBody = z.output<typeof HandoffExchangeBody>;
+
+/** `POST {base}/guest/email/request`: the email a guest wants on its account. */
+export const GuestEmailRequestBody = z
+  .object({
+    email: pii(z.email()).describe("The email to add. A code is mailed to it."),
+  })
+  .describe("The email a guest wants to add.");
+export type GuestEmailRequestBody = z.output<typeof GuestEmailRequestBody>;
+
+/** `POST {base}/guest/email/confirm`: the email again, and the code mailed to it. */
+export const GuestEmailConfirmBody = z
+  .object({
+    email: pii(z.email()).describe("The email the code was mailed to."),
+    code: z.string().min(1).max(32).describe("The one-time code from the mail."),
+  })
+  .describe("The email a guest is adding and the code that proves it.");
+export type GuestEmailConfirmBody = z.output<typeof GuestEmailConfirmBody>;
 
 /** `POST {base}/attestation/ios/keys`: an App Attest key and Apple's attestation of it. */
 export const AppAttestKeyBody = z

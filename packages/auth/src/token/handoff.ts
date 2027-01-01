@@ -21,7 +21,8 @@ import type { AuthDatabase } from "../data/tables";
  *
  * **Only the code's SHA-256 is stored.** The code carries 256 random bits, so a lookup by its digest leaks
  * nothing a timing comparison could, and a read of the table yields nothing anybody can redeem. The row
- * names the session by id, never by token, so the table holds no credential at all.
+ * names the session by id, never by token, and an identity waiting for its app is sealed under the session secret,
+ * so the table holds no credential anybody can read.
  *
  * **The code is bound to the app that started the sign-in**, the way RFC 7636 binds an authorization code. The
  * app makes a random verifier, sends its S256 challenge with the sign-in, and presents the verifier with the
@@ -34,6 +35,12 @@ import type { AuthDatabase } from "../data/tables";
  * also deletes a bounded batch of lapsed codes, so codes nobody traded do not pile up.
  */
 export const HANDOFF_TTL_SECONDS = 60;
+
+/** The deep-link query parameter the one-time code travels in. */
+export const HANDOFF_CODE_PARAM = "code";
+
+/** The `callbackURL` query parameter the app's S256 challenge travels in. */
+export const HANDOFF_CHALLENGE_PARAM = "handoff_challenge";
 
 /** The most lapsed codes one issue deletes. The next issue takes the rest. */
 export const HANDOFF_SWEEP_LIMIT = 50;
@@ -62,16 +69,36 @@ export function handoffChallengeOf(verifier: string): Promise<string> {
   return sha256Base64Url(new TextEncoder().encode(verifier));
 }
 
-/** What a code's row holds in its `value`: the session it stands for and the challenge its verifier must meet. */
+const Challenge = z
+  .string()
+  .regex(CHALLENGE_SHAPE)
+  .describe("The S256 challenge the app sent with the sign-in. The trade's verifier must hash to it.");
+
+/**
+ * What a code's row holds in its `value`: what it stands for and the challenge its verifier must meet. Usually a
+ * session. With guests on, a provider sign-in with an email nobody has waits as the identity itself, because only
+ * the app's own request can say whether a guest is adding it.
+ */
 export const StoredHandoff = z
-  .object({
-    sessionId: z.string().describe("The id of the session the code stands for. Never its token."),
-    challenge: z
-      .string()
-      .regex(CHALLENGE_SHAPE)
-      .describe("The S256 challenge the app sent with the sign-in. The trade's verifier must hash to it."),
-  })
-  .describe("A handoff code's row value: the session and the challenge that binds the code to one app.");
+  .union([
+    z
+      .object({
+        sessionId: z.string().describe("The id of the session the code stands for. Never its token."),
+        emailed: z
+          .literal(true)
+          .optional()
+          .describe("Set when a mailed link opened the session. Such a sign-in never merges a guest."),
+        challenge: Challenge,
+      })
+      .describe("A session that exists already."),
+    z
+      .object({
+        identity: z.string().describe("The provider identity, sealed under the session secret."),
+        challenge: Challenge,
+      })
+      .describe("A provider identity no account holds yet."),
+  ])
+  .describe("A handoff code's row value: what the code stands for and the challenge that binds it to one app.");
 export type StoredHandoff = z.output<typeof StoredHandoff>;
 
 /** The `value` column as a handoff: JSON text in SQLite, validated both ways. */
@@ -88,7 +115,8 @@ export interface IssuedHandoff {
  * for the audit trail; the caller answers every refusal the same way.
  */
 export type HandoffRedemption =
-  | { readonly ok: true; readonly sessionId: string }
+  | { readonly ok: true; readonly sessionId: string; readonly emailed?: true | undefined }
+  | { readonly ok: true; readonly identity: string }
   | { readonly ok: false; readonly reason: HandoffRefusal };
 
 /** Why a code was refused. `malformed` is a verifier outside RFC 7636's shape, which no challenge was made from. */
@@ -123,17 +151,18 @@ async function sweepLapsed(db: AuthDatabase, now: Date): Promise<void> {
 }
 
 /**
- * Issue a code for a session that already exists, bound to the S256 challenge the app sent. A challenge of any
+ * Issue a code for a session, or for a sealed identity, bound to the S256 challenge the app sent. A challenge of any
  * other shape throws: an unbound code is never written.
  */
 export async function issueHandoff(
   db: AuthDatabase,
-  input: { sessionId: string; challenge: string; now: Date },
+  input: ({ sessionId: string; emailed?: true | undefined } | { identity: string }) & { challenge: string; now: Date },
 ): Promise<IssuedHandoff> {
   if (!isHandoffChallenge(input.challenge)) {
     throw new InternalError({ detail: "a handoff code was asked for without an S256 challenge to bind it to" });
   }
   await sweepLapsed(db, input.now);
+  const { now: _, ...stored } = input;
   const code = randomCode();
   const expiresAt = new Date(input.now.getTime() + HANDOFF_TTL_SECONDS * 1000);
   await db
@@ -142,7 +171,7 @@ export async function issueHandoff(
       Verification.encode({
         id: crypto.randomUUID(),
         identifier: await identifierOf(code),
-        value: z.string().parse(StoredHandoffValue.encode({ sessionId: input.sessionId, challenge: input.challenge })),
+        value: z.string().parse(StoredHandoffValue.encode(stored)),
         expiresAt,
         createdAt: input.now,
         updatedAt: input.now,
@@ -176,5 +205,7 @@ export async function redeemHandoff(
   if (!timingSafeEqual(await handoffChallengeOf(input.verifier), stored.challenge)) {
     return { ok: false, reason: "mismatch" };
   }
-  return { ok: true, sessionId: stored.sessionId };
+  return "identity" in stored
+    ? { ok: true, identity: stored.identity }
+    : { ok: true, sessionId: stored.sessionId, ...(stored.emailed ? { emailed: true } : {}) };
 }

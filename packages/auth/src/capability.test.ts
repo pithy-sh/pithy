@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { resolveClientProjection } from "@pithy-sh/core/src/capability/client";
 import { CapabilityManifest } from "@pithy-sh/core/src/capability/manifest";
-import { InternalError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import { InternalError, PithyError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import { effectiveRetention, subjectClasses } from "@pithy-sh/core/src/retention/composed";
 import type { SecretRegistryEntry } from "@pithy-sh/secrets/src/registry";
 import { turnstile } from "@pithy-sh/turnstile/src/capability";
@@ -13,6 +13,7 @@ import type { BetterAuthPlugin } from "better-auth";
 // The barrel, for this one only: `better-auth` publishes no `./plugins/oauth-popup` export entry.
 import { oauthPopup } from "better-auth/plugins";
 import { admin } from "better-auth/plugins/admin";
+import { anonymous } from "better-auth/plugins/anonymous";
 import { magicLink } from "better-auth/plugins/magic-link";
 import { organization } from "better-auth/plugins/organization";
 import { describe, expect, expectTypeOf, test } from "vitest";
@@ -78,6 +79,7 @@ describe("auth capability", () => {
       "0009_attestation_challenges",
       "0010_app_attest_keys",
       "0011_retained_basis_key",
+      "0013_guest",
     ]);
     // A second migration never gets a second order. Renumbering would rename `0300_auth_0001_init`, and
     // Kysely would then read every applied auth migration as unapplied and run it again.
@@ -153,6 +155,12 @@ describe("auth capability", () => {
     expect(cap.authConfig.google.allowSignUp).toBe(true);
   });
 
+  test("guests are off by default, and cannot be on where nobody may sign up", () => {
+    expect(build().authConfig.methods.guest).toBe(false);
+    expect(build({ methods: { guest: true } }).authConfig.methods.guest).toBe(true);
+    expect(() => build({ methods: { guest: true }, disableSignUp: true })).toThrow(/methods\.guest.*disableSignUp/);
+  });
+
   test("each provider toggle flips to enabled when set", () => {
     const cap = build({ facebook: { enabled: true }, github: { enabled: true } });
     expect(cap.authConfig.facebook.enabled).toBe(true);
@@ -165,6 +173,21 @@ describe("auth capability", () => {
 
 // What an adopter can add, what they cannot displace, and what happens to the tables either way.
 describe("additional Better Auth plugins", () => {
+  test("the anonymous plugin is refused by name, guests on or off, and the refusal says what to set instead", () => {
+    for (const guest of [false, true]) {
+      try {
+        build({ plugins: [anonymous()], methods: { guest } });
+        throw new Error("auth() took the plugin");
+      } catch (error) {
+        expect(error).toBeInstanceOf(PithyError);
+        const { message, action } = (error as PithyError).payload;
+        expect(message).toContain("methods.guest");
+        expect(message.length).toBeLessThan(160);
+        expect(action).toContain("docs/guest-accounts.md");
+      }
+    }
+  });
+
   test("a project that adds none is byte-identical to before — the kit's own chain, no extensions", () => {
     const cap = build();
     expect(Object.keys(cap.databases?.app?.migrations ?? {})).toEqual([
@@ -179,6 +202,7 @@ describe("additional Better Auth plugins", () => {
       "0009_attestation_challenges",
       "0010_app_attest_keys",
       "0011_retained_basis_key",
+      "0013_guest",
     ]);
     expect(cap.extensions).toEqual([]);
   });
@@ -197,6 +221,7 @@ describe("additional Better Auth plugins", () => {
       "0009_attestation_challenges",
       "0010_app_attest_keys",
       "0011_retained_basis_key",
+      "0013_guest",
       "0002_plugin_organization",
     ]);
   });
@@ -315,7 +340,7 @@ describe("auth client projection", () => {
       providerSignUp: { google: true, apple: true, facebook: true, github: true, microsoft: true },
       otpLength: 6,
       signUpEnabled: true,
-      methods: { magicLink: true, emailOtp: true },
+      methods: { magicLink: true, emailOtp: true, guest: false },
     });
   });
 
@@ -323,9 +348,10 @@ describe("auth client projection", () => {
     expect(resolveClientProjection(build({ methods: { magicLink: false } }), context).methods).toEqual({
       magicLink: false,
       emailOtp: true,
+      guest: false,
     });
     expect(resolveClientProjection(build({ methods: { magicLink: false, emailOtp: false } }), context).methods).toEqual(
-      { magicLink: false, emailOtp: false },
+      { magicLink: false, emailOtp: false, guest: false },
     );
   });
 

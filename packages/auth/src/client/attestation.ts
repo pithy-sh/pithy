@@ -12,8 +12,8 @@ import {
 import type { SecureStore } from "./bearer";
 
 /**
- * A native app's attestation on the two send routes: a challenge from the Worker, the platform's assertion over
- * that challenge and the send's exact body, and the one header that carries both.
+ * A native app's attestation on a gated route: a challenge from the Worker, the platform's assertion over that
+ * challenge and the request's exact body, and the one header that carries both. A send, below, is any such request.
  *
  * **The platform is an injected adapter.** {@link appAttestAttester} and {@link playIntegrityAttester} take
  * `@expo/app-integrity`'s functions as a structural argument, so this package never depends on it: the scaffolded

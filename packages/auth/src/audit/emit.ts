@@ -582,8 +582,9 @@ export async function emitHandoffIssued(
     /** `unbound`: the link carried no challenge to bind a code to. `scheme`: a magic link to a custom scheme. */
     | { outcome: "denied"; reason: "unbound" | "scheme" }
   ) & {
-    userId: string;
-    sessionId: string;
+    /** The account the code stands for, or null for a provider identity no account holds yet. */
+    userId: string | null;
+    sessionId: string | null;
     ip?: string;
     userAgent?: string;
   },
@@ -592,9 +593,10 @@ export async function emitHandoffIssued(
     action: AuthAuditActions.handoffIssued,
     outcome: context.outcome,
     ...(context.outcome === "denied" ? { severity: "warning" as const, metadata: { reason: context.reason } } : {}),
-    actorType: "user",
-    actorId: context.userId,
-    sessionId: context.sessionId,
+    ...(context.userId === null
+      ? { actorType: "anonymous" as const }
+      : { actorType: "user" as const, actorId: context.userId }),
+    ...(context.sessionId === null ? {} : { sessionId: context.sessionId }),
     ip: context.ip,
     userAgent: context.userAgent,
   });

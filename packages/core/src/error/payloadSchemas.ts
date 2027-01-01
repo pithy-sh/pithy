@@ -286,6 +286,32 @@ function build() {
     })
     .describe("The native app attestation gate is misconfigured (500).");
 
+  const AuthGuestRequiredPublic = z
+    .object({
+      code: z
+        .literal("auth/guest_required")
+        .describe(
+          "A route that adds an email to a guest account was called by an account that already has one. Only a guest can add an email this way, and only a guest is ever merged into another account.",
+        ),
+      status: z.literal(403).describe("Forbidden — the account is real and already past being a guest."),
+      ...publicFields,
+    })
+    .describe("The caller is not a guest (403).");
+
+  const AuthGuestMergeFailedPublic = z
+    .object({
+      code: z
+        .literal("auth/guest_merge_failed")
+        .describe(
+          "A guest proved an email that belongs to an account, and the app's own `mergeGuest` hook or the guest's deletion failed. The device stays signed in as the guest and the guest is kept. The proof is spent: ask for a new code, or sign in with the provider again.",
+        ),
+      status: z
+        .literal(500)
+        .describe("Internal Server Error — the app's own hook or this Worker's database failed, not the request."),
+      ...publicFields,
+    })
+    .describe("A guest could not be merged into the account its email belongs to (500).");
+
   const AuthHandleLengthPublic = z
     .object({
       code: z
@@ -2346,6 +2372,8 @@ function build() {
       AuthAttestationMissingPublic,
       AuthAttestationFailedPublic,
       AuthAttestationConfigPublic,
+      AuthGuestRequiredPublic,
+      AuthGuestMergeFailedPublic,
       AuthHandleLengthPublic,
       AuthHandleCharsetPublic,
       AuthHandleTakenPublic,
@@ -2561,6 +2589,12 @@ function build() {
   );
   const AuthAttestationConfig = AuthAttestationConfigPublic.extend(internalFields).describe(
     AuthAttestationConfigPublic.description ?? "",
+  );
+  const AuthGuestRequired = AuthGuestRequiredPublic.extend(internalFields).describe(
+    AuthGuestRequiredPublic.description ?? "",
+  );
+  const AuthGuestMergeFailed = AuthGuestMergeFailedPublic.extend(internalFields).describe(
+    AuthGuestMergeFailedPublic.description ?? "",
   );
   const AuthHandleLength = AuthHandleLengthPublic.extend(internalFields).describe(
     AuthHandleLengthPublic.description ?? "",
@@ -3102,6 +3136,8 @@ function build() {
       AuthAttestationMissing,
       AuthAttestationFailed,
       AuthAttestationConfig,
+      AuthGuestRequired,
+      AuthGuestMergeFailed,
       AuthHandleLength,
       AuthHandleCharset,
       AuthHandleTaken,

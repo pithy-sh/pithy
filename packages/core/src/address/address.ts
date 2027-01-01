@@ -81,3 +81,20 @@ export function parseAddress(value: string | null | undefined): string | undefin
 
   return normalizeAddress(candidate);
 }
+
+/**
+ * Whether an address is a placeholder: one that names an account and no mailbox.
+ *
+ * True when the domain is `invalid` or ends in `.invalid`, the top-level domain RFC 2606 reserves so that it
+ * never resolves. An account with no email is stored under one, because the column needs a unique value. Mail to
+ * it can only bounce, so every sender asks this first.
+ *
+ * Total, like {@link normalizeAddress}: a string with no `@` has no domain, and is not a placeholder.
+ */
+export function isPlaceholderAddress(value: string): boolean {
+  const address = normalizeAddress(value);
+  const at = address.lastIndexOf("@");
+  if (at === -1) return false;
+  const domain = address.slice(at + 1);
+  return domain === "invalid" || domain.endsWith(".invalid");
+}

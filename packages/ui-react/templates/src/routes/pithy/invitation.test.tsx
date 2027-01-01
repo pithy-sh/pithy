@@ -238,3 +238,14 @@ test("an account suspended since the offer was read goes on to the suspended scr
   // Not a document load: nothing is in force, so there is no previous account's data to shed.
   expect(assign).not.toHaveBeenCalled();
 });
+
+test("a guest has no address an invitation is sent to, so they are asked to sign in", async () => {
+  getSession.mockResolvedValue({
+    user: { id: "g1", email: "x1@anonymous.placeholder.invalid", isAnonymous: true },
+  });
+
+  await render();
+
+  expect(host.textContent).not.toContain(".invalid");
+  expect([...host.querySelectorAll("button")].map((each) => each.textContent)).toEqual(["Sign in to accept"]);
+});
