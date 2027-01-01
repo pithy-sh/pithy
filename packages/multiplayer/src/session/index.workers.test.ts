@@ -2,25 +2,27 @@
 // SPDX-License-Identifier: MIT
 
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { sessionIndex } from "../data/sessionStore";
 import { resultStore } from "../data/store";
 import { multiplayerDatabase } from "../data/tables";
 import "../game/builtins";
 import { type GameModel, registerGameModel } from "../game/model";
+import { steppedClock } from "../test-utils/clock";
 import { freshMultiplayerDatabase } from "../test-utils/database";
 import type { MultiplayerSession } from "./durableObject";
 import type { GameSnapshot } from "./state";
 
 /**
- * The session index, written by the session itself (#820): a row when it opens, rewritten as its roster and phase
+ * The session index, written by the session itself: a row when it opens, rewritten as its roster and phase
  * move, and gone when it ends — however it ends. And the close a management client asks for, from the inside.
  */
 
 beforeEach(async () => {
   await freshMultiplayerDatabase(env.DB);
 });
+afterEach(() => void vi.useRealTimers());
 
 /** A table that records who it settled out, so a close can be seen settling every seat. */
 const LEDGERED_TABLE: GameModel = {
@@ -115,10 +117,12 @@ describe("the session index", () => {
   });
 
   test("a session abandoned by its deadline leaves the index", async () => {
+    const clock = steppedClock();
     const { sessionId, stub } = session();
     await run(stub, (s) => s.create(ttt({ turnTimeoutMs: 60_000 }), "x"));
     await run(stub, (s) => s.join("o"));
     expect(await indexed(sessionId)).toBeDefined();
+    clock.advance(60_000);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     expect(await indexed(sessionId)).toBeUndefined();
     expect((await resultStore(env.DB).get(sessionId))?.status).toBe("abandoned");

@@ -16,8 +16,9 @@ import { z } from "zod";
  *
  *   open      → created, waiting for the roster to fill.
  *   active    → the roster is full and play is underway (players committing, or taking turns).
- *   resolved  → the game reached a terminal position and the server computed a result. Terminal.
- *   abandoned → the action deadline passed with the game unfinished. Terminal.
+ *   resolved  → the game reached a terminal position, or a player forfeited by letting its deadline pass. Terminal.
+ *   abandoned → the session ended unfinished: its deadline passed, a scheduled wake kept failing, or a
+ *               management client closed it. Terminal.
  */
 export const SessionPhase = z
   .enum(["open", "active", "resolved", "abandoned"])
@@ -72,7 +73,7 @@ export const SessionView = z
 export type SessionView = z.infer<typeof SessionView>;
 
 /**
- * One session as a management client reads it from its Durable Object (#820): who is in it, where it stands, and
+ * One session as a management client reads it from its Durable Object: who is in it, where it stands, and
  * who is connected. **Never the game's state**: a model's state is hidden information — an opponent's commit, a
  * deck's order — and a console that can read it is a way to cheat. Dates cross as ISO-8601 strings.
  *

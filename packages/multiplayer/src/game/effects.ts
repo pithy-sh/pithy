@@ -56,18 +56,50 @@ export type LedgerEffect =
 /** How a set of effects is settled. */
 export interface LedgerEffectOptions {
   /**
-   * The effects settle a seat out of a session that is ending, so a `release` whose hold no longer exists is
-   * already settled rather than a failure (#820). That is the hold of a person whose ledger rows a purge erased
-   * before it reached their session: refusing it would stop every seat after theirs being settled, and every
-   * retry of the purge, for a hold that can never come back. Only `ledger/hold_not_found` is forgiven, and only
-   * here — anywhere else a release of a hold that does not exist is a model's bug.
+   * The effects settle a player out of a session that is ending, so a `release` with nothing left to release is
+   * already settled rather than a failure. The hold may be gone because a purge erased the person's ledger rows
+   * before it reached their session, or resolved because an attempt that never committed got that far. Refusing
+   * either would keep the session, and every other player's stake, from ever settling. Only a `release` is
+   * forgiven, because it pays nobody, and only here: anywhere else it is a model's bug.
    */
   readonly settlingOut?: boolean;
+  /**
+   * The holds an earlier attempt at these same effects may have resolved. The ledger refuses to resolve a hold
+   * twice, so a replay needs this to tell its own earlier work from a model's bug: a `release` or `capture` of a
+   * hold named here that is no longer open is already settled. Each hold this call resolves, or may have resolved
+   * before an outage, is added, so the caller can store the set for the next attempt even when this one throws.
+   */
+  readonly resolvedHolds?: Set<string>;
 }
 
-/** Whether `error` is the ledger saying the hold a release names does not exist. */
-function isMissingHold(error: unknown): boolean {
-  return error instanceof PithyError && error.payload.code === "ledger/hold_not_found";
+/** Whether `error` is the ledger refusing with `code`. */
+function isRefusal(error: unknown, code: "ledger/hold_not_found" | "ledger/hold_not_open"): boolean {
+  return error instanceof PithyError && error.payload.code === code;
+}
+
+/** The holds a set of effects resolves. */
+export function holdsResolvedBy(effects: readonly LedgerEffect[]): string[] {
+  return effects.flatMap((effect) => (effect.op === "release" || effect.op === "capture" ? [effect.ref] : []));
+}
+
+/** Resolve one hold, treating it as settled where {@link LedgerEffectOptions} says it already is. */
+async function resolveHold(
+  effect: Extract<LedgerEffect, { op: "release" | "capture" }>,
+  options: LedgerEffectOptions,
+  run: () => Promise<unknown>,
+): Promise<void> {
+  const { settlingOut, resolvedHolds } = options;
+  try {
+    await run();
+    resolvedHolds?.add(effect.ref);
+  } catch (error) {
+    const closed = isRefusal(error, "ledger/hold_not_open");
+    if (closed && resolvedHolds?.has(effect.ref)) return;
+    if (settlingOut && effect.op === "release" && (closed || isRefusal(error, "ledger/hold_not_found"))) return;
+    // The ledger's refusals are `PithyError`s. Anything else is an outage, and the write may have landed.
+    if (!(error instanceof PithyError)) resolvedHolds?.add(effect.ref);
+    throw error;
+  }
 }
 
 /**
@@ -105,14 +137,12 @@ export async function applyLedgerEffects(
         await ledger.hold(effect.userId, effect.currency, effect.amount, effect.ref);
         break;
       case "release":
-        try {
-          await ledger.release(effect.ref);
-        } catch (error) {
-          if (!(options.settlingOut && isMissingHold(error))) throw error;
-        }
+        await resolveHold(effect, options, () => ledger.release(effect.ref));
         break;
       case "capture":
-        await ledger.capture(effect.ref, { amount: effect.amount, memo: effect.memo });
+        await resolveHold(effect, options, () =>
+          ledger.capture(effect.ref, { amount: effect.amount, memo: effect.memo }),
+        );
         break;
       case "transfer":
         await ledger.transfer(effect.from, effect.to, effect.currency, effect.amount, effect.ref, {

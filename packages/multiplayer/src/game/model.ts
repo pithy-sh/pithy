@@ -52,6 +52,39 @@ export interface ResolveResult {
   effects?: readonly LedgerEffect[];
 }
 
+/**
+ * Why an active match is ending unfinished: its deadline passed, a wake kept failing, or a management client (or the
+ * purge of a player's account) closed it.
+ */
+export type AbandonReason = "deadline" | "failed-wake" | "operator";
+
+/** How {@link GameModel.onAbandon} settles a match that ends unfinished. */
+export type AbandonResult =
+  | {
+      /**
+       * A player let the clock run out, and another wins for it. Valid only for the `deadline` reason: nobody
+       * forfeits because a wake failed or an operator closed the match, so for those the session refuses it, logs an
+       * error and settles nothing. The match is recorded as `resolved` and publishes to the leaderboard.
+       */
+      kind: "forfeit";
+      /** Who abandoned the match. The session knows only that time ran out; the model knows whose move it was. */
+      forfeitedBy: readonly string[];
+      /** The result. It names a winner who is playing and did not forfeit, and is never a draw. */
+      outcome: ModelOutcome;
+      /** How the stakes are paid. */
+      effects?: readonly LedgerEffect[];
+    }
+  | {
+      /** Every stake goes back to its owner. The match is recorded as `abandoned`, with no winner. */
+      kind: "refund";
+      /** One `release` per open hold. Nothing else is accepted, so a refund can never pay one player from another. */
+      effects: readonly Extract<LedgerEffect, { op: "release" }>[];
+    }
+  | {
+      /** No stake is held. The match is recorded as `abandoned` and no ledger changes. */
+      kind: "nothing";
+    };
+
 /** What a model gets on every call: its validated config, the roster in join/turn order, a clock, and RNG. */
 export interface GameContext<Config> {
   /** The session's id (the DO id, hex). Use it to build stable, idempotent ledger-effect refs. */
@@ -64,8 +97,8 @@ export interface GameContext<Config> {
   now: number;
   /**
    * Server-authoritative, provably-fair randomness — the seeded stream the DO advances and persists. Draw
-   * from it only in `init` and `apply` (the transitions the DO commits); `resolve` and `redact` must stay
-   * pure, or a replay would diverge. A model with no chance (tic-tac-toe) simply never touches it.
+   * from it only in the transitions the DO commits: `init`, `apply`, `onWake`, `onJoin` and `onLeave`. `resolve`,
+   * `redact`, `isComplete`, `nextWakeAt` and `onAbandon` must stay pure, or a replay would diverge. A model with no chance (tic-tac-toe) simply never touches it.
    */
   random: RandomSource;
 }
@@ -91,7 +124,7 @@ export interface GameModel<Config = unknown, State = unknown> {
   /**
    * Whether this model moves balances — emits ledger effects (a bet's hold, a round's payouts). Declared, so a
    * Worker that configures such a game without `@pithy-sh/ledger` composed beside it is refused at assembly,
-   * naming the game, rather than rejecting the first bet (#645 review). `wageringTable` sets it. A model that
+   * naming the game, rather than rejecting the first bet. `wageringTable` sets it. A model that
    * emits effects without declaring it is still refused, loudly, at the first effect — never settled silently.
    */
   movesBalances?: boolean;
@@ -148,6 +181,43 @@ export interface GameModel<Config = unknown, State = unknown> {
    * needs no bookkeeping.
    */
   onLeave?(ctx: GameContext<Config>, state: State, playerId: string): ApplyResult<State>;
+  /**
+   * When the session should next wake this game, in ms since the epoch, or null for never. Pure, and declared
+   * together with {@link onWake}. Optional: a model with neither runs only when a player acts.
+   *
+   * Asked after every change to the state: `init`, `apply`, `onJoin`, `onLeave` and `onWake`. The session arms one
+   * alarm at the earlier of this and the match deadline, in match and table modes, and hibernates until it fires.
+   * This is a schedule, not a tick loop: each wake is a billed request.
+   */
+  nextWakeAt?(ctx: GameContext<Config>, state: State): number | null;
+  /**
+   * The time {@link nextWakeAt} named has come. Advance the state as `apply` does, with no player behind it: draw
+   * randomness, declare ledger effects. In a match, {@link isComplete} is then asked as it is after an action.
+   *
+   * - **Judge the time by `ctx.now`.** A wake can run late. Return the state unchanged when nothing is due.
+   * - **Move the schedule on.** Afterwards {@link nextWakeAt} must be null or later than the time just handled, or
+   *   the wake counts as failed. Handle one due moment per wake; overdue ones run in order, one call each, and all
+   *   of them run before a player's action, join or leave is applied.
+   * - **Build ledger refs from `ctx.sessionId` and the state**, never from `ctx.now`. A wake that fails saves no
+   *   state and runs again with the same state, random stream and `ctx.now`, so the same refs settle once.
+   *
+   * - **Declare a `capture` before the `credit` it pays for.** If the wake is given up on half way, a stake is then
+   *   never paid out without being collected. A hold the wake placed is released.
+   *
+   * A failed wake is retried five times with growing delays, and no action, join or leave is accepted meanwhile.
+   * After that the session is abandoned: a match through {@link onAbandon}, a table through {@link onLeave}.
+   */
+  onWake?(ctx: GameContext<Config>, state: State): ApplyResult<State>;
+  /**
+   * Match mode only: the active match is ending unfinished, for `reason`. Say how to settle it. Pure, and optional:
+   * without it the match ends and no ledger changes.
+   *
+   * **A match that holds stakes needs this.** A ledger hold never expires, so a stake nobody releases stays held.
+   * The effects settle before the session turns terminal, and are replayed with the same refs if that fails.
+   * A dropped connection is not abandonment and never reaches here. A table settles each seat through
+   * {@link onLeave} instead.
+   */
+  onAbandon?(ctx: GameContext<Config>, state: State, reason: AbandonReason): AbandonResult;
 }
 
 /** The registry: game `kind` → its model. Populated with the built-ins and any {@link registerGameModel} adds. */

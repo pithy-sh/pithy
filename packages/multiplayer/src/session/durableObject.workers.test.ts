@@ -8,16 +8,17 @@ import { runMigrations } from "@pithy-sh/core/src/migrations/runner";
 import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { ledger } from "@pithy-sh/ledger/src/capability";
 import type { MigrationProvider } from "kysely/migration";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { MULTIPLAYER_MIGRATION_ORDER, multiplayer } from "../capability";
 import { resultStore } from "../data/store";
 import { type GameModel, registerGameModel } from "../game/model";
 import { MULTIPLAYER_MIGRATIONS } from "../migrations/chain";
+import { steppedClock } from "../test-utils/clock";
 import type { MultiplayerSession } from "./durableObject";
 import type { GameSnapshot } from "./state";
 
-// The composition an adopter's `createEntrypoint` performs at load (#645): every capability's `compose` hook over
+// The composition an adopter's `createEntrypoint` performs at load: every capability's `compose` hook over
 // the whole set. It is what hands the session its ledger and its leaderboard, which the session never imports;
 // the Durable Object runs in this isolate, so it reads what this composed.
 const composed = [
@@ -286,7 +287,10 @@ describe("the declared action schema is a gate, not a rewrite", () => {
 });
 
 describe("the action deadline alarm (game-agnostic)", () => {
+  afterEach(() => void vi.useRealTimers());
+
   test("a session whose deadline passes with the game unfinished is abandoned", async () => {
+    const clock = steppedClock();
     const { id, stub } = newSession();
     await runInDurableObject(stub, (s: MultiplayerSession) => s.create(battle({ turnTimeoutMs: 1000 }), "alice"));
     await runInDurableObject(stub, (s: MultiplayerSession) => s.join("bob"));
@@ -294,6 +298,7 @@ describe("the action deadline alarm (game-agnostic)", () => {
       s.action("alice", { offense: ["fire", "ice", "wind"], defense: ["guard-fire", "guard-ice", "guard-wind"] }),
     );
 
+    clock.advance(1000);
     expect(await runDurableObjectAlarm(stub)).toBe(true);
     const view = await runInDurableObject(stub, (s: MultiplayerSession) => s.view("alice"));
     expect(view.phase).toBe("abandoned");

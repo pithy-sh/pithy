@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { InternalError } from "@pithy-sh/core/src/error/pithyError";
 import { z } from "zod";
 import { MultiplayerGameNotFoundError, MultiplayerInvalidMoveError } from "../error/errors";
 import { type GameModel, playerBounds, registeredKinds, resolveModel } from "../game/model";
@@ -67,7 +68,7 @@ export const MultiplayerGame = z
       .string()
       .min(1)
       .describe(
-        "Which game to run: a built-in example (`battle` — simultaneous secret moves; `connect-n` — turn-based grid, i.e. tic-tac-toe/Connect Four/gomoku; `craps` — a wagering table) or a game registered with `registerGameModel`. The three built-ins are built on reusable pattern helpers (`simultaneous`, `turnBased`, `wageringTable`) that you can layer your own game on.",
+        "Which game to run: a built-in example (`battle` — simultaneous secret moves; `connect-n` — turn-based grid, i.e. tic-tac-toe/Connect Four/gomoku; `craps` — a wagering table) or a game registered with `registerGameModel`. The three built-ins are built on reusable pattern helpers (`simultaneous`, `turnBased`, `wageringTable`) that you can layer your own game on. A fourth, `timedRounds`, runs a match in rounds on the server's clock.",
       ),
     mode: z
       .enum(["match", "table"])
@@ -89,7 +90,7 @@ export const MultiplayerGame = z
       .min(1000)
       .optional()
       .describe(
-        "How long, in ms, players have to act once play begins before the session is abandoned. Enforced by a Durable Object alarm — never a timer, which would forfeit hibernation. Omit to let a session wait indefinitely (it hibernates and costs nothing while it waits).",
+        "How long, in ms, a match has from when play begins. A match still unfinished then ends through its model's `onAbandon` — a forfeit, a refund, or nothing to settle. For a game with timed rounds, set it longer than every round and break together. Ignored by a table. Enforced by a Durable Object alarm — never a timer, which would forfeit hibernation. Omit to let a session wait indefinitely (it hibernates and costs nothing while it waits).",
       ),
     leaderboard: MultiplayerLeaderboard.optional().describe(
       "If set, a resolved session publishes its result to this leaderboard board. Requires `@pithy-sh/leaderboard`.",
@@ -148,9 +149,20 @@ export function validateGames(config: MultiplayerConfig): ResolvedGame[] {
         detail: `No game model registered for kind "${game.kind}".`,
       });
     }
+    assertKeepsTime(game, model);
     assertPlayerCount(game, model);
     const rules = parseRules(game, model);
     return { ...game, rules };
+  });
+}
+
+/** A model that keeps time declares both halves: when to wake, and what waking does. */
+function assertKeepsTime(game: MultiplayerGame, model: GameModel): void {
+  if ((model.nextWakeAt === undefined) === (model.onWake === undefined)) return;
+  const [has, lacks] = model.onWake ? ["onWake", "nextWakeAt"] : ["nextWakeAt", "onWake"];
+  throw new InternalError({
+    message: `Game "${game.key}" would never wake: model "${model.kind}" declares ${has} and not ${lacks}.`,
+    action: `Declare ${lacks} on the model beside ${has}, or drop ${has}.`,
   });
 }
 

@@ -8,7 +8,7 @@ import { z } from "zod";
 export const SessionResultStatus = z
   .enum(["resolved", "abandoned"])
   .describe(
-    "The terminal state this result records: `resolved` (a winner or draw) or `abandoned` (timed out or quit).",
+    "The terminal state this result records: `resolved` (a winner, a draw, a forfeit or a closed table) or `abandoned` (ended unfinished, with no winner).",
   );
 export type SessionResultStatus = z.infer<typeof SessionResultStatus>;
 

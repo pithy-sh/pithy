@@ -24,7 +24,8 @@ Run `pithy add --list --json` and read `multiplayer`'s entry. Then decide:
 - **The game model.** A built-in game, or the app's own model. Prefer a built-in when one fits: it is maintained with the kit.
 - **The room's state.** Every field, what it means, and who may see it.
 - **Its players.** How many, whether a seat can be left and retaken, and whether the room closes when it empties.
-- **Its phases.** From open to active to resolved or abandoned, and what moves it along. A turn timeout, if the game has turns.
+- **Its phases.** From open to active to resolved or abandoned, and what moves it along. A turn timeout, if the game has turns. What happens on the server's clock with nobody acting, such as a timed round: the model schedules it with `nextWakeAt` and `onWake`, or is built on `timedRounds`.
+- **How an unfinished match ends.** When the timeout passes, a scheduled wake keeps failing or an operator closes the match, the model's `onAbandon` settles it: a forfeit, on the timeout only, a refund, or nothing. A match that holds stakes needs it, or they stay held.
 - **How players meet.** By invitation, sharing the session id, or through `matchmaking`. By skill, through `rating`, if it matters who meets whom.
 - **What a result feeds.** A `leaderboard`, a `rating`, a `ledger` payout. Each is a capability to add.
 
