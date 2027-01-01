@@ -4,6 +4,7 @@ import { DO_PRICING, estimate, type Workload } from "./costModel";
 const base: Workload = {
   sessionsPerMonth: 1_000_000,
   wsMessagesPerSession: 0,
+  alarmsPerSession: 0,
   plainRequestsPerSession: 0,
   awakeSecondsPerSession: 0,
 };
@@ -18,6 +19,11 @@ describe("multiplayer cost model", () => {
   test("plain HTTP requests are billed one-for-one, not discounted", () => {
     const cost = estimate({ ...base, plainRequestsPerSession: 6 });
     expect(cost.billableRequests).toBe(6_000_000);
+  });
+
+  test("an alarm is billed as one request, not discounted", () => {
+    const cost = estimate({ ...base, alarmsPerSession: 9 });
+    expect(cost.billableRequests).toBe(9_000_000);
   });
 
   test("the free request tier zeroes a small workload", () => {

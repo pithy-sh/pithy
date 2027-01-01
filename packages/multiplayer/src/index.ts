@@ -9,8 +9,8 @@
  *
  * **The `MultiplayerSession` Durable Object is deliberately not here.** It imports `cloudflare:workers`,
  * which resolves in workerd and nowhere else, and this module is what an adopter's `pithy.config.ts`
- * imports — a file loaded by every Node-side CLI command. Re-exporting the class from here put the whole
- * Durable Object chain on that path and broke `pithy upgrade` for any project composing multiplayer (#172).
+ * imports — a file loaded by every Node-side CLI command. Re-exporting the class from here would put the
+ * whole Durable Object chain on that path, and every command that loads the config would fail.
  * The factory and the DO are two things with two runtimes, and this entry point carries only the first.
  *
  * The adopter's worker still exports the class, from its own module:
@@ -20,7 +20,7 @@
  * ```
  *
  * — which is what wrangler's `class_name` resolves against, and `pithy add multiplayer` writes that line
- * for you, beside the binding and the class migration tag (#428). To ship a custom game model, call
+ * for you, beside the binding and the class migration tag. To ship a custom game model, call
  * `registerGameModel(myModel)` in the worker entry.
  */
 
@@ -60,6 +60,8 @@ export { BoardState, ConnectNConfig, connectNGame, findWinner, GridMove } from "
 export { CrapsBet, CrapsBetType, CrapsConfig, CrapsRound, crapsGame } from "./game/games/craps";
 // The game-model seam and its registry — the extension point for custom games.
 export {
+  type AbandonReason,
+  type AbandonResult,
   type ApplyResult,
   type GameContext,
   type GameModel,
@@ -72,6 +74,7 @@ export {
 } from "./game/model";
 // The pattern helpers — layer a new game on one of these.
 export { type SimultaneousSpec, simultaneous } from "./game/patterns/simultaneous";
+export { type RoundClock, type RoundTiming, type TimedRoundsSpec, timedRounds } from "./game/patterns/timedRounds";
 export { type TurnBasedSpec, turnBased } from "./game/patterns/turnBased";
 export {
   type BetDecision,

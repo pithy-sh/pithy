@@ -4,6 +4,8 @@
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, test } from "vitest";
 import "../game/builtins";
+import { connectNGame } from "../game/games/connectN";
+import { type GameModel, registerGameModel } from "../game/model";
 import { MultiplayerConfig, type MultiplayerConfigInput, resolveGame, validateGames } from "./config";
 
 /** A commit-reveal game as it appears in pithy.config.ts. */
@@ -75,6 +77,21 @@ describe("validateGames", () => {
   test("allows N players for a commit-reveal free-for-all", () => {
     const games = validateGames(MultiplayerConfig.parse({ games: [battle({ players: 4 })] }));
     expect(games[0]?.players).toBe(4);
+  });
+});
+
+describe("a model that keeps time", () => {
+  const validate = (over: Partial<GameModel>) => {
+    registerGameModel({ ...(connectNGame as unknown as GameModel), kind: "test-half-timed", ...over });
+    return validateGames(MultiplayerConfig.parse({ games: [tictactoe({ kind: "test-half-timed" })] }));
+  };
+  const nextWakeAt = () => null;
+  const onWake = (_ctx: unknown, state: unknown) => ({ state });
+
+  test("declares both halves, or is refused naming the one it lacks", () => {
+    expect(validate({ nextWakeAt, onWake })).toHaveLength(1);
+    expect(() => validate({ nextWakeAt })).toThrow(/declares nextWakeAt and not onWake/);
+    expect(() => validate({ onWake })).toThrow(/declares onWake and not nextWakeAt/);
   });
 });
 

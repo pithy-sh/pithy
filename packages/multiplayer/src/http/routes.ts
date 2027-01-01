@@ -289,7 +289,7 @@ export function registerMultiplayerRoutes(options: MultiplayerRoutesOptions): (a
       describeRoute({
         summary: "Close a session in flight.",
         description:
-          "It records no result. A table settles each seated player out first, releasing what they hold. Every member gets a last state frame carrying the `reason`, and their sockets close. A retry with the same `idempotencyKey` changes nothing and answers `replayed: true`. A session that already ended is `multiplayer/invalid_transition`.",
+          "It records no result. A table settles each seated player out first, releasing what they hold, and an active match settles through its model's `onAbandon`. Every member gets a last state frame carrying the `reason`, and their sockets close. A retry of a close that succeeded, with the same `idempotencyKey`, changes nothing and answers `replayed: true`. A session that already ended is `multiplayer/invalid_transition`.",
         verification: "control-plane",
         scopes: [MULTIPLAYER_SESSIONS_MODERATE_SCOPE],
         responses: { 200: AdminSessionClosed },

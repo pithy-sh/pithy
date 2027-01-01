@@ -6,9 +6,9 @@ import { MultiplayerLeaderboard } from "../config/config";
 import { RngState } from "../game/random";
 import { SessionPhase } from "./view";
 
-// Re-exported, which this kit otherwise never does, because this path is a public address: the folder path
-// is the import path, and these were published here before they moved to `./view` so a browser could import
-// them without the Durable Object's runtime (#719). Removing the line breaks every import of the old address.
+// Re-exported, which this kit otherwise never does, because this path is a public address for these
+// schemas. `./view` is where a browser imports them without the Durable Object's runtime. Removing the line breaks
+// every import of this address.
 export { SessionOutcome, SessionPhase, SessionView } from "./view";
 
 /** True when a phase is terminal — no further transitions are allowed from it. */
@@ -47,6 +47,53 @@ export const GameSnapshot = z
   .describe("A snapshot of a game's resolved config, stored in the session's Durable Object.");
 export type GameSnapshot = z.infer<typeof GameSnapshot>;
 
+/** What a wake or an ending remembers between attempts, so a retry replays it exactly. */
+const Attempts = z
+  .object({
+    failures: z.number().int().describe("How many attempts have failed."),
+    now: z
+      .number()
+      .int()
+      .describe("The clock the first attempt ran at, ms-epoch. Every retry hands the model this one, so it repeats."),
+    retryAt: z.number().int().describe("When the next attempt may run, ms-epoch."),
+    resolvedHolds: z
+      .array(z.string())
+      .describe("The ledger holds an earlier attempt may have released or captured, which a replay finds closed."),
+    placedHolds: z
+      .array(z.string())
+      .optional()
+      .describe(
+        "The ledger holds a wake may have placed without saving the state that knows them, released if it never does.",
+      ),
+  })
+  .describe("The record of an attempt that has not succeeded yet.");
+
+/** A wake that failed and will be retried. */
+export const WakeRetry = Attempts.describe("A scheduled wake that started and has not succeeded yet.");
+export type WakeRetry = z.infer<typeof WakeRetry>;
+
+/** An ending that has been decided and not finished. While one is recorded, nothing else may change the session. */
+export const SessionEnding = Attempts.extend({
+  kind: z
+    .enum(["resolve", "abandon", "close"])
+    .describe(
+      "`resolve`: the match is complete. `abandon`: it ends unfinished, for `reason`. `close`: a player closed the table, or the last one left it.",
+    ),
+  reason: z
+    .enum(["deadline", "failed-wake", "operator"])
+    .optional()
+    .describe("Why the session is abandoned. Present only on `abandon`."),
+  settledSeats: z.array(z.string()).describe("The table seats already settled out, which a retry skips."),
+  operator: z
+    .object({
+      idempotencyKey: z.string().describe("The key the close was sent with."),
+      reason: z.string().describe("The reason the players are given."),
+    })
+    .optional()
+    .describe("The management client's close behind this ending. Present only for the `operator` reason."),
+}).describe("How the session is ending, recorded before anything settles so a retry finishes the same ending.");
+export type SessionEnding = z.infer<typeof SessionEnding>;
+
 /**
  * A session's authoritative metadata, persisted in the Durable Object's own storage — the single source of
  * truth, read fresh on each request (the DO holds nothing important in memory). Game-specific state lives
@@ -74,6 +121,16 @@ export const SessionMeta = z
       .describe(
         "The action deadline as an absolute ms-epoch time, or null when the session waits indefinitely. Enforced by the DO alarm.",
       ),
+    wakeAt: z
+      .number()
+      .int()
+      .nullable()
+      .optional()
+      .describe(
+        "When the game's model asked to be woken next, ms-epoch, or null for never. Absent on a session last changed before models could ask.",
+      ),
+    wakeRetry: WakeRetry.optional().describe("Present while the wake due at `wakeAt` is failing."),
+    ending: SessionEnding.optional().describe("Present from when the session's end is decided until it is terminal."),
     rng: RngState.describe(
       "The session's provably-fair RNG — the seed models draw from, its commitment, and the stream position.",
     ),

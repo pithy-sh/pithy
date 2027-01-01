@@ -40,6 +40,8 @@ export const DO_PRICING = {
  *
  * A commit-reveal duel is not chatty: a create, a join, one commit apiece, a resolve, and a few state
  * reads. `wsMessagesPerSession` counts the inbound WebSocket messages (subject to the 20:1 ratio);
+ * `alarmsPerSession` counts the times the session's alarm fires, one request each with no ratio: none for a duel with
+ * no deadline, and one per round end and break end for a game of timed rounds;
  * `plainRequestsPerSession` counts the HTTP requests that are not WebSocket messages. `awakeSecondsPerSession`
  * is how long the object is awake and unable to hibernate across the session — seconds, because it
  * hibernates between turns.
@@ -47,6 +49,7 @@ export const DO_PRICING = {
 export interface Workload {
   sessionsPerMonth: number;
   wsMessagesPerSession: number;
+  alarmsPerSession: number;
   plainRequestsPerSession: number;
   awakeSecondsPerSession: number;
 }
@@ -54,6 +57,7 @@ export interface Workload {
 export const DEFAULT_WORKLOAD: Workload = {
   sessionsPerMonth: 1_000_000,
   wsMessagesPerSession: 10,
+  alarmsPerSession: 0,
   plainRequestsPerSession: 6,
   awakeSecondsPerSession: 5,
 };
@@ -69,7 +73,7 @@ export interface CostEstimate {
 /** Estimate a monthly bill, applying the 20:1 WebSocket ratio, the fixed 128 MB duration allocation, and the free tiers. */
 export function estimate(workload: Workload, pricing = DO_PRICING): CostEstimate {
   const wsBillable = (workload.wsMessagesPerSession / pricing.websocketBillingRatio) * workload.sessionsPerMonth;
-  const plainBillable = workload.plainRequestsPerSession * workload.sessionsPerMonth;
+  const plainBillable = (workload.plainRequestsPerSession + workload.alarmsPerSession) * workload.sessionsPerMonth;
   const billableRequests = wsBillable + plainBillable;
 
   const durationGbs = workload.awakeSecondsPerSession * workload.sessionsPerMonth * (pricing.durationMemoryMb / 1024);
@@ -92,6 +96,7 @@ function main(): void {
   process.stdout.write(`Workload (assumptions, not Cloudflare's):\n`);
   process.stdout.write(`  ${workload.sessionsPerMonth.toLocaleString()} sessions/month\n`);
   process.stdout.write(`  ${workload.wsMessagesPerSession} inbound WebSocket messages/session (billed 20:1)\n`);
+  process.stdout.write(`  ${workload.alarmsPerSession} alarms/session (billed as requests)\n`);
   process.stdout.write(`  ${workload.plainRequestsPerSession} plain HTTP requests/session\n`);
   process.stdout.write(`  ${workload.awakeSecondsPerSession}s awake (non-hibernating)/session\n\n`);
   process.stdout.write(`Billable requests/month: ${Math.round(cost.billableRequests).toLocaleString()}\n`);
