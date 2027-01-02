@@ -75,9 +75,9 @@ const Challenge = z
   .describe("The S256 challenge the app sent with the sign-in. The trade's verifier must hash to it.");
 
 /**
- * What a code's row holds in its `value`: what it stands for and the challenge its verifier must meet. Usually a
- * session. With guests on, a provider sign-in with an email nobody has waits as the identity itself, because only
- * the app's own request can say whether a guest is adding it.
+ * What a code's row holds in its `value`: what it stands for and the challenge its verifier must meet. A session,
+ * or with guests on a provider sign-in waiting as the identity itself, because only the app's own request can say
+ * whether a guest is making it.
  */
 export const StoredHandoff = z
   .union([
@@ -96,7 +96,7 @@ export const StoredHandoff = z
         identity: z.string().describe("The provider identity, sealed under the session secret."),
         challenge: Challenge,
       })
-      .describe("A provider identity no account holds yet."),
+      .describe("A provider identity that has signed nobody in yet."),
   ])
   .describe("A handoff code's row value: what the code stands for and the challenge that binds it to one app.");
 export type StoredHandoff = z.output<typeof StoredHandoff>;

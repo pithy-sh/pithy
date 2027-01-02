@@ -25,9 +25,10 @@ export interface GuestMerge {
 }
 
 /**
- * Move what a guest held to the account it joins. Runs before anything is deleted, and its failure stops the merge:
- * the guest is kept and the caller gets `auth/guest_merge_failed`. It can run more than once for one pair, since a
- * failure after it returns sends the person round again, so it must be safe to repeat.
+ * Move what a guest held to the account it joins. Runs before a provider is added to that account, a session opens or
+ * anything is deleted, and its failure stops the merge: nothing changes and the caller gets `auth/guest_merge_failed`.
+ * It can run more than once for one pair, since a failure after it returns sends the person round again, so it must be
+ * safe to repeat.
  */
 export type GuestMergeHook<Env = Record<string, unknown>> = (
   merge: GuestMerge,

@@ -582,7 +582,7 @@ export async function emitHandoffIssued(
     /** `unbound`: the link carried no challenge to bind a code to. `scheme`: a magic link to a custom scheme. */
     | { outcome: "denied"; reason: "unbound" | "scheme" }
   ) & {
-    /** The account the code stands for, or null for a provider identity no account holds yet. */
+    /** The account the code stands for, or null for a provider identity waiting for its app. */
     userId: string | null;
     sessionId: string | null;
     ip?: string;

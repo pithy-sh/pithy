@@ -26,6 +26,11 @@ async function openIdentity(ctx: Pick<AuthContext, "secretConfig">, sealed: stri
   return IdentityText.parse(await symmetricDecrypt({ key: ctx.secretConfig, data: sealed }));
 }
 
+/** The one answer for a provider that did not sign anybody in, which never says whether the email has an account. */
+function refused(): APIError {
+  return new APIError("FORBIDDEN", { code: NEUTRAL_PROVIDER_REFUSAL, message: "That provider did not sign you in." });
+}
+
 const CompletionBody = z
   .object({
     sealed: z.string().describe("The identity, as the handoff code's row held it."),
@@ -56,14 +61,15 @@ export function heldIdentities(flow: GuestFlow): BetterAuthPlugin {
       completeHeldIdentity: createAuthEndpoint.serverOnly({ method: "POST", body: CompletionBody }, async (ctx) => {
         const identity = await openIdentity(ctx.context, ctx.body.sealed);
         const { guestId } = ctx.body;
-        // Not given means somebody took the email in the code's minute, and the guest joins them instead.
-        if (guestId !== null && !(await flow.give(guestId, identity))) flow.join(guestId);
+        const unproven =
+          guestId !== null && (await flow.signInWithProvider(guestId, identity, ctx.context.internalAdapter)) !== null;
+        if (unproven) throw refused();
         const provider = ctx.context.socialProviders.find((candidate) => candidate.id === identity.providerId);
         const result = await handleOAuthUserInfo(ctx, {
           userInfo: {
             id: identity.accountId,
             email: identity.email,
-            emailVerified: true,
+            emailVerified: identity.emailVerified,
             name: identity.name ?? "",
             image: identity.image,
           },
@@ -80,12 +86,7 @@ export function heldIdentities(flow: GuestFlow): BetterAuthPlugin {
           // A provider that has gone since the callback creates nobody.
           disableSignUp: provider === undefined || provider.options?.disableSignUp === true,
         });
-        if (!result.data) {
-          throw new APIError("FORBIDDEN", {
-            code: NEUTRAL_PROVIDER_REFUSAL,
-            message: "That provider did not sign you in.",
-          });
-        }
+        if (!result.data) throw refused();
         // What the audit trail reads a sign-in off. The cookie goes nowhere: the caller answers with the token.
         await setSessionCookie(ctx, result.data);
         return ctx.json({ sessionId: result.data.session.id, userId: result.data.user.id });

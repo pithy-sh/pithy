@@ -26,7 +26,7 @@ import { guestFlow } from "../guest/flow";
 import type { GuestSeam } from "../guest/seam";
 import { PROVIDER_CHANGE_FRESH_AGE_SECONDS } from "../http/providerFreshness";
 import { verificationLedger } from "../ledger/record";
-import { admitsDeletionSignIn, lifecycleRefusalFor } from "../lifecycle/enforce";
+import { signInAdmission } from "../lifecycle/enforce";
 import { recordActivity } from "../lifecycle/inactivity";
 import { refuseUnsafeProfile, sanitizeProfile } from "../profile/profile";
 import { issueHandoff } from "../token/handoff";
@@ -376,7 +376,7 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
   // One ledger per instance: the database hooks below and the plugins' send callback each see part of a request, and it
   // pairs what they saw. See `../ledger/record.ts`.
   const ledger = verificationLedger(deps.db);
-  const flow = guestFlow(deps.db, deps.guests);
+  const flow = guestFlow(deps.db, deps.guests, deps.requestHeaders);
   const holdIdentity: HoldIdentity = async ({ sealed, challenge }) => {
     const { code } = await issueHandoff(deps.db, { identity: sealed, challenge, now: new Date() });
     await emitHandoffIssued(deps.emit, {
@@ -482,6 +482,7 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
          */
         create: {
           after: async (account, ctx) => {
+            flow.linked(account.id);
             await emitProviderAccountChanged(deps.emit, {
               change: "link",
               account,
@@ -531,22 +532,32 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
             // One exception: a suspended account that signs in to delete itself. The app stores require that a person
             // can always leave, and a suspension has already revoked every session the account held. Every request the
             // new session makes is refused except `DELETE /auth/account`; see `admitsDeletionSignIn`.
-            const refusal = await lifecycleRefusalFor(deps.db, session.userId, null, new Date());
-            if (refusal && !admitsDeletionSignIn(refusal, ctx?.headers)) refuseSession(refusal, ctx);
-            // Before the device is registered: a merge the app's hook refuses leaves the device the guest's.
-            await refusingSession(ctx, () => flow.sessionStarting(session.userId, refusal !== null));
+            const meta = ctx?.headers ? parseDeviceMeta(ctx.headers) : undefined;
+            try {
+              const admission = await signInAdmission(deps.db, session.userId, ctx?.headers, new Date());
+              await refusingSession(ctx, async () => {
+                if (admission instanceof PithyError) throw admission;
+                // Before the device is registered: a merge the app's hook refuses leaves the device the guest's.
+                await flow.sessionStarting(session.userId, admission);
+              });
+              if (meta) {
+                await registerDevice(deps.db, meta, {
+                  userId: session.userId,
+                  lastIp: session.ipAddress ?? null,
+                  now: new Date(),
+                });
+              }
+            } catch (failure) {
+              const adapter = (ctx as { context?: AuthContext } | null | undefined)?.context?.internalAdapter;
+              if (adapter) await flow.undo(adapter);
+              throw failure;
+            }
             // **`undefined` and `null` are different answers here.** Absent is a sign-in: stamp it. Null is a rotation
             // of a session with no recorded instant, and it must stay null so the freshness gate keeps refusing it.
             // `??` would stamp both, which fails open.
             const carried = (session as { authenticatedAt?: Date | null }).authenticatedAt;
             const authenticatedAt = carried !== undefined ? carried : new Date();
-            const meta = ctx?.headers ? parseDeviceMeta(ctx.headers) : undefined;
             if (!meta) return { data: { ...session, authenticatedAt } };
-            await registerDevice(deps.db, meta, {
-              userId: session.userId,
-              lastIp: session.ipAddress ?? null,
-              now: new Date(),
-            });
             return { data: { ...session, deviceId: meta.id, authenticatedAt } };
           },
           /**

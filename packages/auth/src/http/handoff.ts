@@ -20,6 +20,7 @@ import { finishMerge } from "../guest/flow";
 import { completeIdentity } from "../guest/held";
 import { guestSeam } from "../guest/seam";
 import type { AuthInstance } from "../instance/auth";
+import { lifecycleRefusalFor } from "../lifecycle/enforce";
 import {
   HANDOFF_CHALLENGE_PARAM,
   HANDOFF_CODE_PARAM,
@@ -386,8 +387,15 @@ export async function exchangeHandoff(c: Ctx, wiring: AuthWiring, body: HandoffE
     throw handoffInvalid("the session the code stood for has ended");
   }
 
-  // A session the provider's callback opened, traded by a guest: the account already had the email.
-  if (guest !== null && "sessionId" in redemption && !redemption.emailed && row.userId !== guest) {
+  // A session a callback opened, traded by a guest. The kit's own providers wait as an identity instead, so this is a
+  // plugin's sign-in, or a suspended account's that may only delete it, which takes no guest.
+  if (
+    guest !== null &&
+    "sessionId" in redemption &&
+    !redemption.emailed &&
+    row.userId !== guest &&
+    (await lifecycleRefusalFor(db, row.userId, null, now)) === null
+  ) {
     const merge = { guestId: guest, accountId: row.userId };
     const seam = guestSeam(c, wiring);
     const { internalAdapter } = await (await getAuthInstance(c, wiring)).$context;
