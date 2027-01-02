@@ -21,6 +21,7 @@ import { deleteInactiveAccounts, purgeOps } from "../purge/run";
 import { inactivityOps } from "../purge/workflow";
 import { readLifecycleColumns, suspensionReason } from "./enforce";
 import { userErasureReader } from "./erasure";
+import { HELD_OPEN, heldExpiry, holdSessions, holdSuspendedGuest, releaseSessions } from "./heldSessions";
 import type { UserLifecycleHookEvent, UserLifecycleHooks } from "./hooks";
 import { inactiveAccounts, recordActivity } from "./inactivity";
 import {
@@ -1440,5 +1441,204 @@ describe("the retention block's purge window", () => {
     const h = harness({ config: { retention: { purgeAfterDays: 7 } } });
     const deletion = await deleteUser(h.deps, { userId: "u1", actor: OPERATOR, reason: null });
     expect(deletion.purgeAfter.getTime()).toBe(NOW.getTime() + 7 * DAY);
+  });
+});
+
+/** A guest's sessions are what bring it back, so a suspension holds them open for as long as it stands. */
+describe("a guest's sessions through a suspension", () => {
+  const LIFETIME = 3600;
+  const later = (ms: number) => new Date(NOW.getTime() + ms);
+  const lasting = (from: Date) => new Date(from.getTime() + LIFETIME * 1000).toISOString();
+  const config = { baseURL: "http://localhost", sessionExpiresIn: LIFETIME };
+
+  async function seedGuest(id = "g1"): Promise<void> {
+    await seedUser(id);
+    await env.DB.prepare("update pithy_auth_users set is_guest = 1 where id = ?").bind(id).run();
+  }
+
+  async function seedSession(id: string, expiresAt: Date, userId = "g1"): Promise<void> {
+    await env.DB.prepare(
+      "insert into pithy_auth_sessions (id, token, user_id, expires_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)",
+    )
+      .bind(id, `token-${id}`, userId, expiresAt.toISOString(), NOW.toISOString(), NOW.toISOString())
+      .run();
+  }
+
+  async function expiries(): Promise<Record<string, string>> {
+    const rows = await env.DB.prepare("select id, expires_at, updated_at from pithy_auth_sessions").all<{
+      id: string;
+      expires_at: string;
+      updated_at: string;
+    }>();
+    // A session that is held was not used, and the inactivity clock reads this column.
+    for (const row of rows.results) expect(row.updated_at).toBe(NOW.toISOString());
+    return Object.fromEntries(rows.results.map((row) => [row.id, row.expires_at]));
+  }
+
+  const suspend = (until: Date | null, userId = "g1", now = NOW) =>
+    suspendUser({ ...harness({ config }).deps, now: () => now }, { userId, actor: OPERATOR, reason: null, until });
+  const reinstate = (userId = "g1", now = NOW) =>
+    reinstateUser({ ...harness({ config }).deps, now: () => now }, { userId, actor: OPERATOR, reason: null });
+
+  test("heldExpiry is one lifetime past the end, and as far off as a date sorts when there is none", () => {
+    expect(heldExpiry(later(DAY), LIFETIME)).toBe(lasting(later(DAY)));
+    expect(heldExpiry(null, LIFETIME)).toBe(HELD_OPEN);
+    // The column is compared as text, and a five-digit year is written with a sign, which sorts first.
+    expect(heldExpiry(new Date("9999-12-31T23:30:00.000Z"), LIFETIME)).toBe(HELD_OPEN);
+  });
+
+  test("holds every live session, and revives none that had expired", async () => {
+    await seedGuest();
+    await seedSession("live", later(1000));
+    await seedSession("expired", later(-1));
+    await seedSession("expiring", NOW);
+    await suspend(later(DAY));
+    expect(await expiries()).toEqual({
+      live: lasting(later(DAY)),
+      expired: later(-1).toISOString(),
+      expiring: NOW.toISOString(),
+    });
+  });
+
+  test("leaves an account with an email as it was, and every other guest", async () => {
+    await seedUser("u1");
+    await seedGuest("g1");
+    await seedGuest("g2");
+    await seedSession("of-u1", later(1000), "u1");
+    await seedSession("of-g2", later(1000), "g2");
+    await suspend(null, "u1");
+    await suspend(null, "g1");
+    await reinstate("u1");
+    expect(await expiries()).toEqual({ "of-u1": later(1000).toISOString(), "of-g2": later(1000).toISOString() });
+  });
+
+  test("follows the end as it is restated: later, sooner, gone and back", async () => {
+    await seedGuest();
+    await seedSession("s1", later(1000));
+    for (const until of [later(5 * DAY), later(9 * DAY), later(2 * DAY), null, later(3 * DAY)]) {
+      expect(await suspend(until)).toMatchObject({ suspendedUntil: until });
+      expect(await expiries()).toEqual({ s1: heldExpiry(until, LIFETIME) });
+    }
+  });
+
+  test("a reinstatement leaves one ordinary lifetime, and a second one is no longer lifetime", async () => {
+    await seedGuest();
+    await seedSession("s1", later(1000));
+    await suspend(null);
+    const lifted = later(40 * DAY);
+    expect(await reinstate("g1", lifted)).toMatchObject({ changed: true });
+    expect(await expiries()).toEqual({ s1: lasting(lifted) });
+    expect(await reinstate("g1", new Date(lifted.getTime() + 1000))).toMatchObject({ changed: false });
+    expect(await expiries()).toEqual({ s1: lasting(lifted) });
+  });
+
+  test("a reinstatement revives no session that had expired, though its row is still there", async () => {
+    await seedGuest();
+    await seedSession("live", later(1000));
+    await seedSession("expired", later(-1));
+    await suspend(null);
+    const lifted = later(DAY);
+    await reinstate("g1", lifted);
+    expect(await expiries()).toEqual({ live: lasting(lifted), expired: later(-1).toISOString() });
+  });
+
+  test("a suspension that loses to another holds the sessions to its own end, which is the one in force", async () => {
+    await seedGuest();
+    await seedSession("s1", later(1000));
+    const mine = later(9 * DAY);
+    const { deps } = harness({ config });
+    let waiting = true;
+    const overtaken = new Proxy(env.DB, {
+      get(target, key) {
+        if (key === "batch") {
+          return async (statements: Parameters<typeof target.batch>[0]) => {
+            if (waiting) {
+              waiting = false;
+              await suspend(later(2 * DAY), "g1", later(-1));
+              expect(await expiries()).toEqual({ s1: lasting(later(2 * DAY)) });
+            }
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const input = { userId: "g1", actor: OPERATOR, reason: null, until: mine };
+    expect(await suspendUser({ ...deps, d1: overtaken }, input)).toMatchObject({ updated: true, suspendedUntil: mine });
+    expect(waiting).toBe(false);
+    expect((await readLifecycleColumns(deps.db, "g1"))?.suspendedUntil).toEqual(mine);
+    expect(await expiries()).toEqual({ s1: lasting(mine) });
+  });
+
+  describe("a hold that arrives late moves nothing", () => {
+    const hold = (suspendedAt: Date, suspendedUntil: Date | null) =>
+      holdSessions(authDatabase(env.DB), { userId: "g1", suspendedAt, suspendedUntil }, LIFETIME, NOW).execute();
+    const untouched = { s1: later(1000).toISOString() };
+
+    beforeEach(async () => {
+      await seedGuest();
+      await suspend(later(5 * DAY));
+      await seedSession("s1", later(1000));
+    });
+
+    test("for a suspension lifted, or replaced by another with the same end", async () => {
+      await hold(later(-1), later(5 * DAY));
+      expect(await expiries()).toEqual(untouched);
+      await env.DB.prepare("update pithy_auth_users set suspended_at = null where id = 'g1'").run();
+      await hold(NOW, later(5 * DAY));
+      expect(await expiries()).toEqual(untouched);
+    });
+
+    test("for an end since restated, or taken away", async () => {
+      await hold(NOW, later(2 * DAY));
+      await hold(NOW, null);
+      expect(await expiries()).toEqual(untouched);
+    });
+
+    test("for an account deleted since", async () => {
+      await env.DB.prepare("update pithy_auth_users set deleted_at = ? where id = 'g1'").bind(NOW.getTime()).run();
+      await hold(NOW, later(5 * DAY));
+      expect(await expiries()).toEqual(untouched);
+    });
+
+    test("and the same hold, on time, moves the session", async () => {
+      await hold(NOW, later(5 * DAY));
+      expect(await expiries()).toEqual({ s1: lasting(later(5 * DAY)) });
+    });
+  });
+
+  test("a release moves sessions only when the statement before it changed a row", async () => {
+    await seedGuest();
+    await seedSession("s1", later(1000));
+    const release = releaseSessions(authDatabase(env.DB), "g1", LIFETIME, NOW).compile();
+    const releaseAfterRenaming = (id: string) =>
+      env.DB.batch([
+        env.DB.prepare("update pithy_auth_users set name = 'Ada' where id = ?").bind(id),
+        env.DB.prepare(release.sql).bind(...release.parameters),
+      ]);
+    await releaseAfterRenaming("nobody");
+    expect(await expiries()).toEqual({ s1: later(1000).toISOString() });
+    await releaseAfterRenaming("g1");
+    expect(await expiries()).toEqual({ s1: lasting(NOW) });
+  });
+
+  test("a session written while the account was being suspended is held once it is there", async () => {
+    await seedGuest();
+    await suspend(later(DAY));
+    await seedSession("late", later(1000));
+    await holdSuspendedGuest(authDatabase(env.DB), "g1", LIFETIME, NOW);
+    expect(await expiries()).toEqual({ late: lasting(later(DAY)) });
+  });
+
+  test("holds nothing for a guest in good standing, one whose suspension ran out, or an account with an email", async () => {
+    await seedGuest("g1");
+    await seedGuest("g2");
+    await seedUser("u1");
+    await suspend(later(1000), "g2");
+    await suspend(null, "u1");
+    for (const id of ["g1", "g2", "u1"]) await seedSession(`of-${id}`, later(5000), id);
+    for (const id of ["g1", "g2", "u1"]) await holdSuspendedGuest(authDatabase(env.DB), id, LIFETIME, later(1000));
+    expect(Object.values(await expiries())).toEqual(Array(3).fill(later(5000).toISOString()));
   });
 });

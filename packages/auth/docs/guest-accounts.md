@@ -29,7 +29,7 @@ It answers `{ token, user }`, like any other sign-in. `token` is the session's b
 
 Call it only when the app holds no session. A caller who is already a guest gets a 400, `ANONYMOUS_USERS_CANNOT_SIGN_IN_AGAIN_ANONYMOUSLY`, and keeps its session. A caller signed in to a full account gets a new guest and would swap one for the other.
 
-In an app from `pithy ui add react-native`, call `signInAsGuest()` from `src/session.tsx` on launch. It keeps a session the phone already holds, shares one request between calls made together, and attests where the environment takes it. While the secure store cannot be read it answers `client/store_unreadable` and opens nothing, since an earlier account may be in there. Call it again once the app is in front.
+In an app from `pithy ui add react-native`, call `signInAsGuest()` from `src/session.tsx` on launch. It keeps a session the phone already holds, shares one request between calls made together, and attests where the environment takes it. While the secure store cannot be read it answers `client/store_unreadable` and opens nothing, since an earlier account may be in there. Call it again once the app is in front. A suspended guest answers `auth/account_suspended`, below, and opens nothing.
 
 Any other client uses the same function the scaffold does:
 
@@ -145,13 +145,55 @@ After the hook, the guest goes through [the ordinary deletion](account-lifecycle
 
 ## When a guest is refused
 
-- **A suspended guest** can add no email and cannot be merged. Suspending ends its session, and a guest has no other way to sign in, so it cannot come back even after you reinstate it. The same holds for a deleted guest you restore.
+- **A suspended guest** can add no email and cannot be merged. It keeps its session, refused until the suspension ends: [A suspended guest](#a-suspended-guest).
+- **A deleted guest you restore** cannot come back. Deleting ends its sessions, and a guest has no other way to sign in.
 - **An email whose account is suspended or deleted** is refused with `auth/account_suspended` or `auth/account_deleted`. The guest is unchanged and the hook does not run.
 - **With `methods.guest` turned off later**, guests who are signed in stay signed in, but cannot add an email. The two routes answer 404, and a code sign-in signs in to another account and leaves the guest behind. Keep it on while you have guests you care about.
 
+## A suspended guest
+
+[Suspending](account-lifecycle.md#suspend-and-reinstate) an account with an email ends its sessions, because the person can sign in again. A guest cannot, so its sessions stay. They open nothing while the suspension stands, and the same token opens the same account when it ends or you lift it, however long that took.
+
+Until then every request with the guest's token is refused. Auth's own routes answer 403 `auth/account_suspended`, token refresh included, and another capability's `requireAuth()` answers 401. The refusal carries:
+
+| Field | What it is |
+|---|---|
+| `message` | Your reason. |
+| `params.suspendedUntil` | When the suspension ends, as ISO-8601. Absent when it has no end. |
+| `params.guest` | `true`. No mail went out, and this session is the only way back. |
+
+**Keep the credential.** `createBearerSession` does. A refused refresh does not spend the token.
+
+**Two things still work.** The guest can delete its account with `DELETE /auth/account`, with the token it holds and no new sign-in. And you can still end its sessions by hand from the admin routes, which does lose the account for good.
+
+**A session does not expire during the suspension.** One that was live when the suspension began has a full `sessionExpiresIn` afterwards. One that had already expired stays expired. An open-ended suspension shows its sessions expiring in the year 9999 on the admin reads, until you lift it or give it an end.
+
+**Close live connections from `onUserSuspended`.** No session ends, so `onSessionRevoked` does not fire.
+
+### In the app
+
+In the React Native scaffold `signInAsGuest()` answers the refusal and opens no second account:
+
+```ts
+const outcome = await signInAsGuest();
+if (!outcome.ok && outcome.code === "auth/account_suspended") {
+  // outcome.reason and outcome.suspendedUntil, when the Worker gave them
+}
+```
+
+`refusedAccountScreen(outcome.code)` names the screen to show. The scaffold's suspended screen gives a guest the reason and the end, does not mention a mail, and offers no sign-out. Call `signInAsGuest()` again on the next launch.
+
+**An app you scaffolded earlier keeps its old `signInAsGuest`**, because `src/session.tsx` is yours. That one answers `{ ok: true }` for a suspended guest whose session the Worker refuses, so the person meets refusals with no reason. Take the change to `signInAsGuest` in `src/session.tsx`, and the one to `src/routes/pithy/account-suspended.tsx`, yourself. The screen reads `useHeldAccount`, which is new in `src/session.tsx`, so take that too. In a web scaffold, the screen and that hook are the whole change.
+
+With your own client, treat `auth/account_suspended` from `/auth/get-session` as an answer. Do not open a guest over it. `suspensionOf(failure)` from `@pithy-sh/auth/src/client/lifecycle` reads the reason, the end and `guest` off the refusal, and answers `null` for any other failure.
+
 ## Limits
 
-- **A lost guest is gone.** The session token is its only credential. A guest who signs out, deletes the app's data, or stays away past the session's life cannot come back, and nobody can recover it for them. The session lasts seven days by default and renews with use. Raise `sessionExpiresIn` if people leave your app for longer, and do not offer a guest a plain sign-out.
+- **A suspension does not keep a phone out.** Deleting the app and installing it again opens a new guest.
+- **A guest suspended by an older `@pithy-sh/auth` does not come back.** That version ended its sessions, and there is nothing left to hold.
+- **A browser drops its own cookie.** It lasts one session lifetime from sign-in, and using the app does not extend it. A guest on the web loses its session then, suspended or not, so one whose suspension runs past that point cannot come back. Raise `sessionExpiresIn` if you open guests on the web. An app that holds the token, as a phone does, is not affected.
+- **Inactivity still counts.** With [class ages](account-lifecycle.md#the-purge) set, a guest suspended for longer than the limit is soft-deleted like any idle account.
+- **A lost guest is gone.** The session token is its only credential. A guest who signs out, deletes the app's data, or stays away past the session's life cannot come back, and nobody can recover it for them. The session lasts seven days by default, and one held as a token renews with use. Raise `sessionExpiresIn` if people leave your app for longer, and do not offer a guest a plain sign-out. A suspension does not count against it.
 - **A guest cannot sign in again.** A route behind [`requireRecentSignIn`](recent-sign-in.md) refuses an old guest until it adds an email.
 - **Apple's Hide My Email gives a different address.** The relay address does not match the person's older account, so the guest takes it as a new email.
 - **Two full accounts never merge.** Signing in to one from the other just signs in.

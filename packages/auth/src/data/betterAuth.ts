@@ -86,7 +86,7 @@ export const Session = z
   .object({
     id: z.string().describe("Primary key. A random/UUID text id."),
     expiresAt: BetterAuthDate.describe(
-      "When the session expires. Slides forward on use within `updateAge`. ISO-8601 text in SQLite.",
+      "When the session expires. Slides forward on use within `updateAge`. A suspended guest's is held one session lifetime past the end of the suspension. ISO-8601 text in SQLite.",
     ),
     token: z
       .string()

@@ -183,7 +183,7 @@ const LEDGER: Record<string, Held> = {
   "src/routes/pithy/account-suspended.tsx": {
     keptGate: "src/accountScreens.test.tsx",
     wall: "runner",
-    why: "It claims its role at the path the web screen does, so a refusal reaches it by job, names no address, and signs out once. It imports `react-native`, so no test of it loads in the project's Node runner.",
+    why: "It claims its role at the path the web screen does, so a refusal reaches it by job, names no address, signs out once, and offers a guest neither a sign-out nor a mail it was never sent. It imports `react-native`, so no test of it loads in the project's Node runner.",
   },
   "src/routes/pithy/account-deleted.tsx": {
     keptGate: "src/accountScreens.test.tsx",

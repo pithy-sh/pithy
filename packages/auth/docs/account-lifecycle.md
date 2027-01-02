@@ -9,7 +9,7 @@ An account can be suspended or deleted. The kit holds the state, enforces it at 
 | Suspended | `suspended_at`, `suspended_until` | The account cannot sign in, refresh a token, or act on any route. | At `suspended_until`, by itself, or when an operator reinstates it. |
 | Deleted | `deleted_at`, `purge_after` | The same, and its data is due for erasure once the purge window closes. Restorable until then. | When it is restored inside the window, or when the purge erases it. |
 
-Both live on `pithy_auth_users`, so a session read already carries them. An account in good standing costs no extra read, and neither does refusing a deleted one. Refusing a suspended account costs one: the operator's reason is read from `pithy_auth_user_lifecycle`, on every refused request. A deleted account outranks a suspension it was already under. A suspension past its `suspended_until` is not a suspension, and nothing has to be written to end it.
+Both live on `pithy_auth_users`, so a session read already carries them. An account in good standing costs no extra read, and neither does refusing a deleted one. Refusing a suspended account costs two, on every refused request: the operator's reason, from `pithy_auth_user_lifecycle`, and whether the account is a guest. A deleted account outranks a suspension it was already under. A suspension past its `suspended_until` is not a suspension, and nothing has to be written to end it.
 
 No client can write its own state. The four columns are `input: false`, and only the kit's transitions set them.
 
@@ -19,7 +19,7 @@ No client can write its own state. The four columns are `input: false`, and only
 
 A refused request gets one of two errors, both 403:
 
-- `auth/account_suspended` — the operator's reason is the `message`, and `params.suspendedUntil` names the end, as ISO-8601, when there is one.
+- `auth/account_suspended` — the operator's reason is the `message`, and `params.suspendedUntil` names the end, as ISO-8601, when there is one. For a [guest](guest-accounts.md#a-suspended-guest) `params.guest` is `true`.
 - `auth/account_deleted` — `params.purgeAfter` names the last day it can be restored.
 
 Not 401: signing in again cannot help. `clientError` strips `action` and `detail` from both, so a caller learns the state and the reason and nothing else. `@pithy-sh/i18n` carries each in Spanish, keyed by the code. The English is the `message`.
@@ -67,13 +67,15 @@ The paths are under auth's `basePath` (`/auth` by default), which the manifest r
 
 **Suspend** stamps the columns, writes the row, and then revokes every session the account holds. A refresh token is a session token, so it goes with them. Revoked after the columns, never before: a session alive in between meets `auth/account_suspended`. The person's held credential stops working, a refresh is refused, and signing in again answers `auth/account_suspended` with the reason. `until` is an ISO-8601 time in the future; one in the past is refused. The suspension ends by itself when it passes, with nothing written. Suspending a suspended account restates it, and the response says `outcome: "updated"`. The response carries the suspension in force, `sessionsRevoked`, and `mailed`.
 
-**Reinstate** lifts the suspension. It restores no session: the person signs in again. An account with no suspension in force answers 200 with `outcome: "unchanged"`, and nothing is written.
+**A guest keeps its sessions.** A [guest](guest-accounts.md#a-suspended-guest) has no email to sign in with, so its session is the only way back. Suspending one revokes nothing and answers `sessionsRevoked: 0`. Its token is refused everywhere the same, and its sessions do not expire while the suspension stands.
+
+**Reinstate** lifts the suspension. It restores no session: the person signs in again. A guest's token works again, for one full session lifetime. An account with no suspension in force answers 200 with `outcome: "unchanged"`, and nothing is written.
 
 Neither touches a deleted account. Both answer `core/conflict`, naming the restore route, because a deleted account is restored, not reinstated. An unknown `:userId` is a 404.
 
 `notify` is true when absent. It sends the account-suspended mail, or the account-reinstated mail, through `@pithy-sh/email`. `notify: false` sends none. The config can turn a mail off for every call; `notify` turns it off for one.
 
-Every call is audited, as `auth/admin_user_suspended` or `auth/admin_user_reinstated`, with the operator, the connection, the reason and the user id. A refusal is recorded as `denied` with its code — a body the validator turns away included, with whatever reason it carried — and a reinstatement that changed nothing as a success with `changed: false`. The sessions a suspension ends are recorded as `auth/admin_user_sessions_revoked`, `cause: "suspended"`.
+Every call is audited, as `auth/admin_user_suspended` or `auth/admin_user_reinstated`, with the operator, the connection, the reason and the user id. A refusal is recorded as `denied` with its code — a body the validator turns away included, with whatever reason it carried — and a reinstatement that changed nothing as a success with `changed: false`. The sessions a suspension ends are recorded as `auth/admin_user_sessions_revoked`, `cause: "suspended"`, with `revoked: 0` for a guest.
 
 ## Delete, restore and export
 
@@ -113,7 +115,7 @@ The signed-in person deletes their own account. **This is the route the App Stor
 
 It is always soft, on the configured window, and the subject is always the session's own: no field names an account, and a key that tries is dropped. Every session ends, this one included. It is audited as `auth/user_self_deleted`, with the person as the actor. A suspended account can still delete itself — a suspension is no reason to keep somebody who wants to leave. A deleted one is refused with `auth/account_deleted`.
 
-**Signing in to leave.** A suspension ends every session and refuses every sign-in, so a suspended person holds no credential to call this route with. A sign-in that sends `x-pithy-intent: delete-account` is the way back in: the person signs in as usual, by code, link or provider, and the suspended account gets a session anyway. That session opens nothing else. Every other route, a token and a refresh included, still answers `auth/account_suspended`, and `DELETE /auth/account` is the one that admits it. When a sign-in answers `auth/account_suspended`, offer the person a delete button that signs in again with the header and then calls this route. A deleted account is refused with or without the header. The header only works on a sign-in request your app sends itself, such as the OTP or an ID-token sign-in. A browser redirect, such as a magic link or a web social callback, cannot carry it. CSRF-guarded in cookie mode, like every mutating route. A suspended [guest](guest-accounts.md) has no sign-in to come back with, so it cannot use this.
+**Signing in to leave.** A suspension ends every session and refuses every sign-in, so a suspended person holds no credential to call this route with. A sign-in that sends `x-pithy-intent: delete-account` is the way back in: the person signs in as usual, by code, link or provider, and the suspended account gets a session anyway. That session opens nothing else. Every other route, a token and a refresh included, still answers `auth/account_suspended`, and `DELETE /auth/account` is the one that admits it. When a sign-in answers `auth/account_suspended`, offer the person a delete button that signs in again with the header and then calls this route. A deleted account is refused with or without the header. The header only works on a sign-in request your app sends itself, such as the OTP or an ID-token sign-in. A browser redirect, such as a magic link or a web social callback, cannot carry it. CSRF-guarded in cookie mode, like every mutating route. A suspended [guest](guest-accounts.md#a-suspended-guest) needs none of this: it still holds its session, and calls the route with it.
 
 **The restore path.** A person who changes their mind inside the window cannot sign in to undo it, so the deletion-scheduled mail tells them how: its restore button links to `retention.restoreUrl` when you set one — an http(s) page of yours — and the mail always says to reply before the purge date. An operator restores the account from the management surface.
 
@@ -203,6 +205,8 @@ auth({
 
 Each fires once per transition. A call that finds the account already where it asked to put it fires nothing, and neither does restating a suspension. A hook that throws is logged and changes nothing: the transition is already written.
 
+**Close a person's live connections from `onUserSuspended`.** The suspend route ends the sessions of an account with an email, and `onSessionRevoked` fires for each. It ends none of a guest's, and an organization's [member cascade](../../organization/docs/organization-lifecycle.md) ends nobody's, so a socket your app closes only from `onSessionRevoked` stays open.
+
 `onUserRestored` fires when a deleted account is restored inside its window, with the operator, the reason and `at`, the same event the other hooks get. Restoring an account that is not deleted fires nothing, and neither does a restore refused because the window closed. It is where you undo what `onUserDeleted` did:
 
 ```ts
@@ -240,7 +244,7 @@ A hook written as `(event, d1)` still compiles and runs unchanged.
 
 ## Screens
 
-Three screens ship with auth and are yours after `pithy ui add react`, or in React Native primitives after `pithy ui add react-native`: account suspended, account deleted, and organization suspended. Each says what happened, what it means, and who to ask, in its own English. None renders a reason or a date from its URL, because anybody can write a URL. The details are in the mail.
+Three screens ship with auth and are yours after `pithy ui add react`, or in React Native primitives after `pithy ui add react-native`: account suspended, account deleted, and organization suspended. Each says what happened, what it means, and who to ask, in its own English. None renders a reason or a date from its URL, because anybody can write a URL. The details are in the mail. A [guest](guest-accounts.md#a-suspended-guest) gets no mail, so the suspended screen asks the Worker for its reason and end date and shows them, and offers it no sign-out. An app scaffolded earlier must take that screen, and the change to `signInAsGuest`, itself.
 
 ## What each capability does with a person's rows
 

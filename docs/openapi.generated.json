@@ -9671,7 +9671,7 @@
                                     "type": "string",
                                     "format": "date-time",
                                     "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
-                                    "description": "When it lapses, ISO-8601."
+                                    "description": "When it lapses, ISO-8601. A suspended guest's lasts one session lifetime past the end of the suspension, and reads the last day of the year 9999 while the suspension has no end."
                                   }
                                 },
                                 "required": [
@@ -10712,7 +10712,7 @@
           "auth"
         ],
         "operationId": "postAuthAdminUsersByUserIdSuspend",
-        "summary": "Suspend one user, with a reason: their sessions end and every sign-in is refused.",
+        "summary": "Suspend one user, with a reason: their sessions end and every sign-in is refused. A guest keeps its sessions, refused until the suspension ends.",
         "parameters": [
           {
             "name": "userId",
@@ -10768,7 +10768,7 @@
         },
         "responses": {
           "200": {
-            "description": "A suspended account: since when, until when, how many sessions it cost, and whether the person was told.",
+            "description": "A suspended account: since when, until when, how many sessions it cost, and whether the person was told. A guest loses none: its session is its only way back, so it is kept and refused.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10830,7 +10830,7 @@
                     "sessionsRevoked",
                     "mailed"
                   ],
-                  "description": "A suspended account: since when, until when, how many sessions it cost, and whether the person was told."
+                  "description": "A suspended account: since when, until when, how many sessions it cost, and whether the person was told. A guest loses none: its session is its only way back, so it is kept and refused."
                 }
               }
             }
@@ -10858,7 +10858,7 @@
           "auth"
         ],
         "operationId": "postAuthAdminUsersByUserIdReinstate",
-        "summary": "Lift one user's suspension, with a reason. They sign in again; no session is restored.",
+        "summary": "Lift one user's suspension, with a reason. They sign in again; no session is restored. A guest's own sessions work again.",
         "parameters": [
           {
             "name": "userId",
@@ -10902,7 +10902,7 @@
         },
         "responses": {
           "200": {
-            "description": "A reinstated account, and whether the person was told. Its revoked sessions stay revoked.",
+            "description": "A reinstated account, and whether the person was told. Its revoked sessions stay revoked; a guest kept its own, and they work again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10936,7 +10936,7 @@
                     "outcome",
                     "mailed"
                   ],
-                  "description": "A reinstated account, and whether the person was told. Its revoked sessions stay revoked."
+                  "description": "A reinstated account, and whether the person was told. Its revoked sessions stay revoked; a guest kept its own, and they work again."
                 }
               }
             }

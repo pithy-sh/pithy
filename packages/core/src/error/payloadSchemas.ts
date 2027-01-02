@@ -209,7 +209,7 @@ function build() {
       code: z
         .literal("auth/account_suspended")
         .describe(
-          "The account this credential belongs to is suspended, so the request is refused whatever it carries. An operator suspended it on purpose, with a reason, and the reason is the `message`. When the suspension has an end, `params.suspendedUntil` names it as ISO-8601; a suspension past its end is no longer one, and nothing has to clear it. A separate code from `auth/forbidden` so a client can render the screen that says what happened rather than a generic refusal.",
+          "The account this credential belongs to is suspended, so the request is refused whatever it carries. An operator suspended it on purpose, with a reason, and the reason is the `message`. When the suspension has an end, `params.suspendedUntil` names it as ISO-8601; a suspension past its end is no longer one, and nothing has to clear it. `params.guest` is `true` when the account is a guest: nobody emailed it the reason, and its session works again when the suspension ends, so a client keeps the credential. A separate code from `auth/forbidden` so a client can render the screen that says what happened rather than a generic refusal.",
         ),
       status: z
         .literal(403)

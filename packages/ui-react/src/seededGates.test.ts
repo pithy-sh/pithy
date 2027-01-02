@@ -148,7 +148,7 @@ const LEDGER: Record<string, Held> = {
 
   "src/routes/pithy/account-suspended.tsx": {
     ungated:
-      "Copy and one action, and both are held from the kit: templateCopy.test.ts keeps every sentence in the baked catalog, and lifecycleScreens.test.tsx renders it in both themes and holds it to naming no Pithy-hosted origin. How a reader arrives here is a role, read by the callback, the sign-in and the OTP screen through `refusedAccountScreen` in session.tsx, so renaming the path is one edit and nothing in this file restates where it is.",
+      "Copy and one action, and both are held from the kit: templateCopy.test.ts keeps every sentence in the baked catalog, and lifecycleScreens.test.tsx renders it in both themes, holds it to naming no Pithy-hosted origin, and holds a guest to seeing neither a mail it was never sent nor the sign-out that would lose its account. How a reader arrives here is a role, read by the callback, the sign-in and the OTP screen through `refusedAccountScreen` in session.tsx, so renaming the path is one edit and nothing in this file restates where it is.",
   },
   "src/routes/pithy/account-deleted.tsx": {
     ungated:

@@ -91,14 +91,40 @@ export async function revokeFamily(
 }
 
 /**
- * Prune ledger entries consumed before `cutoff`, bounding the table's growth. A token consumed longer
- * ago than a full session lifetime can no longer match any live session, so its reuse-detection value
- * has lapsed. The `rotatedAt` index keeps this an index range delete. Returns the number of rows removed.
+ * Prune ledger entries consumed before `cutoff`, one session lifetime ago, bounding the table's growth. Returns the
+ * number of rows removed.
+ *
+ * **A family a suspension held open keeps its entries.** A suspended guest's sessions outlive that lifetime, so a
+ * spent token from before the suspension can still name a live session, and replaying it must still revoke the family.
+ * Such an entry stays until the family has no session live at `now`. Only entries older than the suspension are kept,
+ * so a family that goes on rotating adds none.
+ *
+ * The `rotatedAt` index keeps this a range delete, and both checks read by `userId`, which is indexed on each table.
  */
-export async function pruneConsumedTokens(db: AuthDatabase, cutoff: Date): Promise<number> {
+export async function pruneConsumedTokens(db: AuthDatabase, cutoff: Date, now: Date): Promise<number> {
   const result = await db
     .deleteFrom("pithyAuthRotatedTokens")
     .where("rotatedAt", "<", SQLiteDate.encode(cutoff))
+    .where(({ and, exists, not, selectFrom }) =>
+      not(
+        and([
+          exists(
+            selectFrom("pithyAuthUserLifecycle")
+              .select("pithyAuthUserLifecycle.id")
+              .whereRef("pithyAuthUserLifecycle.userId", "=", "pithyAuthRotatedTokens.userId")
+              .where("pithyAuthUserLifecycle.action", "=", "suspended")
+              .whereRef("pithyAuthUserLifecycle.createdAt", ">=", "pithyAuthRotatedTokens.rotatedAt"),
+          ),
+          exists(
+            selectFrom("pithyAuthSessions")
+              .select("pithyAuthSessions.id")
+              .whereRef("pithyAuthSessions.userId", "=", "pithyAuthRotatedTokens.userId")
+              .whereRef("pithyAuthSessions.familyId", "=", "pithyAuthRotatedTokens.familyId")
+              .where("pithyAuthSessions.expiresAt", ">", now.toISOString()),
+          ),
+        ]),
+      ),
+    )
     .executeTakeFirst();
   return Number(result.numDeletedRows ?? 0n);
 }

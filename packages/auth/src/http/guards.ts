@@ -226,7 +226,8 @@ export function authAdminRoutes(basePath: string, handles = false): AdminRouteDe
       path: `${basePath}/admin/users/:userId/suspend`,
       scope: AUTH_USERS_SUSPEND_SCOPE,
       kind: "writes",
-      summary: "Suspend a user, with a reason. Their sessions end and every sign-in is refused.",
+      summary:
+        "Suspend a user, with a reason. Their sessions end and every sign-in is refused. A guest keeps its sessions, refused until the suspension ends.",
     },
     {
       method: "POST",
@@ -234,7 +235,8 @@ export function authAdminRoutes(basePath: string, handles = false): AdminRouteDe
       path: `${basePath}/admin/users/:userId/reinstate`,
       scope: AUTH_USERS_SUSPEND_SCOPE,
       kind: "writes",
-      summary: "Lift a suspension, with a reason. They sign in again; no session comes back.",
+      summary:
+        "Lift a suspension, with a reason. They sign in again; no session comes back. A guest's own sessions work again.",
     },
     {
       method: "DELETE",

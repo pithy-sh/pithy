@@ -115,10 +115,56 @@ describe("the reuse-detection ledger", () => {
     await recordConsumedToken(db, { token: "old", familyId: "f", userId: "u", rotatedAt: new Date(1_000) });
     await recordConsumedToken(db, { token: "fresh", familyId: "f", userId: "u", rotatedAt: new Date(9_000) });
 
-    const removed = await pruneConsumedTokens(db, new Date(5_000));
+    const removed = await pruneConsumedTokens(db, new Date(5_000), new Date(10_000));
     expect(removed).toBe(1);
     expect(await findConsumedToken(db, "old")).toBeNull();
     expect(await findConsumedToken(db, "fresh")).not.toBeNull();
+  });
+
+  /** One `suspended` row in the account's history. */
+  async function recordSuspension(userId: string, at: number): Promise<void> {
+    await env.DB.prepare(
+      "insert into pithy_auth_user_lifecycle (user_id, action, actor_type, created_at) values (?, 'suspended', 'control-plane', ?)",
+    )
+      .bind(userId, at)
+      .run();
+  }
+
+  test("prune keeps an old entry whose family a suspension held open, until that family has no live session", async () => {
+    const db = authDatabase(env.DB);
+    const entry = { familyId: "held", userId: "guest", rotatedAt: new Date(1_000) };
+    await recordConsumedToken(db, { token: "spent", ...entry });
+    await insertSession("successor", "held", "guest");
+    await recordSuspension("guest", 2_000);
+
+    expect(await pruneConsumedTokens(db, new Date(5_000), new Date(10_000))).toBe(0);
+    expect(await findConsumedToken(db, "spent")).toEqual(entry);
+
+    // The successor has expired: nothing is left for a replay to reach.
+    const past = new Date("2100-01-01T00:00:00.000Z");
+    expect(await pruneConsumedTokens(db, new Date(5_000), past)).toBe(1);
+  });
+
+  test("prune removes an old entry whose account was suspended only before it, or whose own family is gone", async () => {
+    const db = authDatabase(env.DB);
+    await recordSuspension("guest", 2_000);
+    await insertSession("live", "fam-live", "guest");
+    await recordConsumedToken(db, {
+      token: "after",
+      familyId: "fam-live",
+      userId: "guest",
+      rotatedAt: new Date(3_000),
+    });
+    await recordConsumedToken(db, { token: "gone", familyId: "fam-gone", userId: "guest", rotatedAt: new Date(1_000) });
+    await insertSession("other", "fam-other", "never-suspended");
+    await recordConsumedToken(db, {
+      token: "ordinary",
+      familyId: "fam-other",
+      userId: "never-suspended",
+      rotatedAt: new Date(1_000),
+    });
+
+    expect(await pruneConsumedTokens(db, new Date(5_000), new Date(10_000))).toBe(3);
   });
 });
 

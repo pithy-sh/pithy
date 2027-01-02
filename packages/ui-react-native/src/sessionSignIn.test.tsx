@@ -4,6 +4,7 @@
 import { decodeAttestation } from "@pithy-sh/auth/src/attestation/wire";
 import { BEARER_STORAGE_KEY } from "@pithy-sh/auth/src/client/bearer";
 import { AUTH_DISABLED } from "@pithy-sh/ui-core/src/config";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { Platform } from "react-native";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { linking } from "../testing/expo-linking";
@@ -226,6 +227,7 @@ describe("a native id-token sign-in", () => {
     expect(await session.signInWithIdToken("google", { token: "id" })).toEqual({
       ok: false,
       code: "auth/account_suspended",
+      reason: "Suspended.",
     });
     expect(secureStore.items.has(BEARER_STORAGE_KEY)).toBe(false);
   });
@@ -311,6 +313,61 @@ describe("a guest account on first launch", () => {
     expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("earlier-token");
   });
 
+  describe("whose account is suspended", () => {
+    const UNTIL = "2030-01-02T03:04:05.000Z";
+    const refuse = (message: string, params?: Record<string, unknown>) => {
+      answer = (url) =>
+        url.endsWith("/sign-in/anonymous")
+          ? json(200, { token: "another-guest", user: GUEST })
+          : json(403, {
+              error: { code: "auth/account_suspended", status: 403, message, ...(params ? { params } : {}) },
+            });
+    };
+
+    test.each(["ios", "android", "web"] as const)(
+      "is told why on %s, and no other account is opened",
+      async (platform) => {
+        if (platform !== "web") stored("guest-token");
+        refuse("Under review.", { guest: true, suspendedUntil: UNTIL });
+        const session = await load(platform);
+        const refused = { ok: false, code: "auth/account_suspended", reason: "Under review.", suspendedUntil: UNTIL };
+        expect(await session.signInAsGuest()).toEqual(refused);
+        expect(await session.signInAsGuest()).toEqual(refused);
+        expect(sentTo("/sign-in/anonymous")).toEqual([]);
+        if (platform !== "web") expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("guest-token");
+      },
+    );
+
+    test("is told neither a reason nor an end the Worker did not give", async () => {
+      stored("guest-token");
+      refuse("This account is suspended.", { guest: true });
+      const session = await load("ios");
+      expect(await session.signInAsGuest()).toEqual({ ok: false, code: "auth/account_suspended" });
+    });
+
+    test("is back in the same account with the same token when the suspension ends", async () => {
+      stored("guest-token");
+      const back = answer;
+      refuse("Under review.", { guest: true });
+      const session = await load("ios");
+      expect((await session.signInAsGuest()).ok).toBe(false);
+      answer = back;
+      sessions["guest-token"] = GUEST;
+      expect(await session.signInAsGuest()).toEqual({ ok: true });
+      expect(sentTo("/sign-in/anonymous")).toEqual([]);
+      expect(secureStore.items.get(BEARER_STORAGE_KEY)).toContain("guest-token");
+    });
+  });
+
+  test("a deleted account is told so, and keeps nothing opened over it", async () => {
+    stored("gone-token");
+    answer = () =>
+      json(403, { error: { code: "auth/account_deleted", status: 403, message: "This account is deleted." } });
+    const session = await load("ios");
+    expect(await session.signInAsGuest()).toEqual({ ok: false, code: "auth/account_deleted" });
+    expect(sentTo("/sign-in/anonymous")).toEqual([]);
+  });
+
   test("opens one when the Worker says the stored session has ended", async () => {
     stored("dead-token");
     const session = await load("ios");
@@ -330,6 +387,20 @@ describe("a guest account on first launch", () => {
     expect(await session.signInAsGuest()).toEqual({ ok: true });
     expect(sentTo("/sign-in/anonymous")).toEqual([]);
     expect(sentTo("/get-session")[0]?.init.headers?.authorization).toBe("Bearer earlier-token");
+  });
+
+  test("the suspended screen is told nothing of the account while the secure store cannot be read", async () => {
+    stored("guest-token");
+    secureStore.failing = true;
+    const session = await load("ios");
+    const { result } = renderHook(() => session.useHeldAccount());
+    await waitFor(() => expect(result.current.failure?.message).toBe(session.STORE_UNREADABLE));
+    expect(result.current.account).toBeNull();
+    expect(calls).toEqual([]);
+    secureStore.failing = false;
+    act(() => result.current.check());
+    await waitFor(() => expect(result.current.back).toBe(true));
+    expect(result.current.account).toMatchObject({ guest: true, live: true });
   });
 
   test("calls at once open one account between them", async () => {

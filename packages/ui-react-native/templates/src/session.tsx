@@ -1,4 +1,4 @@
-import type { AuthGate, AuthSession, AuthUser, GuestEmailConfirmed } from "@pithy-sh/auth/src/client/api";
+import type { AuthFailure, AuthGate, AuthSession, AuthUser, GuestEmailConfirmed } from "@pithy-sh/auth/src/client/api";
 import {
   AUTH_UNREACHABLE,
   AUTH_UNREADABLE,
@@ -9,12 +9,13 @@ import {
   getSession as readSession,
 } from "@pithy-sh/auth/src/client/api";
 import { createHandoffVerifier, exchangeHandoff, handoffCallbackURL } from "@pithy-sh/auth/src/client/handoff";
-import { accountRefusal } from "@pithy-sh/auth/src/client/lifecycle";
+import { accountRefusal, type HeldAccount, heldAccount, suspensionOf } from "@pithy-sh/auth/src/client/lifecycle";
 import type { KitErrorCode } from "@pithy-sh/core/src/error/payload";
 import { useAction } from "@pithy-sh/ui-core/src/action";
 import { useRead } from "@pithy-sh/ui-core/src/read";
 import { matchPath, type ScreenRole, screenPath } from "@pithy-sh/ui-core/src/routes";
 import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto";
+import { useRef, useState } from "react";
 import { Linking } from "react-native";
 import { attestation } from "./attestation";
 import { authConfig, origin, universalLinkOrigin } from "./pithy-config";
@@ -63,8 +64,22 @@ export async function adoptSignIn(answer: unknown): Promise<boolean> {
   return true;
 }
 
-/** How a sign-in on a phone ended: the session is held, or the code the Worker refused it with. */
-export type SignInOutcome = { ok: true } | { ok: false; code: string };
+/**
+ * How a sign-in on a phone ended: the session is held, or the code the Worker refused it with. A suspended account's
+ * refusal carries the operator's `reason` and, when the suspension has an end, `suspendedUntil` as ISO-8601.
+ */
+export type SignInOutcome = { ok: true } | { ok: false; code: string; reason?: string; suspendedUntil?: string };
+
+/** A failure as the outcome a sign-in answers with. */
+function refused(failure: AuthFailure): SignInOutcome {
+  const suspension = suspensionOf(failure);
+  return {
+    ok: false,
+    code: failure.code,
+    ...(suspension?.reason ? { reason: suspension.reason } : {}),
+    ...(suspension?.suspendedUntil ? { suspendedUntil: suspension.suspendedUntil } : {}),
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -94,7 +109,7 @@ export async function signInWithIdToken(
     transport.auth,
     isRecord,
   );
-  if (!result.ok) return { ok: false, code: result.failure.code };
+  if (!result.ok) return refused(result.failure);
   return (await adoptSignIn(result.value)) ? { ok: true } : { ok: false, code: AUTH_UNREADABLE.code };
 }
 
@@ -118,8 +133,11 @@ async function guest(gate: AuthGate | undefined): Promise<SignInOutcome> {
   const bearer = await transport.session();
   if (bearer === null || bearer.signedIn()) {
     const read = await readSession(transport.auth);
+    // The Worker knows whose session this is and refuses the account. The credential is kept: it opens the same
+    // account when a suspension ends, and a new account over it would lose that one.
+    if (!read.ok && accountRefusal(read.failure.code) !== null) return refused(read.failure);
     if (bearer?.signedIn() || (read.ok && read.value !== null)) return { ok: true };
-    if (!read.ok) return { ok: false, code: read.failure.code };
+    if (!read.ok) return refused(read.failure);
   }
   const opened = await openGuest({
     ...transport.auth,
@@ -128,7 +146,7 @@ async function guest(gate: AuthGate | undefined): Promise<SignInOutcome> {
   });
   // Somebody signed in while the guest was being opened. Theirs is the account to keep.
   if (bearer?.signedIn()) return { ok: true };
-  if (!opened.ok) return { ok: false, code: opened.failure.code };
+  if (!opened.ok) return refused(opened.failure);
   return (await adoptSignIn(opened.value)) ? { ok: true } : { ok: false, code: AUTH_UNREADABLE.code };
 }
 
@@ -137,6 +155,10 @@ let openingGuest: Promise<SignInOutcome> | null = null;
 /**
  * Make sure somebody is signed in, opening a guest account when nobody is. Call it on launch, where
  * `methods.guest` is on. A session this device already holds is kept, and calls made together share one answer.
+ *
+ * A suspended guest answers `auth/account_suspended`, with the reason and the end when there is one, and no account is
+ * opened. Show {@link refusedAccountScreen}'s screen for it, and call again on the next launch: the same account opens
+ * when the suspension ends.
  *
  * A phone attests, as `./attestation` is configured. Pass `gate`, a solved Turnstile check, for the web build and
  * for a phone that does not attest. A guest's email is a placeholder: check `user.isAnonymous` before showing it.
@@ -216,7 +238,7 @@ async function trade(code: string): Promise<SignInOutcome> {
   await restoreStored();
   const traded = await exchangeHandoff({ code, verifier }, transport.auth);
   // A refused code may be a stray link's, so the verifier waits on for the code its own sign-in returns with.
-  if (!traded.ok) return { ok: false, code: traded.failure.code };
+  if (!traded.ok) return refused(traded.failure);
   await abandonHandoff();
   return (await adoptSignIn(traded.value)) ? { ok: true } : { ok: false, code: AUTH_UNREADABLE.code };
 }
@@ -299,6 +321,49 @@ export function useSignOut(): SignOut {
     go(screenPath(await routeTable(), "sign-in"), { load: true });
   });
   return { run: action.run, pending: action.pending, failure: action.failure };
+}
+
+/** What {@link useHeldAccount} gives the suspended screen. */
+export interface HeldAccountRead {
+  /** The account as last answered, or `null` until the Worker has said. Nothing may be assumed of it before then. */
+  readonly account: HeldAccount | null;
+  /** Whether the Worker is being asked. */
+  readonly loading: boolean;
+  /** Why the Worker could not say, or `null`. */
+  readonly failure: Error | null;
+  /**
+   * Whether the last {@link HeldAccountRead.check} left this screen nothing to say: the account may act, or it was a
+   * guest's and this device no longer holds it. Leave for home.
+   */
+  readonly back: boolean;
+  /** Ask again. */
+  readonly check: () => void;
+}
+
+/** The account this device is signed in to, for a screen that must not sign a guest out. */
+export function useHeldAccount(): HeldAccountRead {
+  const [checking, setChecking] = useState(false);
+  // An answer that names nobody does not say who was here, so an earlier one that named a guest is remembered.
+  const wasGuest = useRef(false);
+  const read = useRead("held-account", async () => {
+    // A store that cannot be read may hold a guest, and the Worker would answer a request without it as nobody's.
+    if ((await restoreStored()) === "unreadable") throw new Error(STORE_UNREADABLE);
+    const held = await heldAccount(transport.auth);
+    if (!held.ok) throw new Error(held.failure.code);
+    const { guest, live, suspension } = held.value;
+    wasGuest.current ||= guest;
+    return { account: held.value, leave: live || (wasGuest.current && !guest && suspension === null) };
+  });
+  return {
+    account: read.value?.account ?? null,
+    loading: read.loading,
+    failure: read.failure,
+    back: checking && !read.loading && read.failure === null && read.value?.leave === true,
+    check: () => {
+      setChecking(true);
+      read.refresh();
+    },
+  };
 }
 
 /** The session as component state, plus a `refresh` for after a sign-in completes. */

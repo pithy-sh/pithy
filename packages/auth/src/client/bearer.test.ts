@@ -533,6 +533,54 @@ describe("rotation", () => {
     expect(store.data.has(BEARER_STORAGE_KEY)).toBe(false);
   });
 
+  test("a credential refused because its account is suspended is kept, and is rotated once the account may act", async () => {
+    const log: Step[] = [];
+    const store = memoryStore(log);
+    const time = clock();
+    let suspended = true;
+    const refusal = {
+      status: 403,
+      body: {
+        error: {
+          code: "auth/account_suspended",
+          status: 403,
+          message: "Under review.",
+          params: { guest: true, suspendedUntil: "2026-02-01T00:00:00.000Z" },
+        },
+      },
+    };
+    const session = createBearerSession({
+      origin: ORIGIN,
+      store,
+      device: DEVICE,
+      now: time.now,
+      fetch: scripted(log, {
+        "/auth/get-session": () =>
+          suspended
+            ? refusal
+            : { status: 200, body: { user: { id: "g1" }, session: { expiresAt: new Date(time.now()).toISOString() } } },
+        "/auth/token/rotate": () =>
+          suspended ? refusal : rotated("raw-token-2", time.now() + ROTATION_MARGIN_MS * 10),
+      }),
+    });
+    await session.adopt("raw-token-1");
+    const failure = {
+      code: "auth/account_suspended",
+      message: "Under review.",
+      action: null,
+      params: { guest: true, suspendedUntil: "2026-02-01T00:00:00.000Z" },
+    };
+    expect(await getSession(session.options)).toEqual({ ok: false, failure });
+    expect(await session.rotate()).toEqual({ ok: false, failure });
+    expect(session.signedIn()).toBe(true);
+    expect(store.data.get(BEARER_STORAGE_KEY)).toContain("raw-token-1");
+    expect(log.some((step) => step.kind === "delete")).toBe(false);
+
+    suspended = false;
+    expect((await session.rotate()).ok).toBe(true);
+    expect(store.data.get(BEARER_STORAGE_KEY)).toContain("raw-token-2");
+  });
+
   test("a rotation that never reached the Worker keeps the credential, because nothing was spent", async () => {
     const log: Step[] = [];
     const session = createBearerSession({

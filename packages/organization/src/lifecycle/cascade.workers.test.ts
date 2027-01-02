@@ -82,6 +82,7 @@ function users(overrides: Partial<LifecycleDeps> = {}): LifecycleDeps {
     emit: noopEmit,
     config: {
       retention: { purgeAfterDays: 30 },
+      sessionExpiresIn: 604_800,
       lifecycleEmails: {
         accountSuspended: false,
         accountReinstated: false,
