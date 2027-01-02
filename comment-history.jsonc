@@ -54,8 +54,6 @@
     "packages/audit/src/migrations/0006_sinks.ts": 1,
     "packages/audit/src/migrations/0006_sinks.workers.test.ts": 1,
     "packages/audit/src/purge/contribution.workers.test.ts": 1,
-    "packages/audit/src/reach.ts": 1,
-    "packages/audit/src/reach.workers.test.ts": 2,
     "packages/audit/src/recorder.ts": 2,
     "packages/audit/src/recorderChain.workers.test.ts": 1,
     "packages/audit/src/routePattern.test.ts": 1,
