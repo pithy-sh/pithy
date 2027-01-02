@@ -92,10 +92,10 @@ export const AuthAuditActions = {
    */
   oauthUnlinked: "auth/oauth_unlinked",
   /**
-   * A redirect sign-in ended on a native app's deep link, and the session it made was left there as a one-time
-   * code instead of a cookie. Attributed to the account; `sessionId` names the session the code stands for. Outcome
-   * `denied`, severity `warning`, when the deep link carried no challenge to bind a code to: no code is issued and
-   * the session is deleted.
+   * A redirect sign-in ended on a native app's deep link, and the session it made was left there as a one-time code
+   * instead of a cookie. Attributed to the account; `sessionId` names the session the code stands for. With guests on,
+   * a provider sign-in waits for its app with no session yet, and the event names neither. Outcome `denied`, severity
+   * `warning`, when the deep link carried no challenge to bind a code to: no code is issued and the session is deleted.
    */
   handoffIssued: "auth/handoff_issued",
   /**

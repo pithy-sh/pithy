@@ -119,7 +119,6 @@
     "packages/auth/src/ledger/record.ts": 1,
     "packages/auth/src/lifecycle/audited.test.ts": 1,
     "packages/auth/src/lifecycle/audited.ts": 1,
-    "packages/auth/src/lifecycle/enforce.test.ts": 2,
     "packages/auth/src/lifecycle/reason.ts": 1,
     "packages/auth/src/migrations/0001_init.ts": 7,
     "packages/auth/src/migrations/0001_init.workers.test.ts": 1,

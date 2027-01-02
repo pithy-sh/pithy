@@ -150,3 +150,18 @@ export function admitsDeletionSignIn(refusal: PithyError, headers: Headers | nul
   const asked = headers?.get(ACCOUNT_DELETION_INTENT_HEADER)?.trim().toLowerCase();
   return asked === ACCOUNT_DELETION_INTENT;
 }
+
+/** How far a sign-in may go: a full session, one that can only delete its account, or the refusal it gets instead. */
+export type SignInAdmission = "open" | "deletion-only" | PithyError;
+
+/** Decide a sign-in to this account, from its row and what the request asks for. */
+export async function signInAdmission(
+  db: AuthDatabase,
+  userId: string,
+  headers: Headers | null | undefined,
+  now: Date,
+): Promise<SignInAdmission> {
+  const refusal = await lifecycleRefusalFor(db, userId, null, now);
+  if (refusal === null) return "open";
+  return admitsDeletionSignIn(refusal, headers) ? "deletion-only" : refusal;
+}

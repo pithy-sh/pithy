@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 import type { AuditEmit } from "@pithy-sh/core/src/audit/recorder";
+import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { AuthContext, BetterAuthPlugin, OAuthProvider } from "better-auth";
 import { APIError, getOAuthState } from "better-auth/api";
 import { correlation, emitDenied } from "../audit/emit";
-import type { GuestFlow } from "../guest/flow";
+import type { GuestFlow, ProviderIdentity } from "../guest/flow";
 import { sealIdentity } from "../guest/held";
 import type { ProvenIdentity } from "../guest/identity";
 import { NEUTRAL_PROVIDER_REFUSAL } from "../http/providerRefusal";
@@ -39,10 +40,11 @@ import { PROVIDER_SIGN_IN_GATE_ID } from "./pluginPolicy";
  * With guests on, the gate decides two more sign-ins:
  *
  * - **A guest's**, on the redirect callback and on `POST /sign-in/social` with an `idToken`. `gateGuest` rules on it.
- *   An unverified address gets one answer whether or not it has an account.
- * - **A native app's**, when its `callbackURL` carries a handoff challenge and the provider verified an address nobody
- *   holds. `holdForApp` seals the identity and redirects with a one-time code. No account is opened until the app
- *   trades it.
+ *   An unverified address gets one answer whether or not it has an account. When the sign-in opens somebody's account,
+ *   the app's `mergeGuest` hook runs here, before Better Auth links the provider, so its refusal writes nothing.
+ * - **A native app's**, when its `callbackURL` carries a handoff challenge and the sign-in would succeed. `holdForApp`
+ *   seals the identity and redirects with a one-time code. Nothing is opened or linked until the app trades it,
+ *   because only that request can say a guest is making it.
  *
  * It does not reach:
  *
@@ -125,9 +127,12 @@ export type HoldIdentity = (held: { sealed: string; challenge: string }) => Prom
  * The value being appended to is the OAuth state's own `errorURL`, which is where `redirectOnError`
  * reads it from too, and which `../http/errorCallbackUrl` has already normalized on the way in.
  */
-function refusalRedirect(errorURL: string, code: string): APIError {
+function refusalRedirect(errorURL: string, code: string, description?: string): APIError {
   const separator = errorURL.includes("?") ? "&" : "?";
-  const query = new URLSearchParams({ error: code }).toString();
+  const query = new URLSearchParams({
+    error: code,
+    ...(description ? { error_description: description } : {}),
+  }).toString();
   return new APIError("FOUND", undefined, new Headers({ location: `${errorURL}${separator}${query}` }));
 }
 
@@ -144,7 +149,7 @@ function refusalWithoutRedirect(): APIError {
 }
 
 /**
- * Is this provider identity already attached to some account here? Row 1.
+ * Who this provider identity is already attached to, or null when nobody. Row 1.
  *
  * **Keyed on `(providerId, accountId)`, the key Better Auth's callback looks an account up by.** The two must match. A
  * false match only passes the attempt through for Better Auth to decide. A false miss would refuse somebody whose
@@ -155,25 +160,23 @@ function refusalWithoutRedirect(): APIError {
  * `ctx.adapter` rather than a Kysely query: the adapter already maps `account` to `pithyAuthAccounts` and camelCase to
  * snake_case, and a query written here would be a second spelling of that mapping.
  */
-async function identityAlreadyAttached(
+async function attachedOwner(
   ctx: AuthContext,
   provider: OAuthProvider,
   token: UserInfoToken,
   profile: object,
-): Promise<boolean> {
+): Promise<string | null> {
   const subject = await provider.accountSubject({ tokens: token, profile });
   const accountId = String(subject);
-  if (accountId.trim().length === 0) return false;
-  const row = await ctx.adapter.findOne({
+  if (accountId.trim().length === 0) return null;
+  const row = await ctx.adapter.findOne<{ userId: string }>({
     model: "account",
     where: [
       { field: "providerId", value: provider.id },
       { field: "accountId", value: accountId },
     ],
   });
-  // `undefined` as well as `null`: the contract says `T | null`, and an adapter answering the other
-  // absent value would otherwise read as a match — which is the pass-through direction, but by accident.
-  return row !== null && row !== undefined;
+  return row?.userId ?? null;
 }
 
 /**
@@ -216,8 +219,28 @@ async function gateProviderSignIn(args: {
   const email = result.user.email;
   if (!email) return;
 
+  // A native app's sign-in that would go through is held instead, so the app's own request can say whether a guest is
+  // making it. The account it opens is asked first: a refusal it gives belongs on the app's link, as it does without
+  // guests. A sign-in that may only delete the account takes no guest, so it need not wait.
+  const pass = async (ownerId: string | null): Promise<void> => {
+    if (link.challenge === null || !deps.holdIdentity || !deps.flow) return;
+    const admitted = ownerId === null ? "open" : await deps.flow.admission(ownerId);
+    if (admitted instanceof PithyError) return refuseWith(admitted, state);
+    if (admitted === "deletion-only") return;
+    throw await holdForApp({
+      ctx,
+      provider,
+      token,
+      result,
+      hold: deps.holdIdentity,
+      link: link.url,
+      challenge: link.challenge,
+    });
+  };
+
   // Row 1.
-  if (await identityAlreadyAttached(ctx, provider, token, result.data)) return;
+  const attached = await attachedOwner(ctx, provider, token, result.data);
+  if (attached !== null) return pass(attached);
 
   const local = await ctx.internalAdapter.findUserByEmail(email);
 
@@ -230,21 +253,12 @@ async function gateProviderSignIn(args: {
   const providerVouches = ctx.trustedProviders.includes(provider.id) || result.user.emailVerified === true;
   const requireLocalEmailVerified = ctx.options.account?.accountLinking?.requireLocalEmailVerified ?? true;
   const localVouches = !requireLocalEmailVerified || local?.user.emailVerified === true;
-  if (local && providerVouches && localVouches) return;
+  if (local && providerVouches && localVouches) return pass(local.user.id);
 
-  // A verified address nobody holds, signed in to from a native app: held, so the app's own request can say whether a
-  // guest is adding it. This comes before the refusal because the trade applies the provider's sign-up policy itself.
-  if (local === null && result.user.emailVerified === true && link.challenge !== null && deps.holdIdentity) {
-    throw await holdForApp({
-      ctx,
-      provider,
-      token,
-      result,
-      hold: deps.holdIdentity,
-      link: link.url,
-      challenge: link.challenge,
-    });
-  }
+  // A verified address nobody holds. This comes before the refusal because the trade applies the provider's sign-up
+  // policy itself.
+  if (local === null && result.user.emailVerified === true) await pass(null);
+
   // Rows 3 and 4. **Refuse only where Better Auth certainly would**, or an ordinary first sign-up is refused too. Three
   // ways it is certain:
   //
@@ -281,6 +295,15 @@ async function refuseSuspendedGuest(deps: ProviderSignInGateDeps, state: OAuthSt
   await emitDenied(deps.emit, { ...correlation(deps.headers), detail: reason });
   if (typeof state?.errorURL === "string") throw refusalRedirect(state.errorURL, reason);
   throw new APIError("FORBIDDEN", { code: "auth/account_suspended", message: "This account is suspended." });
+}
+
+/**
+ * Refuse with a code the person signing in may read: the standing of the account they proved they hold, or a merge that
+ * failed. On the callback it goes back as Better Auth's own redirect carries one, with the message as the description.
+ */
+function refuseWith(refusal: PithyError, state: OAuthState): never {
+  if (typeof state?.errorURL !== "string") throw refusal;
+  throw refusalRedirect(state.errorURL, refusal.payload.code, refusal.payload.message);
 }
 
 /** Whether this flow links a provider to an account from inside it. */
@@ -326,21 +349,27 @@ async function gateGuest(args: {
   const { flow } = deps;
   const { email, emailVerified, name, image } = result.user;
   if (!flow || !email) return;
-  if (await identityAlreadyAttached(ctx, provider, token, result.data)) return flow.join(guest);
-  const holder = async () => (await ctx.internalAdapter.findUserByEmail(email.toLowerCase()))?.user;
-  let owner = await holder();
-  if (emailVerified !== true) return refuse(deps, state, owner !== undefined);
-  // Given even where this provider may open no account: the guest's is open already.
-  if (owner === undefined && (await flow.give(guest, { email, name, image }))) return;
-  // Somebody took the email between the two statements, and theirs is the account to sign in to.
-  owner ??= await holder();
-  if (owner?.emailVerified !== true) return refuse(deps, state, owner !== undefined);
-  flow.join(guest);
+  const identity: ProviderIdentity = {
+    providerId: provider.id,
+    accountId: String(await provider.accountSubject({ tokens: token, profile: result.data })),
+    email,
+    emailVerified: emailVerified === true,
+    name,
+    image,
+  };
+  let unproven: { readonly accountExists: boolean } | null;
+  try {
+    unproven = await flow.signInWithProvider(guest, identity, ctx.internalAdapter);
+  } catch (failure) {
+    if (failure instanceof PithyError) refuseWith(failure, state);
+    throw failure;
+  }
+  if (unproven !== null) await refuse(deps, state, unproven.accountExists);
 }
 
 /**
- * Keep a verified identity nobody has for the app that asked, and answer the redirect that carries its code. No
- * account is opened yet: {@link ProvenIdentity} says why.
+ * Keep an identity for the app that asked, and answer the redirect that carries its code. Nobody is signed in yet:
+ * {@link ProvenIdentity} says why.
  */
 async function holdForApp(args: {
   ctx: AuthContext;
@@ -356,6 +385,7 @@ async function holdForApp(args: {
     providerId: provider.id,
     accountId: String(await provider.accountSubject({ tokens: token, profile: result.data })),
     email: String(result.user.email).toLowerCase() as ProvenIdentity["email"],
+    emailVerified: result.user.emailVerified === true,
     name: (result.user.name || null) as ProvenIdentity["name"],
     image: (result.user.image ?? null) as ProvenIdentity["image"],
     accessToken: (token.accessToken ?? null) as ProvenIdentity["accessToken"],

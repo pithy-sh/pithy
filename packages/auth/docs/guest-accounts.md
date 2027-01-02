@@ -93,7 +93,7 @@ A guest does not need those two routes. A sign-in that carries the guest's crede
 - **A provider redirect on a phone.** Trade the one-time code at `POST /auth/handoff` with the guest's `Authorization: Bearer`. The scaffold does. [`apple-signin.md`](apple-signin.md) §6 has the handoff.
 - **`POST /auth/link-social`.** For a guest it answers as `/auth/sign-in/social` does, and asks for no recent sign-in.
 
-An email the provider verified needs no code. One it did not verify is refused, with the same answer whether or not the address has an account. The guest is unchanged. A provider's name, picture and language fill only what the guest left empty. A provider with `allowSignUp: false` still adds its email to a guest, since the account already exists.
+An email the provider verified needs no code. One it did not verify is refused, with the same answer whether or not the address has an account. The guest is unchanged. A provider that is already on an account opens that account, whether or not it verified the email, and the guest joins it. A provider's name, picture and language fill only what the guest left empty. A provider with `allowSignUp: false` still adds its email to a guest, since the account already exists.
 
 Compare `user.id` before and after to tell `added` from `joined` on these routes. Only `/guest/email/confirm` names the outcome.
 
@@ -129,9 +129,11 @@ auth({
 
 It gets both ids, the D1 binding, and the same `runtime` as [the lifecycle hooks](account-lifecycle.md#hooks): `{ env, waitUntil? }`.
 
-- **It runs before anything is deleted**, and before the new session exists.
-- **If it throws, the merge stops.** The caller gets 500 `auth/guest_merge_failed`. A browser redirect carries the code as `?error=`. The guest is kept and its session still works. Your error goes to the log, never to the client. The code or provider sign-in is spent, so the person starts that step again.
-- **Make it safe to repeat.** It may run more than once for one pair: a failure after it returns sends the person round again. The update above moves nothing the second time. Adding a guest's coins to a balance would count them twice, so record the pair and skip it when you have seen it.
+- **It runs before anything changes**: before the sign-in method is added to the account, before the new session exists, and before the guest is deleted.
+- **If it throws, the merge stops.** The caller gets 500 `auth/guest_merge_failed`. A browser redirect carries the code as `?error=`. The guest is kept and its session still works. The account is as it was too: a provider the guest signed in with is not added to it. Your error goes to the log, never to the client. The code or provider sign-in is spent, so the person starts that step again.
+- **If the guest then cannot be deleted**, the caller gets the same `auth/guest_merge_failed` and the sign-in is undone. A sign-in method it added is removed, and one the account already had stays. What your hook moved stays moved.
+- **A provider that one of your own Better Auth `plugins` brings is the exception.** On a native redirect it is added to the account before the hook runs, and it stays if the hook refuses or the guest cannot be deleted.
+- **Make it safe to repeat.** It runs once per sign-in, but it may run more than once for one pair: a failure after it returns sends the person round again. The update above moves nothing the second time. Adding a guest's coins to a balance would count them twice, so record the pair and skip it when you have seen it.
 
 It runs only on `joined`. On `added` the id does not change and there is nothing to move.
 
