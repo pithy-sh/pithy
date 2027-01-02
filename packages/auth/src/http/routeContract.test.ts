@@ -19,6 +19,7 @@ import {
   AUTH_CONTROL_PLANE_SCOPES,
   AUTH_DEVICES_READ_SCOPE,
   AUTH_DEVICES_REVOKE_SCOPE,
+  AUTH_HANDLES_MODERATE_SCOPE,
   AUTH_SESSIONS_REVOKE_SCOPE,
   AUTH_USERS_DELETE_SCOPE,
   AUTH_USERS_EXPORT_SCOPE,
@@ -91,7 +92,7 @@ function makeApp(basePath = "/auth") {
 }
 
 /** Every admin route, as `guards.ts` advertises it — the one list both the routes and the manifest read. */
-const ADMIN_ROUTES = authAdminRoutes("/auth");
+const ADMIN_ROUTES = authAdminRoutes("/auth", true);
 
 /**
  * Every distinct `METHOD /path` Hono mounted, the `ALL` entries excluded.
@@ -148,6 +149,7 @@ describe("route contract: every path param is validated", () => {
       "/auth/admin/users/:userId",
       "/auth/admin/users/:userId/devices/revoke",
       "/auth/admin/users/:userId/export",
+      "/auth/admin/users/:userId/handle/reset",
       "/auth/admin/users/:userId/reinstate",
       "/auth/admin/users/:userId/restore",
       "/auth/admin/users/:userId/sessions/revoke",
@@ -273,9 +275,24 @@ describe("the control-plane admin surface", () => {
         AUTH_USERS_DELETE_SCOPE,
         AUTH_USERS_EXPORT_SCOPE,
         AUTH_VERIFICATIONS_READ_SCOPE,
+        AUTH_HANDLES_MODERATE_SCOPE,
       ]).size,
-    ).toBe(9);
-    expect(AUTH_CONTROL_PLANE_SCOPES).toHaveLength(9);
+    ).toBe(10);
+    expect(AUTH_CONTROL_PLANE_SCOPES).toHaveLength(10);
+  });
+
+  test("resetting and unblocking a handle are one grant, finding and listing are the user read", () => {
+    const of = (scope: string) =>
+      ADMIN_ROUTES.filter((route) => route.scope === scope && route.path.includes("handle")).map(
+        (route) => `${route.method} ${route.path}`,
+      );
+    expect(AUTH_HANDLES_MODERATE_SCOPE).toBe("auth:handles:moderate");
+    expect(of(AUTH_HANDLES_MODERATE_SCOPE)).toEqual([
+      "POST /auth/admin/handles/unblock",
+      "POST /auth/admin/users/:userId/handle/reset",
+    ]);
+    expect(of(AUTH_USERS_READ_SCOPE)).toEqual(["POST /auth/admin/handles/lookup", "GET /auth/admin/handles/blocks"]);
+    expect(authAdminRoutes("/auth").filter((route) => route.path.includes("handle"))).toEqual([]);
   });
 
   test("the verification ledger is its own read, and reading a user confers none of it (#829)", () => {
@@ -359,8 +376,8 @@ describe("the advertised admin surface matches what is mounted", () => {
   });
 
   test("the probe reads the whole mounted surface, not a slice of it", () => {
-    // Anti-vacuity for the check above, exact rather than a floor: thirty-one routes carry a method — the thirteen
-    // admin ones and the eighteen a person or an app calls. A thirty-second is either a new admin route, which the
+    // Anti-vacuity for the check above, exact rather than a floor: thirty-five routes carry a method — the seventeen
+    // admin ones and the eighteen a person or an app calls. A thirty-sixth is either a new admin route, which the
     // check above then demands a declaration for, or a new user route, which is a deliberate edit here.
     expect(
       mountedRoutes(makeApp())
@@ -371,6 +388,7 @@ describe("the advertised admin surface matches what is mounted", () => {
       "DELETE /auth/account",
       "DELETE /auth/admin/users/:userId",
       "GET /auth/admin/devices",
+      "GET /auth/admin/handles/blocks",
       "GET /auth/admin/users",
       "GET /auth/admin/users/:userId",
       "GET /auth/admin/verifications",
@@ -384,9 +402,12 @@ describe("the advertised admin surface matches what is mounted", () => {
       "GET /auth/profile/image",
       // The address a native app opens in the system browser to start a redirect sign-in there.
       "GET /auth/sign-in/social/start",
+      "POST /auth/admin/handles/lookup",
+      "POST /auth/admin/handles/unblock",
       "POST /auth/admin/sessions/revoke",
       "POST /auth/admin/users/:userId/devices/revoke",
       "POST /auth/admin/users/:userId/export",
+      "POST /auth/admin/users/:userId/handle/reset",
       "POST /auth/admin/users/:userId/reinstate",
       "POST /auth/admin/users/:userId/restore",
       "POST /auth/admin/users/:userId/sessions/revoke",
@@ -571,7 +592,15 @@ describe("route contract: the guest routes follow methods.guest", () => {
 });
 
 describe("route contract: the handle routes follow handles", () => {
-  const HANDLE_ROUTES = ["GET /auth/handle", "PUT /auth/handle", "POST /auth/handles/lookup"];
+  const HANDLE_ROUTES = [
+    "GET /auth/handle",
+    "PUT /auth/handle",
+    "POST /auth/handles/lookup",
+    "POST /auth/admin/handles/lookup",
+    "GET /auth/admin/handles/blocks",
+    "POST /auth/admin/handles/unblock",
+    "POST /auth/admin/users/:userId/handle/reset",
+  ];
 
   test.each([
     ["off", false],

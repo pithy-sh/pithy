@@ -230,6 +230,19 @@ export const AuthAuditActions = {
    */
   adminUserExported: "auth/admin_user_exported",
   /**
+   * An operator reset a user's handle: the user has a random one, and the old one is blocked. Carries the reason and
+   * the user's id, and never the handle. A refused reset is `denied` under the same action, with its code.
+   */
+  adminHandleReset: "auth/admin_handle_reset",
+  /**
+   * An operator unblocked a handle, which is the resource, folded as the block holds it. Carries the reason. A call
+   * that found no block has `metadata.changed: false` and no resource id. A refused body is `denied`, with its code.
+   * Names no user.
+   */
+  adminHandleUnblocked: "auth/admin_handle_unblocked",
+  /** The blocked handles were listed from the management surface. */
+  adminHandleBlocksListed: "auth/admin_handle_blocks_listed",
+  /**
    * A user let an MCP client act as them in this application. The one decision the consent screen asks,
    * recorded with the client's id and the redirect it will send tokens to — the thing that identifies it, since
    * its name is whatever it said. Asking again is a new consent and a new row.

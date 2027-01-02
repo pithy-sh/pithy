@@ -29,7 +29,7 @@ import type { ControlPlaneScope } from "@pithy-sh/core/src/controlPlane/scope/sc
  * every legitimate management call, permanently, and **no credential could fix it** — there is no user
  * to sign in as. `controlPlaneIsolation.workers.test.ts` pins both directions of that separation.
  *
- * ## Nine scopes, because these are nine different blast radii
+ * ## Ten scopes, because these are ten different blast radii
  *
  * The temptation is one `auth:admin` flag, and on this capability it is the most dangerous version of
  * that mistake. **Reading a user is a privacy operation; revoking their sessions is an availability
@@ -122,6 +122,13 @@ export const AUTH_USERS_EXPORT_SCOPE: ControlPlaneScope = "auth:users:export";
 export const AUTH_VERIFICATIONS_READ_SCOPE: ControlPlaneScope = "auth:verifications:read";
 
 /**
+ * Act on an abusive handle: reset a player's, which blocks it, and unblock one. Under `auth({ handles })` only. Apart
+ * from `auth:users:suspend` because it takes a name and never an account's access, so a moderator can hold it alone.
+ * Finding who shows a handle and listing the blocks are `auth:users:read`.
+ */
+export const AUTH_HANDLES_MODERATE_SCOPE: ControlPlaneScope = "auth:handles:moderate";
+
+/**
  * Every control-plane scope auth defines — what `pithy dashboard connect` offers for this capability,
  * and the list a manifest or a doc quotes rather than re-typing.
  *
@@ -137,6 +144,7 @@ export const AUTH_CONTROL_PLANE_SCOPES: readonly ControlPlaneScope[] = [
   AUTH_USERS_DELETE_SCOPE,
   AUTH_USERS_EXPORT_SCOPE,
   AUTH_VERIFICATIONS_READ_SCOPE,
+  AUTH_HANDLES_MODERATE_SCOPE,
 ];
 
 /**
@@ -150,8 +158,10 @@ export const AUTH_CONTROL_PLANE_SCOPES: readonly ControlPlaneScope[] = [
  *
  * The summaries say what the operation is *for*. A client renders these next to a button somebody is
  * about to press on a real person's account.
+ *
+ * `handles` is whether `auth({ handles })` is on. Off, the handle routes are not mounted, and not declared.
  */
-export function authAdminRoutes(basePath: string): AdminRouteDeclaration[] {
+export function authAdminRoutes(basePath: string, handles = false): AdminRouteDeclaration[] {
   return [
     {
       method: "GET",
@@ -260,6 +270,46 @@ export function authAdminRoutes(basePath: string): AdminRouteDeclaration[] {
       kind: "reads",
       readInBody: true,
       summary: "Everything the kit holds about one user, from every capability — the answer to an access request.",
+    },
+    ...(handles ? handleAdminRoutes(basePath) : []),
+  ];
+}
+
+/** The part of the surface `auth({ handles })` adds. */
+function handleAdminRoutes(basePath: string): AdminRouteDeclaration[] {
+  return [
+    {
+      method: "POST",
+      operation: "handles.lookup",
+      path: `${basePath}/admin/handles/lookup`,
+      scope: AUTH_USERS_READ_SCOPE,
+      kind: "reads",
+      readInBody: true,
+      summary: "Find the user who shows a handle, the handle in the body so it never reaches a request log.",
+    },
+    {
+      method: "GET",
+      operation: "handles.blocks.list",
+      path: `${basePath}/admin/handles/blocks`,
+      scope: AUTH_USERS_READ_SCOPE,
+      kind: "reads",
+      summary: "The blocked handles, newest first, each with why it was blocked.",
+    },
+    {
+      method: "POST",
+      operation: "handles.unblock",
+      path: `${basePath}/admin/handles/unblock`,
+      scope: AUTH_HANDLES_MODERATE_SCOPE,
+      kind: "writes",
+      summary: "Unblock a handle, with a reason. Anyone can take it again.",
+    },
+    {
+      method: "POST",
+      operation: "users.handle.reset",
+      path: `${basePath}/admin/users/:userId/handle/reset`,
+      scope: AUTH_HANDLES_MODERATE_SCOPE,
+      kind: "writes",
+      summary: "Replace an abusive handle with a random one, with a reason. The old one is blocked.",
     },
   ];
 }

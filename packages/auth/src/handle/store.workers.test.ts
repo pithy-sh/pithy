@@ -11,10 +11,13 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { handleDatabase } from "../data/tables";
 import { AUTH_MIGRATION_ORDER } from "../migrations/0001_init";
 import { authMigrations } from "../migrations/set";
+import { isBlocked, listHandleBlocks, unblockHandle } from "./blocks";
 import { HandleSettings } from "./config";
+import { type ResetHandleInput, resetHandle } from "./reset";
 import {
   eraseHandleStatements,
   exportHandle,
+  findByHandle,
   handlesOf,
   lookupHandle,
   readOwnHandle,
@@ -55,6 +58,32 @@ async function set(
     return { code: error.payload.code, params: error.payload.params };
   }
 }
+
+/** Reset a handle as an operator does, answering the new one, or the refusal's code. */
+async function reset(
+  userId: string,
+  handle: string,
+  now: Date = T0,
+  extra: Partial<ResetHandleInput> = {},
+): Promise<{ handle: string } | { code: string }> {
+  try {
+    return await resetHandle(db, d1, { userId, handle, reason: "abuse", settings: SETTINGS, now, ...extra });
+  } catch (error) {
+    if (!(error instanceof PithyError)) throw error;
+    return { code: error.payload.code };
+  }
+}
+
+/** Every row the three handle tables hold, to compare before and after a write that must change nothing. */
+async function everything() {
+  return {
+    handles: await rows("select * from pithy_auth_handles order by user_id"),
+    holds: await rows("select * from pithy_auth_handle_holds order by folded"),
+    blocks: await rows("select * from pithy_auth_handle_blocks order by folded"),
+  };
+}
+
+const TAKEN = { code: "auth/handle_taken", params: undefined };
 
 async function rows(sql: string, ...values: unknown[]): Promise<Record<string, unknown>[]> {
   return (
@@ -125,6 +154,18 @@ describe("setting a handle", () => {
     expect(await set("u1", "Ada", at(1), { moderate })).toMatchObject({ code: "auth/handle_taken" });
     expect(await readOwnHandle(db, "u1", SETTINGS, at(1))).toEqual({ handle: "Grace", changeableAt: null });
     expect(await rows("select folded from pithy_auth_handle_holds")).toEqual([{ folded: "ada" }]);
+  });
+
+  test("a change that lost to the same change does not renew the hold the first one made", async () => {
+    await set("u1", "Ada");
+    let after: Awaited<ReturnType<typeof everything>> | undefined;
+    const moderate = async (): Promise<ModerationVerdict> => {
+      await set("u1", "Grace", at(1));
+      after = await everything();
+      return { verdict: "allow" };
+    };
+    expect(await set("u1", "Grace", at(2), { moderate })).toEqual(TAKEN);
+    expect(await everything()).toEqual(after);
   });
 
   test("setting the handle already held changes nothing", async () => {
@@ -298,5 +339,270 @@ describe("erasure and export", () => {
   test("erasing an account with no handle changes nothing", async () => {
     await d1.batch(eraseHandleStatements(db, d1, "u1", T0, SETTINGS));
     expect(await rows("select * from pithy_auth_handle_holds")).toEqual([]);
+  });
+});
+
+describe("resetting a handle", () => {
+  test("gives the player a generated handle, and blocks the old one with the reason and no user id", async () => {
+    await set("u1", "Nasty");
+    const result = await reset("u1", "Nasty");
+    expect(result).toEqual({ handle: expect.stringMatching(/^player-\d{4}$/) });
+    expect(await readOwnHandle(db, "u1", SETTINGS, T0)).toEqual({ ...result, changeableAt: null });
+    expect(await rows("select * from pithy_auth_handle_blocks")).toEqual([
+      { id: 1, folded: "nasty", handle: "Nasty", reason: "abuse", blocked_at: T0.getTime() },
+    ]);
+  });
+
+  test("clears a running cooldown, and the free change is exactly one", async () => {
+    await set("u1", "Ada");
+    await set("u1", "Nasty", at(1));
+    await reset("u1", "Nasty", at(2));
+    expect(await set("u1", "Grace", at(3))).toEqual({ handle: "Grace", changeableAt: at(27).toISOString() });
+    expect(await set("u1", "Lady", at(4))).toMatchObject({ code: "auth/handle_cooldown" });
+    // The handle given up before the reset is no second free change.
+    expect(await set("u1", "Ada", at(4))).toEqual(TAKEN);
+    expect(await set("u1", "Lady", at(27))).toMatchObject({ handle: "Lady" });
+  });
+
+  test("two changes racing for the free one: only the first lands, though it changes nothing but case", async () => {
+    await set("u1", "Nasty");
+    await reset("u1", "Nasty", T0, { generate: () => "player-4821" });
+    let first: Awaited<ReturnType<typeof set>> | undefined;
+    const moderate = async (): Promise<ModerationVerdict> => {
+      first = await set("u1", "Player-4821", at(1));
+      return { verdict: "allow" };
+    };
+    expect(await set("u1", "Grace", at(1), { moderate })).toEqual(TAKEN);
+    expect(first).toMatchObject({ handle: "Player-4821" });
+    expect(await readOwnHandle(db, "u1", SETTINGS, at(1))).toEqual({ handle: "Player-4821", changeableAt: at(25) });
+    expect((await everything()).holds).toEqual([]);
+  });
+
+  test("a take-back the reset overtakes is refused, and the handle stays held for its player", async () => {
+    await set("u1", "Ada");
+    await set("u1", "Nasty", at(1));
+    let after: Awaited<ReturnType<typeof everything>> | undefined;
+    const moderate = async (): Promise<ModerationVerdict> => {
+      await reset("u1", "Nasty", at(2));
+      after = await everything();
+      return { verdict: "allow" };
+    };
+    expect(await set("u1", "Ada", at(2), { moderate })).toEqual(TAKEN);
+    expect(after?.holds).toEqual([{ folded: "ada", user_id: "u1", expires_at: at(25).getTime() }]);
+    expect(await everything()).toEqual(after);
+    expect(await set("u2", "Ada", at(3))).toEqual(TAKEN);
+    expect(await set("u1", "Ada", at(3))).toMatchObject({ handle: "Ada" });
+  });
+
+  test("taking back the handle given up before the reset is the free change, and starts the cooldown", async () => {
+    await set("u1", "Ada");
+    await set("u1", "Nasty", at(1));
+    await reset("u1", "Nasty", at(2));
+    expect(await set("u1", "Ada", at(3))).toEqual({ handle: "Ada", changeableAt: at(27).toISOString() });
+    expect(await set("u1", "Lady", at(4))).toMatchObject({ code: "auth/handle_cooldown" });
+  });
+
+  test("a handle the player changed since is refused, and nothing changes", async () => {
+    await set("u1", "Nasty");
+    await set("u1", "Ada", at(1));
+    const before = await everything();
+    expect(await reset("u1", "Nasty", at(2))).toEqual({ code: "auth/handle_changed" });
+    expect(await everything()).toEqual(before);
+  });
+
+  test("a handle the player changes while the reset is in flight is refused, with no block left behind", async () => {
+    await set("u1", "Nasty");
+    let raced: Awaited<ReturnType<typeof everything>> | undefined;
+    // The reset has read the account and drawn its handle; the player's change lands before the batch.
+    const racing = new Proxy(d1, {
+      get(target, key) {
+        if (key !== "batch") return Reflect.get(target, key).bind(target);
+        return async (statements: Parameters<D1Database["batch"]>[0]) => {
+          if (!raced) {
+            await set("u1", "Ada", at(1));
+            raced = await everything();
+          }
+          return target.batch(statements);
+        };
+      },
+    });
+    await expect(
+      resetHandle(db, racing, { userId: "u1", handle: "Nasty", reason: "abuse", settings: SETTINGS, now: at(1) }),
+    ).rejects.toMatchObject({ payload: { code: "auth/handle_changed" } });
+    expect(raced).toBeDefined();
+    expect(await everything()).toEqual(raced);
+  });
+
+  test("a generated handle somebody takes while the reset is in flight is drawn again, not reported", async () => {
+    await set("u1", "Nasty");
+    let batches = 0;
+    const racing = new Proxy(d1, {
+      get(target, key) {
+        if (key !== "batch") return Reflect.get(target, key).bind(target);
+        return async (statements: Parameters<D1Database["batch"]>[0]) => {
+          if (batches++ === 0) await set("u2", "player-1111");
+          const results = await target.batch(statements);
+          if (batches === 1) expect((await everything()).blocks).toEqual([]);
+          return results;
+        };
+      },
+    });
+    const generate = (_settings: HandleSettings, attempt: number) => (attempt === 0 ? "player-1111" : "player-2222");
+    expect(
+      await resetHandle(db, racing, {
+        userId: "u1",
+        handle: "Nasty",
+        reason: "abuse",
+        settings: SETTINGS,
+        now: T0,
+        generate,
+      }),
+    ).toEqual({ handle: "player-2222" });
+    expect(batches).toBe(2);
+    expect(await readOwnHandle(db, "u2", SETTINGS, T0)).toMatchObject({ handle: "player-1111" });
+  });
+
+  test("a write that fails part way changes nothing", async () => {
+    await set("u1", "Nasty");
+    const before = await everything();
+    await d1
+      .prepare(
+        "create trigger refuse_reset before update on pithy_auth_handles begin select raise(abort, 'refused'); end",
+      )
+      .run();
+    await expect(reset("u1", "Nasty")).rejects.toThrow(/refused/);
+    expect(await everything()).toEqual(before);
+  });
+
+  test("the generated handle is neither taken, held nor blocked, by any look-alike of it", async () => {
+    await user("u3");
+    await user("u4");
+    await set("u2", "player-1000");
+    await set("u3", "PLAYER-2000");
+    await set("u3", "Other", at(1));
+    await set("u4", "player-3000");
+    await reset("u4", "player-3000", at(1), { generate: () => "player-9999" });
+    await set("u1", "Nasty");
+    const draws = ["player-1ooo", "player-2000", "player-3000", "player-4000"];
+    let drawn = 0;
+    const generate = () => draws[drawn++ % draws.length] ?? "";
+    expect(await reset("u1", "Nasty", at(2), { generate })).toEqual({ handle: "player-4000" });
+  });
+
+  test("a range with nothing free is refused with a code, and nothing changes", async () => {
+    await set("u2", "a", T0, { settings: HandleSettings.parse({ minLength: 1, maxLength: 1 }) });
+    await set("u1", "Nasty");
+    const before = await everything();
+    expect(await reset("u1", "Nasty", T0, { generate: () => "a" })).toEqual({ code: "auth/handle_none_free" });
+    expect(await everything()).toEqual(before);
+  });
+
+  test("a range of one character still gives a handle while one is free", async () => {
+    const settings = HandleSettings.parse({ minLength: 1, maxLength: 1 });
+    await set("u1", "x", T0, { settings });
+    const result = await reset("u1", "x", T0, { settings });
+    expect(result).toEqual({ handle: expect.stringMatching(/^[a-z0-9]$/) });
+    expect(result).not.toEqual({ handle: "x" });
+  });
+
+  test("an account with no handle is refused with its own code", async () => {
+    expect(await reset("u1", "Nasty")).toEqual({ code: "auth/handle_not_set" });
+    expect((await everything()).blocks).toEqual([]);
+  });
+});
+
+describe("a blocked handle", () => {
+  beforeEach(async () => {
+    await set("u1", "Nasty");
+    await reset("u1", "Nasty");
+  });
+
+  test.each([
+    ["before the cooldown ends", 1],
+    ["long after it", 1000],
+  ])("is taken for everyone %s, in every look-alike, its previous owner included", async (_name, hours) => {
+    for (const handle of ["Nasty", "nasty", "NASTY"]) {
+      expect(await set("u1", handle, at(hours))).toEqual(TAKEN);
+      expect(await set("u2", handle, at(hours))).toEqual(TAKEN);
+    }
+  });
+
+  test("is taken for a player holding it from a change of their own", async () => {
+    await d1
+      .prepare("insert into pithy_auth_handle_holds (folded, user_id, expires_at) values ('nasty', 'u1', ?)")
+      .bind(at(24).getTime())
+      .run();
+    expect(await set("u1", "Nasty", at(1))).toEqual(TAKEN);
+    // Nor does the export say it is there to take back.
+    expect((await exportHandle(db, "u1"))?.held).toEqual([]);
+  });
+
+  test("a block that lands while a player's write of that handle is in flight is honored", async () => {
+    const block = async (): Promise<ModerationVerdict> => {
+      await d1
+        .prepare(
+          "insert into pithy_auth_handle_blocks (folded, handle, reason, blocked_at) values ('rude', 'Rude', 'x', 0)",
+        )
+        .run();
+      return { verdict: "allow" };
+    };
+    expect(await set("u2", "Rude", T0, { moderate: block })).toEqual(TAKEN);
+    expect(await readOwnHandle(db, "u2", SETTINGS, T0)).toMatchObject({ handle: null });
+    await d1.prepare("delete from pithy_auth_handle_blocks where folded = 'rude'").run();
+    await set("u2", "Grace");
+    expect(await set("u2", "Rude", T0, { moderate: block })).toEqual(TAKEN);
+    expect(await readOwnHandle(db, "u2", SETTINGS, T0)).toMatchObject({ handle: "Grace" });
+  });
+
+  test("looks up as a held one does, for as long as it is blocked", async () => {
+    expect(await lookupHandle(db, "NASTY", at(1000))).toEqual({ handle: "NASTY", held: true });
+  });
+
+  test("survives its player's erasure, and names nobody", async () => {
+    await d1.batch(eraseHandleStatements(db, d1, "u1", at(1), SETTINGS));
+    await d1.prepare("delete from pithy_auth_users where id = 'u1'").run();
+    expect(await isBlocked(db, "nasty")).toBe(true);
+    expect(JSON.stringify(await rows("select * from pithy_auth_handle_blocks"))).not.toContain("u1");
+    expect(await set("u2", "Nasty", at(1000))).toEqual(TAKEN);
+  });
+
+  test("is free to anyone once it is unblocked, by any look-alike, and unblocking again finds nothing", async () => {
+    expect(await unblockHandle(db, "nASTY")).toMatchObject({ handle: "Nasty", reason: "abuse", blockedAt: T0 });
+    expect(await unblockHandle(db, "Nasty")).toBeNull();
+    expect(await lookupHandle(db, "Nasty", T0)).toBeNull();
+    expect(await set("u2", "Nasty")).toEqual({ handle: "Nasty", changeableAt: null });
+  });
+
+  test("a hold on it goes with the reset, so unblocking frees it for everyone", async () => {
+    await set("u2", "Rude");
+    await d1
+      .prepare("insert into pithy_auth_handle_holds (folded, user_id, expires_at) values ('rude', 'u2', ?)")
+      .bind(at(24).getTime())
+      .run();
+    await reset("u2", "Rude");
+    await unblockHandle(db, "Rude");
+    await user("u3");
+    expect(await set("u3", "Rude", at(1))).toMatchObject({ handle: "Rude" });
+  });
+
+  test("is listed newest first, a page at a time, on a cursor that does not hold the handle", async () => {
+    await set("u2", "Rude");
+    await reset("u2", "Rude", at(1));
+    const first = await listHandleBlocks(db, { limit: 1 });
+    expect(first.items.map((block) => block.handle)).toEqual(["Rude"]);
+    expect(atob(first.nextCursor ?? "")).not.toMatch(/rude|nasty/i);
+    const second = await listHandleBlocks(db, { limit: 1, cursor: first.nextCursor ?? undefined });
+    expect(second.items.map((block) => block.handle)).toEqual(["Nasty"]);
+    expect(second.nextCursor).toBeNull();
+  });
+});
+
+describe("finding who shows a handle", () => {
+  test("folds as uniqueness folds, and finds nobody for a free, held or blocked one", async () => {
+    await set("u1", "B0b");
+    expect(await findByHandle(db, "bob")).toEqual({ userId: "u1", handle: "B0b" });
+    await reset("u1", "B0b");
+    expect(await findByHandle(db, "bob")).toBeNull();
+    expect(await findByHandle(db, "nobody")).toBeNull();
   });
 });

@@ -43,7 +43,7 @@ export const HandlesConfig = z
   .union([z.boolean().describe("`true` turns handles on with the defaults; `false` leaves them off."), HandleSettings])
   .default(false)
   .describe(
-    "A unique public handle per player, checked by the text moderator, shown beside leaderboard entries with `include=handle`, exported and purged with the account. Off by default. Turning it on adds a migration, three routes and the `PublicIdentity` seam. Once migrated, keep it on: `pithy migrate` refuses a set that no longer names an applied migration.",
+    "A unique public handle per player, checked by the text moderator, shown beside leaderboard entries with `include=handle`, exported and purged with the account. Off by default. Turning it on adds its migrations, three routes for players, four for an operator to act on an abusive handle, and the `PublicIdentity` seam. Once migrated, keep it on: `pithy migrate` refuses a set that no longer names an applied migration.",
   );
 export type HandlesConfig = z.output<typeof HandlesConfig>;
 

@@ -47,6 +47,7 @@ import { bearerToken } from "./bearerToken";
 import { guardErrorCallbackURL } from "./errorCallbackUrl";
 import { apiErrorToPithy } from "./errors";
 import { redirected, registerGuestRoutes } from "./guestRoutes";
+import { registerHandleAdminRoutes } from "./handleAdminRoutes";
 import { registerHandleRoutes } from "./handleRoutes";
 import { exchangeHandoff, handOffToApp, startNativeSignIn } from "./handoff";
 import { admitsRefusedAccount, lifecycleRedirect } from "./lifecycleGate";
@@ -404,6 +405,7 @@ export function createAuthRoutes(wiring: AuthWiring): (app: Hono<PithyHonoEnv>) 
 
     // The control-plane management surface. Registered here, before the catch-all below, or it is dead.
     registerAuthAdminRoutes(wiring)(app);
+    if (handles) registerHandleAdminRoutes(wiring, handles)(app);
 
     // Better Auth owns the rest (sign-in, verify, callback, sign-out, /token, /jwks, revoke-sessions…).
     app.all(

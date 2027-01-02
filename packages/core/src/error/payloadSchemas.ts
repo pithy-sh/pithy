@@ -341,7 +341,7 @@ function build() {
       code: z
         .literal("auth/handle_taken")
         .describe(
-          "Somebody else holds that handle, or one that differs from it only by case or an ASCII look-alike (`0` and `o`, `1`, `l` and `i`), or it is held for its previous owner after a change or for nobody after an account was erased.",
+          "Somebody else holds that handle, or one that differs from it only by case or an ASCII look-alike (`0` and `o`, `1`, `l` and `i`), or it is held for its previous owner after a change or for nobody after an account was erased, or an operator blocked it.",
         ),
       status: z.literal(409).describe("Conflict — the handle is not free."),
       ...publicFields,
@@ -383,6 +383,38 @@ function build() {
       ...publicFields,
     })
     .describe("The handle changed too recently to change again (409).");
+
+  const AuthHandleNotSetPublic = z
+    .object({
+      code: z.literal("auth/handle_not_set").describe("An operator asked to reset the handle of a user who has none."),
+      status: z.literal(409).describe("Conflict — the user has no handle."),
+      ...publicFields,
+    })
+    .describe("That user has no handle (409).");
+
+  const AuthHandleChangedPublic = z
+    .object({
+      code: z
+        .literal("auth/handle_changed")
+        .describe(
+          "An operator asked to reset a handle the user no longer has, because they changed it since or an earlier reset replaced it. Nothing changed. Reading the user again gives the handle they have now.",
+        ),
+      status: z.literal(409).describe("Conflict — the user shows another handle."),
+      ...publicFields,
+    })
+    .describe("The handle to reset has changed (409).");
+
+  const AuthHandleNoneFreePublic = z
+    .object({
+      code: z
+        .literal("auth/handle_none_free")
+        .describe(
+          "A reset found no free random handle inside the configured length range, so nothing changed. Only a very short `handles.maxLength` runs out.",
+        ),
+      status: z.literal(409).describe("Conflict — no replacement handle is free."),
+      ...publicFields,
+    })
+    .describe("No free handle to give the user (409).");
 
   const NotFoundPublic = z
     .object({
@@ -2380,6 +2412,9 @@ function build() {
       AuthHandleRejectedPublic,
       AuthHandleInReviewPublic,
       AuthHandleCooldownPublic,
+      AuthHandleNotSetPublic,
+      AuthHandleChangedPublic,
+      AuthHandleNoneFreePublic,
       NotFoundPublic,
       ConflictPublic,
       PayloadTooLargePublic,
@@ -2613,6 +2648,15 @@ function build() {
   );
   const AuthHandleCooldown = AuthHandleCooldownPublic.extend(internalFields).describe(
     AuthHandleCooldownPublic.description ?? "",
+  );
+  const AuthHandleNotSet = AuthHandleNotSetPublic.extend(internalFields).describe(
+    AuthHandleNotSetPublic.description ?? "",
+  );
+  const AuthHandleChanged = AuthHandleChangedPublic.extend(internalFields).describe(
+    AuthHandleChangedPublic.description ?? "",
+  );
+  const AuthHandleNoneFree = AuthHandleNoneFreePublic.extend(internalFields).describe(
+    AuthHandleNoneFreePublic.description ?? "",
   );
   const NotFound = NotFoundPublic.extend(internalFields).describe(NotFoundPublic.description ?? "");
   const Conflict = ConflictPublic.extend(internalFields).describe(ConflictPublic.description ?? "");
@@ -3144,6 +3188,9 @@ function build() {
       AuthHandleRejected,
       AuthHandleInReview,
       AuthHandleCooldown,
+      AuthHandleNotSet,
+      AuthHandleChanged,
+      AuthHandleNoneFree,
       NotFound,
       Conflict,
       PayloadTooLarge,

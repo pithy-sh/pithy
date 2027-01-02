@@ -8512,7 +8512,7 @@
         ],
         "operationId": "putAuthHandle",
         "summary": "Set the caller's own public handle.",
-        "description": "A handle is letters, digits, `_` and `-`, starts with a letter or a digit, and is 3 to 20 characters unless configured otherwise: `auth/handle_length` and `auth/handle_charset` name the rule it broke. It is unique after folding case and the ASCII look-alikes, so one another account holds, or one held after a change or an erasure, is `auth/handle_taken`. The text moderator checks every write: `reject` is `auth/handle_rejected` with the reason in `params.reason`, and `review` is `auth/handle_in_review`, leaving the handle as it was. The first set is free; after it, a handle changes once per cooldown, and a change inside it is `auth/handle_cooldown` with `params.changeableAt`. A handle given up is held for its previous owner for the cooldown, and taking it back is never refused for the cooldown. A take-back holds the handle it gives up for nobody until that hold would have ended, so it cannot be taken back in turn.",
+        "description": "A handle is letters, digits, `_` and `-`, starts with a letter or a digit, and is 3 to 20 characters unless configured otherwise: `auth/handle_length` and `auth/handle_charset` name the rule it broke. It is unique after folding case and the ASCII look-alikes, so one another account holds, one held after a change or an erasure, or one an operator blocked, is `auth/handle_taken`. The text moderator checks every write: `reject` is `auth/handle_rejected` with the reason in `params.reason`, and `review` is `auth/handle_in_review`, leaving the handle as it was. The first set is free; after it, a handle changes once per cooldown, and a change inside it is `auth/handle_cooldown` with `params.changeableAt`. A handle given up is held for its previous owner for the cooldown, and taking it back is never refused for the cooldown. A take-back holds the handle it gives up for nobody until that hold would have ended, so it cannot be taken back in turn.",
         "requestBody": {
           "required": true,
           "description": "The handle to set. The subject is the session's own account; a key naming another is dropped.",
@@ -8635,7 +8635,7 @@
                     },
                     "held": {
                       "type": "boolean",
-                      "description": "True when nobody shows the handle and it is not free: it was given up or its account erased, and it is held until the cooldown ends."
+                      "description": "True when nobody shows the handle and it is not free: it was given up, its account was erased, or an operator blocked it. Which of them is not said."
                     }
                   },
                   "required": [
@@ -9448,7 +9448,7 @@
           "auth"
         ],
         "operationId": "getAuthAdminUsersByUserId",
-        "summary": "Read one user with their sessions, devices and linked providers.",
+        "summary": "Read one user with their sessions, devices, linked providers and handle.",
         "parameters": [
           {
             "name": "userId",
@@ -9840,6 +9840,13 @@
                         }
                       ],
                       "description": "Their registered devices, most recently seen first, bounded. Behind a state, so an unread list cannot be rendered as an empty one."
+                    },
+                    "handle": {
+                      "description": "Their public handle as they typed it, or null when they have none. Absent when handles are off, when it could not be read, and when the Worker predates the field.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -11305,6 +11312,467 @@
         ],
         "x-pithy-scopes": [
           "auth:users:export"
+        ]
+      }
+    },
+    "/auth/admin/handles/lookup": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthAdminHandlesLookup",
+        "summary": "Find the user who shows a handle.",
+        "description": "Folds case and the ASCII look-alikes, as uniqueness does, so a handle copied out of a report finds its player. A handle nobody shows, a held or blocked one included, is 404 `core/not_found`. The handle travels in the body, because a URL is written to every request log. Audited as a listing that searched, never with the handle. Read-only.",
+        "requestBody": {
+          "required": true,
+          "description": "The handle whose user an operator is looking for.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "The handle to find. Case and ASCII look-alikes are folded."
+                  }
+                },
+                "required": [
+                  "handle"
+                ],
+                "additionalProperties": false,
+                "description": "The handle whose user an operator is looking for."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The user who shows a handle.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "description": "The user's id, as `pithy_auth_users.id` stores it."
+                        },
+                        "email": {
+                          "type": "string",
+                          "description": "The user's email address. Personal data, and the point of a support pane."
+                        },
+                        "name": {
+                          "type": "string",
+                          "description": "The display name from the provider profile or sign-up."
+                        },
+                        "emailVerified": {
+                          "type": "boolean",
+                          "description": "Whether the address has been verified."
+                        },
+                        "image": {
+                          "description": "The avatar URL from a social profile, or null.",
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "locale": {
+                          "description": "The reader's chosen language as a BCP-47 tag; null when they have never chosen one, and absent when the Worker that answered predates the field (#450).",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 2,
+                              "maxLength": 64,
+                              "pattern": "^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$",
+                              "description": "A BCP-47 language tag (`en`, `es`, `es-AR`) — the identity of a locale across the kit."
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "createdAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "description": "When the user was created, ISO-8601."
+                        },
+                        "updatedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "description": "When the row was last written, ISO-8601."
+                        },
+                        "state": {
+                          "description": "Where the account stands now: `active`; `suspended`, refused until it is reinstated or its end passes; or `deleted`, refused and restorable until `purgeAfter`. A suspension whose end has passed reads `active`, as enforcement reads it. Absent when the Worker that answered predates the field.",
+                          "type": "string",
+                          "enum": [
+                            "active",
+                            "suspended",
+                            "deleted"
+                          ]
+                        },
+                        "suspendedUntil": {
+                          "description": "When a suspension in force ends by itself, ISO-8601. Null for one that lasts until a reinstatement, and in every other state. Absent when the Worker predates the field.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "purgeAfter": {
+                          "description": "For a deleted account, when the purge may erase it, ISO-8601 — restorable until then. Null in every other state. Absent when the Worker predates the field.",
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "isGuest": {
+                          "description": "Whether the account is a guest: opened with no email, so `email` is a placeholder nobody can be mailed at. Absent when the Worker predates the field.",
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "email",
+                        "name",
+                        "emailVerified",
+                        "image",
+                        "createdAt",
+                        "updatedAt"
+                      ],
+                      "description": "The user who shows the handle."
+                    },
+                    "handle": {
+                      "type": "string",
+                      "description": "The handle as they typed it. A reset names it exactly this way."
+                    }
+                  },
+                  "required": [
+                    "user",
+                    "handle"
+                  ],
+                  "description": "The user who shows a handle."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "controlPlane": []
+          }
+        ],
+        "x-pithy-verification": [
+          "control-plane"
+        ],
+        "x-pithy-scopes": [
+          "auth:users:read"
+        ]
+      }
+    },
+    "/auth/admin/handles/blocks": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "getAuthAdminHandlesBlocks",
+        "summary": "Page through the blocked handles, newest first, each with why it was blocked.",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Where to resume, from the previous page's `nextCursor`. Opaque; a malformed one is a first page.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "How many rows to return. Bounded, because a verified client can still have a bug.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of the blocked handles.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "blocks": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "handle": {
+                            "type": "string",
+                            "description": "The handle as its user showed it when it was blocked."
+                          },
+                          "reason": {
+                            "type": "string",
+                            "description": "Why it was blocked, in the operator's words."
+                          },
+                          "blockedAt": {
+                            "type": "string",
+                            "format": "date-time",
+                            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                            "description": "When it was blocked, ISO-8601."
+                          }
+                        },
+                        "required": [
+                          "handle",
+                          "reason",
+                          "blockedAt"
+                        ],
+                        "description": "One blocked handle. Nobody can take it, or one that folds to the same form."
+                      },
+                      "description": "The page, newest first."
+                    },
+                    "nextCursor": {
+                      "description": "Where the next page resumes. Null at the end of the list. Opaque — pass it back verbatim.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "blocks",
+                    "nextCursor"
+                  ],
+                  "description": "A page of the blocked handles."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "controlPlane": []
+          }
+        ],
+        "x-pithy-verification": [
+          "control-plane"
+        ],
+        "x-pithy-scopes": [
+          "auth:users:read"
+        ]
+      }
+    },
+    "/auth/admin/handles/unblock": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthAdminHandlesUnblock",
+        "summary": "Unblock a handle, with a reason, so anyone can take it again.",
+        "description": "Folds case and the ASCII look-alikes, as the block does. A handle that is not blocked is `unchanged`. It is not given back to anyone.",
+        "requestBody": {
+          "required": true,
+          "description": "A handle to unblock, and why.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "The handle to unblock. Case and ASCII look-alikes are folded, as the block folds them."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "freeText": true,
+                    "description": "Why the handle is free again. Recorded on the audit trail."
+                  }
+                },
+                "required": [
+                  "handle",
+                  "reason"
+                ],
+                "additionalProperties": false,
+                "description": "A handle to unblock, and why."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The handle is not blocked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "handle": {
+                      "type": "string",
+                      "description": "The handle as it was blocked, or as asked when it was not."
+                    },
+                    "outcome": {
+                      "type": "string",
+                      "enum": [
+                        "unblocked",
+                        "unchanged"
+                      ],
+                      "description": "`unblocked` when this call lifted a block; `unchanged` when the handle was not blocked."
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "outcome"
+                  ],
+                  "description": "The handle is not blocked."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "controlPlane": []
+          }
+        ],
+        "x-pithy-verification": [
+          "control-plane"
+        ],
+        "x-pithy-scopes": [
+          "auth:handles:moderate"
+        ]
+      }
+    },
+    "/auth/admin/users/{userId}/handle/reset": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "postAuthAdminUsersByUserIdHandleReset",
+        "summary": "Replace one user's handle with a random one and block the old one, with a reason.",
+        "description": "For an abusive handle. The user gets a random handle, such as `player-4821`, and can change it at once: the reset clears any cooldown, and the change after that one waits it out. The old handle, and every handle that folds to the same form, is blocked for everyone until an operator unblocks it. The body names the handle being reset, exactly as the user shows it: one they have changed since is `auth/handle_changed` and nothing changes. A user with no handle is `auth/handle_not_set`, and an unknown one is `core/not_found`. All of it is one transaction.",
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "description": "The user's id, as `pithy_auth_users.id` stores it.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "A handle reset: which handle, and why.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "maxLength": 256,
+                    "description": "The handle being reset, exactly as the user shows it. When they have changed it since, the reset is refused."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "freeText": true,
+                    "description": "Why the handle is being taken away. Kept on the block and on the audit trail. The block outlives the account, so leave the person's name out of it."
+                  }
+                },
+                "required": [
+                  "handle",
+                  "reason"
+                ],
+                "additionalProperties": false,
+                "description": "A handle reset: which handle, and why."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A handle reset: what the user has now, and what is blocked.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "userId": {
+                      "type": "string",
+                      "description": "The user whose handle was reset."
+                    },
+                    "handle": {
+                      "type": "string",
+                      "description": "The random handle they have now. They can change it at once."
+                    },
+                    "blocked": {
+                      "type": "string",
+                      "description": "The handle that was taken away, blocked until an operator unblocks it."
+                    }
+                  },
+                  "required": [
+                    "userId",
+                    "handle",
+                    "blocked"
+                  ],
+                  "description": "A handle reset: what the user has now, and what is blocked."
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "controlPlane": []
+          }
+        ],
+        "x-pithy-verification": [
+          "control-plane"
+        ],
+        "x-pithy-scopes": [
+          "auth:handles:moderate"
         ]
       }
     },

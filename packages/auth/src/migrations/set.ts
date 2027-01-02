@@ -15,6 +15,7 @@ import { auth_0010_app_attest_keys } from "./0010_app_attest_keys";
 import { auth_0011_retained_basis_key } from "./0011_retained_basis_key";
 import { auth_0012_handles } from "./0012_handles";
 import { auth_0013_guest } from "./0013_guest";
+import { auth_0014_handle_blocks } from "./0014_handle_blocks";
 
 /**
  * Every migration `@pithy-sh/auth` ships, keyed as `pithy migrate` composes them.
@@ -46,10 +47,11 @@ export const AUTH_MIGRATIONS = {
 
 /**
  * The migrations `auth({ handles })` adds, beside {@link AUTH_MIGRATIONS}. Composed only while handles are on, so a
- * project without them has neither table.
+ * project without them has none of their tables.
  */
 export const AUTH_HANDLE_MIGRATIONS = {
   "0012_handles": auth_0012_handles,
+  "0014_handle_blocks": auth_0014_handle_blocks,
 } as const;
 
 /** Every migration a composition runs: the kit's own, and the handle tables when handles are on. */

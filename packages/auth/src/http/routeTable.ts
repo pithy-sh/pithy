@@ -85,7 +85,7 @@ export function authRouteTable(config: AuthConfig, devLogin: boolean): DeclaredR
         : []),
       ...signInTable(config.methods),
     ]),
-    ...adminRouteTable(authAdminRoutes(base)),
+    ...adminRouteTable(authAdminRoutes(base, handleSettings(config.handles) !== null)),
     { method: "ALL", path: `${base}/*` },
   ];
 }
