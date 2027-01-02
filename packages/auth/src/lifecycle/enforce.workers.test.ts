@@ -9,7 +9,14 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { authDatabase } from "../data/tables";
 import { AUTH_MIGRATION_ORDER } from "../migrations/0001_init";
 import { AUTH_MIGRATIONS } from "../migrations/set";
-import { lifecycleRefusalFor, noteRefusal, noticedRefusal, readLifecycleColumns, suspensionReason } from "./enforce";
+import {
+  lifecycleRefusalFor,
+  noteRefusal,
+  noticedRefusal,
+  readLifecycleColumns,
+  signInAdmission,
+  suspensionReason,
+} from "./enforce";
 
 /**
  * The reads enforcement makes, on their own. The HTTP suite proves the doors refuse; this proves what
@@ -187,5 +194,36 @@ describe("noteRefusal", () => {
     noteRefusal(one, refusal);
     expect(noticedRefusal(one)).toBe(refusal);
     expect(noticedRefusal(other)).toBeUndefined();
+  });
+});
+
+describe("how far a sign-in may go", () => {
+  const leaving = new Headers({ "x-pithy-intent": "delete-account" });
+
+  test("an account in good standing is open, whatever the request asks for", async () => {
+    await seedUser();
+    expect(await signInAdmission(db(), "u1", undefined, NOW)).toBe("open");
+    expect(await signInAdmission(db(), "u1", leaving, NOW)).toBe("open");
+  });
+
+  test("a suspended one is refused with its reason, or let in only to delete itself", async () => {
+    await seedUser();
+    await suspendColumns();
+    await historyRow("suspended", "Chargeback");
+    const refusal = await signInAdmission(db(), "u1", new Headers(), NOW);
+    expect(refusal).toBeInstanceOf(PithyError);
+    expect(refusal).toMatchObject({ payload: { code: "auth/account_suspended" } });
+    expect(JSON.stringify((refusal as PithyError).payload)).toContain("Chargeback");
+    expect(await signInAdmission(db(), "u1", leaving, NOW)).toBe("deletion-only");
+  });
+
+  test("a deleted one is refused even then", async () => {
+    await seedUser();
+    await env.DB.prepare("update pithy_auth_users set deleted_at = ?, purge_after = ? where id = 'u1'")
+      .bind(NOW.getTime() - 1000, NOW.getTime() + 1000)
+      .run();
+    expect(await signInAdmission(db(), "u1", leaving, NOW)).toMatchObject({
+      payload: { code: "auth/account_deleted" },
+    });
   });
 });

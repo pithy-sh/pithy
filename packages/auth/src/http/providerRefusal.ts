@@ -104,16 +104,16 @@ const PROVIDER_REFUSAL_VERDICTS: Readonly<Record<string, RefusalVerdict>> = {
   // ── The account's own standing, told to the person who just proved they hold it. ──────────────
   "auth/account_suspended": {
     collapse: false,
-    why: "The kit's own `session.create.before` hook (instance/auth.ts, #620). A session is only ever created for a user the callback has already resolved and linked — the caller has just proved control of a provider identity bound to this account — so the code is told to its holder, never to somebody probing an address. Collapsing it would leave a suspended person with a screen that says nothing happened.",
+    why: "The kit's own `session.create.before` hook (instance/auth.ts), and the provider gate ahead of it for a guest or a native app. Each asks only about the account the callback resolved — the caller has just proved control of a provider identity that opens it — so the code is told to its holder, never to somebody probing an address. Collapsing it would leave a suspended person with a screen that says nothing happened.",
   },
   "auth/account_deleted": {
     collapse: false,
-    why: "The same hook, for an account inside its purge window, and the same reasoning: it is reached only after the caller authenticated as the account, so it names the state of their own account to them.",
+    why: "The same two places, for an account inside its purge window, and the same reasoning: it is reached only after the caller authenticated as the account, so it names the state of their own account to them.",
   },
 
   "auth/guest_merge_failed": {
     collapse: false,
-    why: "The kit's own `session.create.before` and `after` hooks, when the app's `mergeGuest` or the guest's deletion fails. The session belongs to an account the caller has just proved they hold, so nothing is told to somebody probing an address, and the person has to hear that signing in again is the remedy.",
+    why: "The provider gate, when the app's `mergeGuest` fails, and the kit's own `session.create.after` hook, when the guest's deletion does. The session belongs to an account the caller has just proved they hold, so nothing is told to somebody probing an address, and the person has to hear that signing in again is the remedy.",
   },
 
   // ── The caller's own request, or the provider's. Nothing to do with our rows. ──────────────────

@@ -13,7 +13,7 @@ import {
 } from "./enforce";
 import { lifecycleRefusal } from "./state";
 
-/** The per-request memory of a refusal, and of whose credential it was (#622). */
+/** The per-request memory of a refusal, and of whose credential it was. */
 describe("the refusal a request carries", () => {
   const HOLDER = { userId: "u1", sessionId: "s1" };
   const suspended = lifecycleRefusal("u1", { state: "suspended", until: null }, "Review.");
@@ -49,7 +49,7 @@ describe("the refusal a request carries", () => {
   });
 });
 
-/** The one sign-in a suspended account may complete: one that asks for nothing but deleting itself (#622). */
+/** The one sign-in a suspended account may complete: one that asks for nothing but deleting itself. */
 describe("a sign-in that asks only to delete the account", () => {
   const suspended = lifecycleRefusal("u1", { state: "suspended", until: null }, "Review.");
   const deleted = lifecycleRefusal("u1", { state: "deleted", purgeAfter: null }, null);

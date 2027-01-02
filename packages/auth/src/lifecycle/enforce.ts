@@ -84,7 +84,7 @@ export interface RefusedHolder {
  * other capability's guard needs. Keyed by the request the way `../http/resolve.ts` caches the instance, so a
  * guard in a route group loaded on first use reads what the Worker's middleware noted, and it dies with the request.
  *
- * **The holder rides with it (#622).** A suspended account may still delete itself — the app stores require
+ * **The holder rides with it.** A suspended account may still delete itself — the app stores require
  * that a person can always leave — and that one route has to know whose account the refused credential
  * opens. Nothing else reads it: the holder is reachable only through `accountHolder`, and only that route uses it.
  */
@@ -101,7 +101,7 @@ export function noticedRefusal(context: object): PithyError | undefined {
 }
 
 /**
- * The holder of a **suspended** account's credential on this request, or `undefined` (#622).
+ * The holder of a **suspended** account's credential on this request, or `undefined`.
  *
  * Only a suspension: a deleted account has nothing left to delete, and a check that could not be made has
  * established nobody. The one reader is the self-service deletion, through `../http/middleware.ts`.
@@ -113,7 +113,7 @@ export function suspendedHolder(context: object): RefusedHolder | undefined {
 
 /**
  * The header a sign-in carries to ask for a session that can do nothing but delete its account, and the one
- * value it takes (#622).
+ * value it takes.
  *
  * A suspension revokes every session the account holds and refuses every new one, so without this a suspended
  * person would hold no credential and could get none — and the one route a suspension leaves open, deleting the
@@ -136,4 +136,19 @@ export function admitsDeletionSignIn(refusal: PithyError, headers: Headers | nul
   if (refusal.payload.code !== "auth/account_suspended") return false;
   const asked = headers?.get(ACCOUNT_DELETION_INTENT_HEADER)?.trim().toLowerCase();
   return asked === ACCOUNT_DELETION_INTENT;
+}
+
+/** How far a sign-in may go: a full session, one that can only delete its account, or the refusal it gets instead. */
+export type SignInAdmission = "open" | "deletion-only" | PithyError;
+
+/** Decide a sign-in to this account, from its row and what the request asks for. */
+export async function signInAdmission(
+  db: AuthDatabase,
+  userId: string,
+  headers: Headers | null | undefined,
+  now: Date,
+): Promise<SignInAdmission> {
+  const refusal = await lifecycleRefusalFor(db, userId, null, now);
+  if (refusal === null) return "open";
+  return admitsDeletionSignIn(refusal, headers) ? "deletion-only" : refusal;
 }

@@ -394,9 +394,9 @@ export type AuthOptions<Env = Record<string, unknown>> = AuthConfigInput &
     /**
      * Move what a guest held to the account it joins, when a guest proves an email that already has an account.
      *
-     * Handed both user ids, the D1 binding and the runtime, before anything is deleted. When it returns, the guest
-     * is soft-deleted and the device is the account's. When it throws, the sign-in is refused with
-     * `auth/guest_merge_failed`, the guest is kept and its session still works.
+     * Handed both user ids, the D1 binding and the runtime, before a provider is added to the account, a session opens
+     * or anything is deleted. When it returns, the guest is soft-deleted and the device is the account's. When it
+     * throws, the sign-in is refused with `auth/guest_merge_failed`, the guest is kept and its session still works.
      *
      * **It can run more than once for one pair**, so make it safe to repeat. The kit moves nothing itself: a
      * balance, a purchase or a score stays under the guest's id unless this moves it. Without a hook the guest is

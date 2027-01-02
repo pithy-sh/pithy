@@ -3,6 +3,9 @@
 
 import { env } from "cloudflare:test";
 import { resetSharedSecrets } from "@pithy-sh/secrets/src/sharedSecretsStore";
+import type { BetterAuthPlugin } from "better-auth";
+import { createAuthEndpoint } from "better-auth/api";
+import { setSessionCookie } from "better-auth/cookies";
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthAuditActions } from "../audit/actions";
 import type { AuthWiring } from "../capability";
@@ -86,17 +89,29 @@ async function redirectSignIn(
   return comeBack(app, (await started.json<{ url: string }>()).url, cookie);
 }
 
-function comeBack(app: GuestApp, authorize: string, cookie: string): Promise<Response> {
+function comeBack(
+  app: GuestApp,
+  authorize: string,
+  cookie: string,
+  headers: Record<string, string> = {},
+): Promise<Response> {
   const state = new URL(authorize).searchParams.get("state") ?? "";
-  return app.get(`/auth/callback/github?code=c&state=${encodeURIComponent(state)}`, { headers: { cookie } });
+  return app.get(`/auth/callback/github?code=c&state=${encodeURIComponent(state)}`, {
+    headers: { ...headers, cookie },
+  });
 }
 
-/** The native flow: the sheet starts the sign-in, and the callback lands on the app's link with a one-time code. */
-async function nativeCode(app: GuestApp): Promise<string> {
+/** The native flow's browser half: the sheet starts the sign-in, and the callback answers the app's link. */
+async function nativeCallback(app: GuestApp, headers?: Record<string, string>): Promise<Response> {
   const started = await app.get(
     `/auth/sign-in/social/start?${new URLSearchParams({ provider: "github", callbackURL: APP_LINK })}`,
   );
-  const landed = await comeBack(app, started.headers.get("location") ?? "", cookiesOf(started));
+  return comeBack(app, started.headers.get("location") ?? "", cookiesOf(started), headers);
+}
+
+/** The one-time code the callback put on the app's link. */
+async function nativeCode(app: GuestApp): Promise<string> {
+  const landed = await nativeCallback(app);
   const code = new URL(landed.headers.get("location") ?? "").searchParams.get(HANDOFF_CODE_PARAM);
   if (!code) throw new Error(`no code on ${landed.headers.get("location")}`);
   expect(cookiesOf(landed)).not.toContain("session_token=");
@@ -440,6 +455,286 @@ describe("a guest signs in with a provider from a native app", () => {
     expect((await trade(app, await nativeCode(app), { token: other.token })).status).toBe(200);
     expect(mergeGuest).not.toHaveBeenCalled();
     expect(await userRow(env, other.id)).toMatchObject({ deleted_at: null });
+  });
+});
+
+/** What a guest's sign-in came to: the session it opened, or the code it was refused with. */
+type Outcome = { token: string | null; refused: string | null };
+type Way = (app: GuestApp, token: string | undefined, headers?: Record<string, string>) => Promise<Outcome>;
+
+const withIdToken =
+  (path: string): Way =>
+  async (app, token, headers) => {
+    const idToken = { token: await googleToken({ sub: "g-1", email: "ada@example.test", email_verified: true }) };
+    const answer = await app.post(path, { provider: "google", idToken }, { token, headers });
+    const body = await answer.json<{ token?: string; error?: { code: string } }>();
+    return { token: body.token ?? null, refused: body.error?.code ?? null };
+  };
+
+const byIdToken = withIdToken("/auth/sign-in/social");
+const byLink = withIdToken("/auth/link-social");
+
+/** The code a redirect carries back, or null when it carries none or the answer is no redirect at all. */
+const errorIn = (landed: Response) => {
+  const location = landed.headers.get("location");
+  return location === null ? null : new URL(location).searchParams.get("error");
+};
+
+const byRedirect: Way = async (app, token, headers) => {
+  const started = await app.post("/auth/sign-in/social", { provider: "github", callbackURL: WEB }, { token });
+  const landed = await comeBack(app, (await started.json<{ url: string }>()).url, cookiesOf(started), headers);
+  return { token: tokenIn(landed) || null, refused: errorIn(landed) };
+};
+
+const byPhone: Way = async (app, token, headers) => {
+  const landed = await nativeCallback(app, headers);
+  const refused = errorIn(landed);
+  if (refused) return { token: null, refused };
+  const code = new URL(landed.headers.get("location") ?? "").searchParams.get(HANDOFF_CODE_PARAM) ?? "";
+  const body = await (await trade(app, code, { token, headers })).json<{ token?: string; error?: { code: string } }>();
+  return { token: body.token ?? null, refused: body.error?.code ?? null };
+};
+
+/** Every way a guest joins an account through a provider. */
+const WAYS: [string, Way][] = [
+  ["an id token", byIdToken],
+  ["a link call", byLink],
+  ["the browser redirect", byRedirect],
+  ["the phone handoff", byPhone],
+];
+
+const attachments = async () =>
+  (await env.DB.prepare("select * from pithy_auth_accounts order by id").all<{ id: string; user_id: string }>())
+    .results;
+
+/** What Better Auth writes again on every sign-in from a provider the account already has. */
+const REFRESHED = [
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "access_token_expires_at",
+  "refresh_token_expires_at",
+  "updated_at",
+];
+
+/** The attached providers without {@link REFRESHED}: every column a sign-in leaves alone. */
+const settled = async () =>
+  (await attachments()).map((row) =>
+    Object.fromEntries(Object.entries(row).filter(([column]) => !REFRESHED.includes(column))),
+  );
+
+describe.each(WAYS)("a guest that joins an account through %s", (_, signIn) => {
+  const both = { google: { enabled: true }, github: { enabled: true } } as const;
+
+  /** An account, with the provider on it or not, and a guest beside it. */
+  async function meet(mergeGuest: NonNullable<AuthWiring["mergeGuest"]>, attached = false) {
+    const app = guestApp(env, { config: both, wiring: { mergeGuest } });
+    const owner = await app.signIn("ada@example.test");
+    // With nobody signed in, `/link-social` links nothing, so an id token attaches the same identity.
+    if (attached) await (signIn === byLink ? byIdToken : signIn)(app, undefined);
+    expect(await attachments()).toHaveLength(attached ? 1 : 0);
+    const guest = await app.guest();
+    await app.unthrottle();
+    return { app, owner, guest };
+  }
+
+  /** A hook that gives the guest an email of its own, so the kit may no longer delete it. */
+  const keepingTheGuest: NonNullable<AuthWiring["mergeGuest"]> = async ({ guestId }) => {
+    await env.DB.prepare("update pithy_auth_users set email = 'own@example.test', is_guest = 0 where id = ?")
+      .bind(guestId)
+      .run();
+  };
+
+  test.each([false, true])(
+    "changes nothing when the hook refuses, and trying again works (provider attached: %s)",
+    async (attached) => {
+      const mergeGuest = vi.fn<NonNullable<AuthWiring["mergeGuest"]>>(async () => undefined);
+      const { app, owner, guest } = await meet(mergeGuest, attached);
+      const before = await attachments();
+      const sessions = await countOf(env, "sessions");
+
+      mergeGuest.mockRejectedValueOnce(new Error("ask the person first"));
+      expect(await signIn(app, guest.token)).toEqual({ token: null, refused: "auth/guest_merge_failed" });
+      expect(mergeGuest).toHaveBeenCalledTimes(1);
+      expect(await attachments()).toEqual(before);
+      expect(await countOf(env, "sessions")).toBe(sessions);
+      expect(await userRow(env, guest.id)).toMatchObject({ is_guest: 1, deleted_at: null });
+      expect((await app.get("/auth/devices", { token: guest.token })).status).toBe(200);
+
+      await app.unthrottle();
+      const { token } = await signIn(app, guest.token);
+      expect(await holderOf(String(token))).toBe(owner.id);
+      expect(mergeGuest).toHaveBeenCalledTimes(2);
+      expect(await countOf(env, "accounts", `user_id = '${owner.id}'`)).toBe(1);
+      expect((await userRow(env, guest.id))?.deleted_at).not.toBeNull();
+    },
+  );
+
+  test.each([false, true])(
+    "runs the hook once, before the provider is linked and the session opens (provider attached: %s)",
+    async (attached) => {
+      const seen: unknown[] = [];
+      const { app, owner, guest } = await meet(async (merge) => {
+        seen.push({ ...merge, accounts: await attachments(), sessions: await countOf(env, "sessions") });
+      }, attached);
+      const accounts = await attachments();
+      const sessions = await countOf(env, "sessions");
+      const { token } = await signIn(app, guest.token);
+      expect(seen).toEqual([{ guestId: guest.id, accountId: owner.id, accounts, sessions }]);
+      expect(await holderOf(String(token))).toBe(owner.id);
+    },
+  );
+
+  test.each([false, true])(
+    "takes back only what it added when the guest cannot be deleted (provider attached: %s)",
+    async (attached) => {
+      const { app, owner, guest } = await meet(keepingTheGuest, attached);
+      const before = await settled();
+      const sessions = await countOf(env, "sessions", `user_id = '${owner.id}'`);
+      expect(await signIn(app, guest.token)).toEqual({ token: null, refused: "auth/guest_merge_failed" });
+      // Better Auth stores the newer tokens before it opens the session, and a sign-in undone after that keeps them.
+      expect(await settled()).toEqual(before);
+      expect(await countOf(env, "sessions", `user_id = '${owner.id}'`)).toBe(sessions);
+      expect(await userRow(env, guest.id)).toMatchObject({ deleted_at: null });
+    },
+  );
+
+  test.each([
+    ["suspended_at", "auth/account_suspended", false],
+    ["suspended_at", "auth/account_suspended", true],
+    ["deleted_at", "auth/account_deleted", false],
+    ["deleted_at", "auth/account_deleted", true],
+  ])(
+    "is refused by an account with %s set, with %s and no hook (provider attached: %s)",
+    async (column, code, attached) => {
+      const mergeGuest = vi.fn(async () => undefined);
+      const { app, owner, guest } = await meet(mergeGuest, attached);
+      await env.DB.prepare(`update pithy_auth_users set ${column} = ?, purge_after = ? where id = ?`)
+        .bind(Date.now() - 1000, Date.now() + 1e9, owner.id)
+        .run();
+      const before = await attachments();
+      expect(await signIn(app, guest.token)).toEqual({ token: null, refused: code });
+      expect(mergeGuest).not.toHaveBeenCalled();
+      expect(await attachments()).toEqual(before);
+      expect(await userRow(env, guest.id)).toMatchObject({ is_guest: 1, deleted_at: null });
+      expect(await holderOf(guest.token)).toBe(guest.id);
+    },
+  );
+
+  test("stays behind when the account is suspended and the sign-in is only to delete it", async () => {
+    const mergeGuest = vi.fn(async () => undefined);
+    const { app, owner, guest } = await meet(mergeGuest);
+    await suspend(owner.id, null);
+    const { token } = await signIn(app, guest.token, { "x-pithy-intent": "delete-account" });
+    expect(await holderOf(String(token))).toBe(owner.id);
+    expect(mergeGuest).not.toHaveBeenCalled();
+    expect(await userRow(env, guest.id)).toMatchObject({ is_guest: 1, deleted_at: null });
+  });
+
+  test("takes the provider back when the device cannot be registered", async () => {
+    const { app, guest } = await meet(async () => undefined);
+    const sessions = await countOf(env, "sessions");
+    // Dropped with its table before the next test.
+    await env.DB.prepare(
+      "create trigger no_devices before insert on pithy_auth_devices begin select raise(abort, 'd1 down'); end",
+    ).run();
+    const { token } = await signIn(app, guest.token, { "x-pithy-device-id": "phone-1", "x-pithy-platform": "ios" });
+    expect(token).toBeNull();
+    expect(app.events).toContainEqual(expect.objectContaining({ action: AuthAuditActions.oauthLinked }));
+    expect(await attachments()).toEqual([]);
+    expect(await countOf(env, "sessions")).toBe(sessions);
+    expect(await userRow(env, guest.id)).toMatchObject({ is_guest: 1, deleted_at: null });
+  });
+
+  test("takes the provider back when the account is suspended while the hook runs", async () => {
+    const { app, owner, guest } = await meet(async ({ accountId }) => suspend(accountId, null));
+    expect(await signIn(app, guest.token)).toEqual({ token: null, refused: "auth/account_suspended" });
+    expect(await attachments()).toEqual([]);
+    expect(await countOf(env, "users", `id = '${owner.id}'`)).toBe(1);
+    expect(await userRow(env, guest.id)).toMatchObject({ is_guest: 1, deleted_at: null });
+  });
+});
+
+test("a guest whose email has a suspended account hears what anybody signing in to it does", async () => {
+  const app = guestApp(env, { config: { google: { enabled: true } } });
+  const owner = await app.signIn("ada@example.test");
+  const guest = await app.guest();
+  await suspend(owner.id, null);
+  await env.DB.prepare(
+    "insert into pithy_auth_user_lifecycle (user_id, action, actor_type, actor_id, reason, created_at) values (?, 'suspended', 'user', 'x', 'Chargeback on order 9', 1)",
+  )
+    .bind(owner.id)
+    .run();
+  const described = async (token?: string) => {
+    const landed = new URL((await redirectSignIn(app, { token })).headers.get("location") ?? "");
+    return landed.search;
+  };
+  const asGuest = await described(guest.token);
+  expect(new URLSearchParams(asGuest).get("error_description")).toContain("Chargeback on order 9");
+  expect(asGuest).toBe(await described());
+
+  const idToken = { token: await googleToken({ sub: "g-1", email: "ada@example.test", email_verified: true }) };
+  const answered = async (token?: string) =>
+    (await app.post("/auth/sign-in/social", { provider: "google", idToken }, { token })).json();
+  await app.unthrottle();
+  const answer = await answered(guest.token);
+  expect(JSON.stringify(answer)).toContain("Chargeback on order 9");
+  expect(answer).toEqual(await answered());
+});
+
+describe("a guest trading the code of a plugin's own redirect", () => {
+  /** A plugin that signs an account in and sends the browser to the app's link, as a provider it brings would. */
+  const signsIn = (userId: string): BetterAuthPlugin => ({
+    id: "own-provider",
+    endpoints: {
+      land: createAuthEndpoint("/own/callback", { method: "GET" }, async (ctx) => {
+        const user = await ctx.context.internalAdapter.findUserById(userId);
+        if (!user) throw new Error("the test's account is gone");
+        await setSessionCookie(ctx, { session: await ctx.context.internalAdapter.createSession(userId), user });
+        throw ctx.redirect(APP_LINK);
+      }),
+    },
+  });
+
+  test.each([false, true])("joins that account, or stays when the hook refuses (refuses: %s)", async (refuses) => {
+    const mergeGuest = vi.fn<NonNullable<AuthWiring["mergeGuest"]>>(async () => {
+      if (refuses) throw new Error("ask the person first");
+    });
+    const owner = await guestApp(env).signIn("ada@example.test");
+    const app = guestApp(env, { config: { plugins: [signsIn(owner.id)] }, wiring: { mergeGuest } });
+    const guest = await app.guest();
+    const landed = await app.get("/auth/own/callback");
+    const code = new URL(landed.headers.get("location") ?? "").searchParams.get(HANDOFF_CODE_PARAM) ?? "";
+    const traded = await trade(app, code, { token: guest.token });
+    expect(traded.status).toBe(refuses ? 500 : 200);
+    expect(mergeGuest.mock.calls.map(([merge]) => merge)).toEqual([{ guestId: guest.id, accountId: owner.id }]);
+    expect((await userRow(env, guest.id))?.deleted_at === null).toBe(refuses);
+    expect(await countOf(env, "sessions", `user_id = '${owner.id}'`)).toBe(refuses ? 1 : 2);
+  });
+});
+
+describe("a native sign-in to an account that exists, with guests on", () => {
+  test("adds the provider at the trade, and never on the callback alone", async () => {
+    const app = guestApp(env);
+    const owner = await app.signIn("ada@example.test");
+    const code = await nativeCode(app);
+    expect(await attachments()).toEqual([]);
+    const { token } = await (await trade(app, code)).json<{ token: string }>();
+    expect(await holderOf(token)).toBe(owner.id);
+    expect(await attachments()).toMatchObject([{ user_id: owner.id, provider_id: "github" }]);
+  });
+
+  test("an unverified email still opens the account its provider is on, for a guest as for anybody", async () => {
+    const app = guestApp(env);
+    const owner = await app.signIn("ada@example.test");
+    await trade(app, await nativeCode(app));
+    app.github = { ...app.github, email: "new@example.test", emailVerified: false };
+    const guest = await app.guest();
+    for (const token of [undefined, guest.token]) {
+      const traded = await trade(app, await nativeCode(app), { token });
+      expect(await holderOf((await traded.json<{ token: string }>()).token)).toBe(owner.id);
+    }
+    expect((await userRow(env, guest.id))?.deleted_at).not.toBeNull();
   });
 });
 
