@@ -17,7 +17,7 @@ import { recordAuditEvent } from "./recorder";
 import { reachPatterns } from "./routePattern";
 
 /**
- * What one credential reached — `#828`, against real D1.
+ * What one credential reached, against real D1.
  *
  * Every row is written through the real recorder, in the shapes `requireControlPlane` and a handler write them, so the
  * `json_extract` paths and the request-id join here are the ones production rows carry. A refusal is built from
@@ -108,8 +108,8 @@ async function reachedCall(call: AuditEventInput, tenant: string | null, at: num
 
 /**
  * A refusal a handler raised past the gate, as `auditHandlerDenial` writes it: in the same request as the gate's
- * `call_allowed` row for `call`, with the gate's requirement — which the call met — as `required`. A row written before
- * #828 names no `scope` or `keyId`; `recorded: true` adds them, as the guard now does.
+ * `call_allowed` row for `call`, with the gate's requirement — which the call met — as `required`. A row an
+ * older release wrote names no `scope` or `keyId`; `recorded: true` adds them, as the guard does.
  */
 function refused(call: AuditEventInput, options: { recorded?: boolean } = {}): AuditEventInput {
   const metadata = call.metadata as Record<string, string>;
@@ -533,6 +533,17 @@ describe("controlPlaneReachSubjects", () => {
       ["/legacy/export", false, null, {}],
     ]);
   });
+
+  test("a refusal whose gate row was written twice is one call", async () => {
+    const call = allowed({ path: "/admin/users/u_1" });
+    await seed(call, 1_000);
+    await seed(call, 1_000);
+    await seed(refused(call), 1_001);
+
+    const reach = await controlPlaneReach(db(), ALL_TIME, PATTERNS);
+
+    expect(reach.map((row) => [row.action, row.count])).toEqual([["controlplane/call_denied", 1]]);
+  });
 });
 
 describe("the reach is one SQL statement, not a page walk", () => {
@@ -608,27 +619,55 @@ describe("the reach is one SQL statement, not a page walk", () => {
     ]);
   });
 
-  test("the query plan reads the call and request indexes, not the table", async () => {
+  /** Five thousand refusals, each with its gate's own admitted row in the same request. */
+  async function fiveThousandRefusals(): Promise<void> {
+    for (const [prefix, action, outcome, scope] of [
+      ["gate-", "controlplane/call_allowed", "success", "auth:users:read"],
+      ["refused-", "controlplane/call_denied", "denied", null],
+    ]) {
+      await env.DB.prepare(
+        `with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000)
+         insert into pithy_audit_events
+           (event_id, occurred_at, action, outcome, severity, actor_type, actor_id, resource_type, resource_id, request_id, metadata)
+         select ? || i, i, ?, ?, 'info', 'control-plane', 'usr_1', 'controlplane_connection', ?, 'ray-' || i,
+                json_object('connectionId', ?, 'scope', ?, 'keyId', ?, 'method', 'GET', 'path', '/admin/users/u_' || (i % 1000))
+         from n`,
+      )
+        .bind(prefix, action, outcome, CONNECTION, CONNECTION, scope, KEY)
+        .run();
+    }
+  }
+
+  test("five thousand refusals are each counted once, with their gate's scope", async () => {
+    await fiveThousandRefusals();
+
+    const reach = await controlPlaneReach(db(), ALL_TIME, PATTERNS);
+
+    expect(reach.map((row) => [row.action, row.outcome, row.scope, row.count, row.subjects])).toEqual([
+      ["controlplane/call_denied", "denied", "auth:users:read", 5_000, 1_000],
+    ]);
+  });
+
+  /**
+   * The kit never runs `analyze`, so the plan is read on a database that has not. Exactly one line may read the call
+   * index's window: a second reads the whole window again for every call. A flattened CTE is named by its table in the
+   * plan, never by its alias, so every line that touches the table is held to this.
+   */
+  test("the query plan reads the window once, and everything joined to a call by request id", async () => {
     await tenThousandCalls();
-    await env.DB.prepare("analyze").run();
     const { sql, parameters } = controlPlaneReachStatement(db(), ALL_TIME, PATTERNS).compile();
 
     const plan = await env.DB.prepare(`explain query plan ${sql}`)
       .bind(...parameters)
       .all<{ detail: string }>();
     const details = plan.results.map((row) => row.detail);
+    const events = details.filter((detail) => /\b(pithy_audit_events|handled|tenants)\b/.test(detail));
+    const window = events.filter((detail) => detail.includes("pithy_audit_events_call_idx"));
+    const byRequest = events.filter((detail) => detail.includes("pithy_audit_events_request_idx"));
 
-    expect(
-      details.some((detail) => detail.includes("pithy_audit_events_call_idx")),
-      details.join("\n"),
-    ).toBe(true);
-    expect(
-      details.some((detail) => detail.includes("pithy_audit_events_request_idx")),
-      details.join("\n"),
-    ).toBe(true);
-    expect(
-      details.some((detail) => /^SCAN pithy_audit_events\b/.test(detail)),
-      details.join("\n"),
-    ).toBe(false);
+    expect(window, details.join("\n")).toHaveLength(1);
+    // The gate, the refusal and the handler's events.
+    expect(byRequest, details.join("\n")).toHaveLength(3);
+    expect(events, details.join("\n")).toHaveLength(4);
   });
 });
