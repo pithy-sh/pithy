@@ -4,14 +4,14 @@
 import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineCapability } from "@pithy-sh/core/src/capability/capability";
 import { routesOf } from "@pithy-sh/core/src/http/lazyRoutes";
 import { describeRoute } from "@pithy-sh/core/src/http/routeSpec";
 import { parse } from "comment-json";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { rateLimitNamespaceId } from "./bindingEntries";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import {
   addRouteRateLimits,
   composedRouteRateLimits,
@@ -24,7 +24,7 @@ const TEST_CONFIG = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "../../../../templates/starter", WORKERS_TEST_CONFIG),
   "utf8",
 );
-const LIMITER_LINE = `ROUTE_RATE_LIMIT_20_PER_60S: { namespace_id: "${rateLimitNamespaceId("ROUTE_RATE_LIMIT_20_PER_60S")}", simple: { limit: 20, period: 60 } }`;
+const LIMITER_LINE = `ROUTE_RATE_LIMIT_20_PER_60S: { namespace_id: "1596", simple: { limit: 20, period: 60 } }`;
 
 interface Entry {
   name: string;
@@ -75,12 +75,17 @@ describe("reconcileRouteRateLimits", () => {
 
   test("writes each declared limit into every stanza, with its policy and its derived namespace", async () => {
     await writeFile(join(dir, "wrangler.jsonc"), WRANGLER);
-    const runs = await reconcileRouteRateLimits({ workerDir: dir, limits });
+    const runs = await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits });
     const config = await read();
-    for (const stanza of [config, config.env?.staging, config.env?.prod]) {
-      expect(stanza?.ratelimits).toContainEqual({
+    for (const [env, stanza] of Object.entries({ dev: config, ...config.env })) {
+      expect(stanza.ratelimits).toContainEqual({
         name: "ROUTE_RATE_LIMIT_20_PER_60S",
-        namespace_id: rateLimitNamespaceId("ROUTE_RATE_LIMIT_20_PER_60S"),
+        namespace_id: rateLimitNamespaceId({
+          project: "replay",
+          worker: basename(dir),
+          env,
+          binding: "ROUTE_RATE_LIMIT_20_PER_60S",
+        }),
         simple: { limit: 20, period: 60 },
       });
     }
@@ -93,7 +98,7 @@ describe("reconcileRouteRateLimits", () => {
 
   test("takes out a route limiter no route declares, and leaves every other limiter and its comment alone", async () => {
     await writeFile(join(dir, "wrangler.jsonc"), WRANGLER);
-    await reconcileRouteRateLimits({ workerDir: dir, limits: [] });
+    await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits: [] });
     const config = await read();
     expect(names(config.env?.staging)).toEqual(["AUTH_RATE_LIMITER"]);
     expect(names(config)).toEqual(["AUTH_RATE_LIMITER"]);
@@ -102,16 +107,24 @@ describe("reconcileRouteRateLimits", () => {
 
   test("a second run changes nothing and writes no bytes", async () => {
     await writeFile(join(dir, "wrangler.jsonc"), WRANGLER);
-    await reconcileRouteRateLimits({ workerDir: dir, limits });
+    await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits });
     const once = await readFile(join(dir, "wrangler.jsonc"), "utf8");
-    const runs = await reconcileRouteRateLimits({ workerDir: dir, limits });
+    const runs = await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits });
     expect(await readFile(join(dir, "wrangler.jsonc"), "utf8")).toBe(once);
     expect(runs.every((run) => run.written.length === 0 && run.removed.length === 0)).toBe(true);
   });
 
+  test("with no project name, skips each missing limiter and says why, and takes none out", async () => {
+    await writeFile(join(dir, "wrangler.jsonc"), WRANGLER);
+    const runs = await reconcileRouteRateLimits({ workerDir: dir, limits });
+    const skipped = [{ binding: "ROUTE_RATE_LIMIT_20_PER_60S", reason: "no project name is resolved" }];
+    expect(runs).toEqual(["dev", "staging", "prod"].map((env) => ({ env, written: [], removed: [], skipped })));
+    expect(await readFile(join(dir, "wrangler.jsonc"), "utf8")).toBe(WRANGLER);
+  });
+
   test("--env reconciles that stanza alone", async () => {
     await writeFile(join(dir, "wrangler.jsonc"), WRANGLER);
-    const runs = await reconcileRouteRateLimits({ workerDir: dir, limits, env: "prod" });
+    const runs = await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits, env: "prod" });
     const config = await read();
     expect(runs.map((run) => run.env)).toEqual(["prod"]);
     expect(names(config.env?.prod)).toEqual(["ROUTE_RATE_LIMIT_20_PER_60S"]);
@@ -121,7 +134,7 @@ describe("reconcileRouteRateLimits", () => {
   test("a Worker that never declared a limit and still declares none is left byte for byte", async () => {
     const plain = `{\n  "name": "replay-board"\n}\n`;
     await writeFile(join(dir, "wrangler.jsonc"), plain);
-    await reconcileRouteRateLimits({ workerDir: dir, limits: [] });
+    await reconcileRouteRateLimits({ workerDir: dir, project: "replay", limits: [] });
     expect(await readFile(join(dir, "wrangler.jsonc"), "utf8")).toBe(plain);
   });
 });
@@ -176,9 +189,7 @@ describe("writeRouteRateLimitTestBindings", () => {
     ]);
     const written = await readFile(join(dir, WORKERS_TEST_CONFIG), "utf8");
     expect(written).toContain(LIMITER_LINE);
-    expect(written).toContain(
-      `ROUTE_RATE_LIMIT_5_PER_10S: { namespace_id: "${rateLimitNamespaceId("ROUTE_RATE_LIMIT_5_PER_10S")}", simple: { limit: 5, period: 10 } }`,
-    );
+    expect(written).toContain(`ROUTE_RATE_LIMIT_5_PER_10S: { namespace_id: "4932", simple: { limit: 5, period: 10 } }`);
     expect(notes).toEqual([]);
   });
 
@@ -212,6 +223,7 @@ describe("addRouteRateLimits", () => {
     const notes = await addRouteRateLimits({
       projectDir: dir,
       workerDir: dir,
+      project: "replay",
       config: async () => ({ capabilities: [], app: limitedApp }),
     });
     expect(names(await read())).toEqual(["ROUTE_RATE_LIMIT_20_PER_60S"]);
@@ -224,6 +236,7 @@ describe("addRouteRateLimits", () => {
     await addRouteRateLimits({
       projectDir: dir,
       workerDir: dir,
+      project: "replay",
       config: async () => ({ capabilities: [], app: limitedApp }),
     });
     expect(await readFile(join(dir, WORKERS_TEST_CONFIG), "utf8")).toContain(LIMITER_LINE);
@@ -235,6 +248,7 @@ describe("addRouteRateLimits", () => {
     const notes = await addRouteRateLimits({
       projectDir: dir,
       workerDir: dir,
+      project: "replay",
       config: async () => {
         throw new Error("The secrets capability is not composed.");
       },

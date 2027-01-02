@@ -55,8 +55,8 @@ export type BindingType = z.infer<typeof BindingType>;
  * kind, not about the JSON shape wrangler happens to give it:
  *
  * - **`carry`** — account-level and identical everywhere. A dataset, a certificate, a rate limiter's
- *   `namespace_id`: the top level's entries come down whole into every stanza, because nothing in them is an
- *   environment's own.
+ *   policy: the top level's entries come down whole into every stanza, because nothing in them names a resource an
+ *   environment owns. A declared environment's rate limiter is then given a `namespace_id` of its own.
  * - **`provision`** — the environment owns the resource. Seeded empty, refilled by the provisioner, because
  *   dev's database id in staging's stanza is staging writing to dev's database.
  * - **`branch`** — an account-level resource and a per-environment *decision*. Carried into a feature, which is a

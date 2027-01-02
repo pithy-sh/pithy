@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import type { TestBinding } from "@pithy-sh/core/src/capability/testBinding";
 import { V4WorkerOptionsSchema } from "miniflare";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { rateLimitNamespaceId } from "./bindingEntries";
 import {
   incompleteTestBindings,
   missingTestBindings,
@@ -84,11 +83,9 @@ describe("withTestBindings", () => {
     );
   });
 
-  test("gives a rate limiter the namespace_id its wrangler.jsonc entry carries", () => {
+  test("gives a rate limiter the namespace_id Miniflare requires, from its name alone", () => {
     const { source } = withTestBindings(TEMPLATE, [LIMITER]);
-    expect(source).toContain(
-      `AUTH_RATE_LIMITER: { namespace_id: "${rateLimitNamespaceId("AUTH_RATE_LIMITER")}", simple: { limit: 100, period: 60 } }`,
-    );
+    expect(source).toContain(`AUTH_RATE_LIMITER: { namespace_id: "3093", simple: { limit: 100, period: 60 } }`);
   });
 
   test("writes a rate limiter the miniflare the kit pins accepts", () => {
@@ -111,10 +108,7 @@ describe("withTestBindings", () => {
     expect(written).toEqual([]);
     expect(completed).toEqual(["AUTH_RATE_LIMITER"]);
     expect(source).toBe(
-      stale.replace(
-        "AUTH_RATE_LIMITER: { simple:",
-        `AUTH_RATE_LIMITER: { namespace_id: "${rateLimitNamespaceId("AUTH_RATE_LIMITER")}", simple:`,
-      ),
+      stale.replace("AUTH_RATE_LIMITER: { simple:", `AUTH_RATE_LIMITER: { namespace_id: "3093", simple:`),
     );
     expect(withTestBindings(source, [LIMITER]).source).toBe(source);
   });

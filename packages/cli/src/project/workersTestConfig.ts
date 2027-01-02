@@ -4,7 +4,6 @@
 import { join } from "node:path";
 import type { TestBinding } from "@pithy-sh/core/src/capability/testBinding";
 import { findNamedImport, type ScannedConfig, scanConfig } from "../capabilities/configImports";
-import { rateLimitNamespaceId } from "./bindingEntries";
 import { readOptionalFile } from "./readOptionalFile";
 import { type LockfileSync, writeRootConfig } from "./rootConfigImports";
 
@@ -34,15 +33,24 @@ function isStated(binding: TestBinding): binding is StatedBinding {
   return binding.kind !== "unbound";
 }
 
-/** The `namespace_id` member a rate limiter's entry carries: the id its `wrangler.jsonc` entry is written with. */
+/**
+ * The `namespace_id` member a rate limiter's entry carries. Miniflare requires one and counts in memory, so this id
+ * only tells the limiters of one config apart: it is four digits from an FNV-1a hash of the binding's name, and never
+ * the account-wide id `wrangler.jsonc` holds. The config is the whole project's, so no one Worker's id would fit it.
+ */
 function namespaceIdMember(name: string): string {
-  return `namespace_id: "${rateLimitNamespaceId(name)}"`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `namespace_id: "${1000 + (hash % 9000)}"`;
 }
 
 /**
  * The entry one binding adds to an option of `shape`: an element of a list, or a `key: value` member of an object.
  * A D1, KV or R2 binding in an object is keyed by its name and given its name as the id. Miniflare refuses a rate
- * limiter without a `namespace_id`; this one has no live budget behind it, so it takes the id `wrangler.jsonc` does.
+ * limiter without a `namespace_id`.
  */
 function entryOf(binding: StatedBinding, shape: Shape): string {
   switch (binding.kind) {

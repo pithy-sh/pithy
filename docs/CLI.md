@@ -822,13 +822,14 @@ A decline naming a binding nothing composes is reported and never fatal: `pithy 
 
 #### Pinning a generated value
 
-Some binding entries carry a value `pithy` generates for you. A rate limiter's `namespace_id` is the one that exists today: it is derived from the binding name, so two limiters can never end up sharing one budget.
+Some binding entries carry a value `pithy` generates for you. A rate limiter's `namespace_id` is the one that exists today: it is derived from the project's name, the environment, the Worker's `apps/` directory and the binding. Cloudflare counts every limiter in an account that holds one id together, and with the four hashed into 10000 through 999999999, two limiters landing on one id is very unlikely. Without a `name` in the root `pithy.config.ts` no id is derived: `pithy add` refuses to run, and `pithy upgrade` and `pithy worker sync` skip the limiter and say why. [`docs/NAMING.md`](NAMING.md) has the rule, and what a new environment does with a copied id.
 
-That entry is written once, when the capability is composed, and no command revisits it. So when the kit changes how a value is derived, a project that already has the old one keeps it — and keeps it silently, because the config is valid and every check passes. `pithy doctor` reports the difference, and states both numbers:
+That entry is written once, when the capability is composed or `pithy worker sync` first writes a route's limiter. Only `pithy worker rename` changes its id later, and only one derived for the old name. So when the kit changes how a value is derived, a project that already has the old one keeps it — and keeps it silently, because the config is valid and every check passes. `pithy doctor` reports the difference, and states both numbers:
 
 ```
-    bindings     AUTH_RATE_LIMITER (ratelimit) namespace_id is 1001, and the kit writes 3093 today
-                 env: dev, staging, prod. Yours may be deliberate, so nothing rewrites it.
+    bindings     AUTH_RATE_LIMITER (ratelimit) namespace_id is 3093, and the kit writes 48210377 (dev), 612094518 (staging), 90355126 (prod) today
+                 Limiters on one id count together, in every Worker in the Cloudflare account.
+                 Yours may be deliberate, so nothing rewrites it.
                  Change it, or name it in pinnedBindings to settle the line.
 ```
 
@@ -847,7 +848,7 @@ const config = {
 };
 ```
 
-**The reason is required here for the reason it is required on a decline.** A pinned value still prints on every run, with your sentence where the instruction was — so the next person reads a decision rather than a difference. A pin whose value already matches the kit, or which names a binding this Worker does not compose, is reported as stale and never fails anything: accepting the kit's value leaves exactly that state, and a red no command could clear would be worse than the line naming it.
+**The reason is required here for the reason it is required on a decline.** A pinned value still prints on every run, with your sentence where the instruction was — so the next person reads a decision rather than a difference. A pin whose value already matches the kit, or which names a binding this Worker does not compose, is reported as stale and never fails anything. With no project name there is nothing to compare, so no difference is reported and no pin is called stale. Stale stays green because accepting the kit's value leaves exactly that state, and a red no command could clear would be worse than the line naming it.
 
 The comparison covers only values the kit owns. A limiter's `limit` and `period` are yours to tune and are never reported; a D1 `database_name` is held to the name `pithy provision` composes for that Worker by `pithy doctor`'s `Resource names:` block, never here; a `workflows` entry has its own line under `Workflows:`.
 
@@ -1384,7 +1385,7 @@ Three rules govern what it writes:
 
 **It writes every D1, KV, R2 and queue binding the Worker composes**, the app's own `requiredBindings` and every library capability's, after the Worker's honored declines: the set `pithy provision` creates a resource for. Each entry is written into every stanza that lacks it, through the one writer `pithy add` and `pithy provision` use, so the entry is the one they would write: a D1 entry with the `database_name` provisioning will create, a queue's producer and, for a consuming queue, its `queues.consumers` entry. A binding a stanza already declares is left as written. Those names come from the `name` in the root `pithy.config.ts`. Without one, a Worker with an app capability or an `ownBindings` list is refused before anything is written (`core/precondition_failed`). A Worker with neither, one that composes only library capabilities, is still synced: a queue's entry is skipped and reported, a D1 entry is written with no `database_name`, and the rest are written as usual. A `declinedBindings` block that cannot be read is refused before anything is written, as `pithy upgrade` refuses it. `bindings` in `--json` says what each stanza got.
 
-**It writes the rate limiters the Worker's routes declare** with `describeRoute({ rateLimit })` (§3.6, "Limiting a route"). It assembles the app the Worker composes and writes one binding per policy into every stanza, with that policy as its `simple` block and a `namespace_id` derived from its name, and takes out a `ROUTE_RATE_LIMIT_…` entry no route declares any more. Every other limiter is left alone. The project's `vitest.workers.config.ts` gets each one it lacks. `rateLimits` in `--json` says what each stanza got and lost.
+**It writes the rate limiters the Worker's routes declare** with `describeRoute({ rateLimit })` (§3.6, "Limiting a route"). It assembles the app the Worker composes and writes one binding per policy into every stanza, with that policy as its `simple` block and a `namespace_id` derived from the project's name, the environment, the Worker's `apps/` directory and the binding, and takes out a `ROUTE_RATE_LIMIT_…` entry no route declares any more. Every other limiter is left alone. The project's `vitest.workers.config.ts` gets each one it lacks. `rateLimits` in `--json` says what each stanza got and lost, and under `skipped` what it lacks and why: with no project name resolved, no id is derived, so a missing limiter is skipped and that stanza keeps every `ROUTE_RATE_LIMIT_…` entry it has.
 
 Idempotent, comment-preserving, and all-or-nothing: a run with nothing to change reports that nothing moved, and a stanza wrangler would reject aborts the run rather than leaving half a config behind.
 
@@ -1403,6 +1404,8 @@ The positional `pithy worker rename <old> <new>` still works, and prints one lin
 - `vars.WORKER`, which is what tells two Workers' audit events apart when they share a database.
 
 Renamed by hand — `git mv`, then the edits — whichever one is missed fails quietly, and in the worst shape a failure takes: the Worker deploys under one name and stamps its events with another, so the audit trail names a Worker that did not act. `pithy worker rename` moves all three at once, comment-preserving, holding the new name to the same kebab-case rule `pithy worker add` holds a new one to and refusing a destination that already exists.
+
+It also moves each rate limiter's `namespace_id` that was derived for the old name to the one derived for the new. A Worker added later under the old name would otherwise derive the same id, and the two would count together. An id you chose stays.
 
 Two things it deliberately leaves alone. The **app capability's `name`** in `pithy.config.ts` is a migration namespace, stamped into every applied migration's row — moving it orphans the ledger and re-runs every migration under a name the database has never seen. And a **script name the adopter chose**: `<project>-<worker>` is what the scaffold writes, so only a name carrying the worker segment is recomputed. A Worker migrated in as `my-service` keeps its name, and the command says so.
 

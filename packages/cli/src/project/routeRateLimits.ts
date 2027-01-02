@@ -9,9 +9,10 @@ import { type RouteRateLimitBinding, routeRateLimitBindings } from "@pithy-sh/co
 import { isRouteRateLimitBinding } from "@pithy-sh/core/src/http/routeRateLimit";
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { routeGroupsOf } from "@pithy-sh/core/src/openapi/routeGroups";
-import { bindingSlot, envStanzas, rateLimitNamespaceId, type WranglerStanza } from "./bindingEntries";
+import { bindingSlot, envStanzas, type WranglerStanza } from "./bindingEntries";
 import { composeFor } from "./composeFor";
 import type { WorkerConfig } from "./config";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import { writeTestBindings } from "./workersTestConfig";
 import { readOptionalWranglerConfig, writeWranglerConfig } from "./wrangler";
 
@@ -20,7 +21,7 @@ import { readOptionalWranglerConfig, writeWranglerConfig } from "./wrangler";
  *
  * A route declares `describeRoute({ rateLimit })`; the binding that enforces it is read off the app the Worker
  * composes, one per policy, and written into every stanza with the policy as its `simple` block and a `namespace_id`
- * derived from its name by {@link rateLimitNamespaceId}. Two bindings whose derived ids collide still never share a
+ * derived by {@link rateLimitNamespaceId}. Two bindings in one Worker whose derived ids collide still never share a
  * counter: the gate's key names the method and the route, which no other limiter's key does. A
  * `ROUTE_RATE_LIMIT_<limit>_PER_<period>S` entry no route declares any more is taken out; every other limiter is
  * the adopter's or a capability's, and is left as it is.
@@ -46,12 +47,16 @@ export interface RouteRateLimitRun {
   written: string[];
   /** The route limiters taken out of it, because no route declares them. */
   removed: string[];
+  /** The route limiters missing from it that were not written, each with the reason. */
+  skipped: { binding: string; reason: string }[];
 }
 
 /** Options for {@link reconcileRouteRateLimits}. */
 export interface ReconcileRouteRateLimitsOptions {
   /** The Worker's directory. */
   workerDir: string;
+  /** The project's name, which each limiter's id is derived from. Without one, a missing limiter is skipped. */
+  project?: string;
   /** The limiters its routes declare. */
   limits: readonly RouteRateLimitBinding[];
   /** Just this environment. Omitted, every stanza the config declares. */
@@ -73,9 +78,14 @@ export async function reconcileRouteRateLimits(options: ReconcileRouteRateLimits
   const runs: RouteRateLimitRun[] = [];
   for (const { env, stanza } of envStanzas(config)) {
     if (options.env !== undefined && env !== options.env) continue;
-    const run: RouteRateLimitRun = { env, written: [], removed: [] };
+    const run: RouteRateLimitRun = { env, written: [], removed: [], skipped: [] };
     const existing = (stanza as { ratelimits?: RatelimitEntry[] }).ratelimits;
-    if (Array.isArray(existing)) {
+    const missing = options.limits.filter(
+      (limit) => !(Array.isArray(existing) && existing.some((entry) => entry?.name === limit.name)),
+    );
+    // With no name to derive a replacement's id from, the limiter it replaces stays.
+    const replaceable = options.project !== undefined || missing.length === 0;
+    if (Array.isArray(existing) && replaceable) {
       for (let index = existing.length - 1; index >= 0; index -= 1) {
         const name = existing[index]?.name;
         if (typeof name === "string" && isRouteRateLimitBinding(name) && !declared.has(name)) {
@@ -84,11 +94,19 @@ export async function reconcileRouteRateLimits(options: ReconcileRouteRateLimits
         }
       }
     }
-    for (const limit of options.limits) {
-      if (Array.isArray(existing) && existing.some((entry) => entry?.name === limit.name)) continue;
+    for (const limit of missing) {
+      if (options.project === undefined) {
+        run.skipped.push({ binding: limit.name, reason: "no project name is resolved" });
+        continue;
+      }
       bindingSlot(stanza, "ratelimits", []).push({
         name: limit.name,
-        namespace_id: rateLimitNamespaceId(limit.name),
+        namespace_id: rateLimitNamespaceId({
+          project: options.project,
+          worker: basename(options.workerDir),
+          env,
+          binding: limit.name,
+        }),
         simple: { limit: limit.limit, period: limit.period },
       });
       run.written.push(limit.name);
@@ -128,6 +146,7 @@ export function writeRouteRateLimitTestBindings(
 export async function addRouteRateLimits(options: {
   projectDir: string;
   workerDir: string;
+  project: string;
   config: () => Promise<WorkerConfig>;
 }): Promise<string[]> {
   let limits: RouteRateLimitBinding[];
@@ -136,7 +155,7 @@ export async function addRouteRateLimits(options: {
   } catch {
     return [];
   }
-  const runs = await reconcileRouteRateLimits({ workerDir: options.workerDir, limits });
+  const runs = await reconcileRouteRateLimits({ workerDir: options.workerDir, project: options.project, limits });
   const notes = await writeRouteRateLimitTestBindings(options.projectDir, basename(options.workerDir), limits);
   const written = [...new Set(runs.flatMap((run) => run.written))];
   return written.length === 0

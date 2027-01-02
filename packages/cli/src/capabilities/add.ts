@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { BindingSpec } from "@pithy-sh/core/src/capability/bindings";
 import {
   type CapabilityManifest,
@@ -374,6 +374,7 @@ async function updateWrangler({ workerDir, manifest, project }: AddCapabilityOpt
     kvNamespaces.push(
       ...appendBindings(stanza, bindings, {
         ...(project === undefined ? {} : { project }),
+        worker: basename(workerDir),
         env,
         capability: manifest.name,
         ...(owns === undefined ? {} : { owns, topLevel: stanza === config }),

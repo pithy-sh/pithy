@@ -304,6 +304,16 @@ const WorkerSyncPayload = z
             removed: z
               .array(z.string().describe("A `ROUTE_RATE_LIMIT_<limit>_PER_<period>S` binding."))
               .describe("The rate limiters taken out, because no route declares them any more."),
+            skipped: z
+              .array(
+                z
+                  .object({
+                    binding: z.string().describe("A `ROUTE_RATE_LIMIT_<limit>_PER_<period>S` binding."),
+                    reason: z.string().describe("Why it was not written."),
+                  })
+                  .describe("One rate limiter this stanza lacks that was not written."),
+              )
+              .describe("The rate limiters not written, because no project name is resolved."),
           })
           .describe("One environment's route rate limiters."),
       )
@@ -829,6 +839,9 @@ async function syncWorker(options: {
   // Every D1, KV, R2 and queue binding the Worker composes is written below, so a Worker composing one reads
   // the project name for the names those entries carry, and writes what needs none without it.
   const composesResources = declaredBindingSpecs(target.capabilities).length > 0;
+  // Before any write: the routes are read off the composed app, and a composition the Worker would refuse to
+  // boot, such as a per-user limit on an open route, is refused here with wrangler.jsonc untouched.
+  const routeLimits = await composedRouteRateLimits(env ?? LOCAL_ENVIRONMENT, target.config);
   // `requireProjectName`, never `resolveProjectName`: a Workflow name is account-scoped and stable forever
   // once deployed, so a guessed project would name a Workflow another owns. A script name and a database
   // name are the same.
@@ -837,7 +850,7 @@ async function syncWorker(options: {
   const project =
     app || ownBindings.length > 0
       ? await loadProject(projectDir).then(requireProjectName)
-      : composesResources
+      : composesResources || routeLimits.length > 0
         ? await loadProject(projectDir)
             .then(requireProjectName)
             .catch(() => undefined)
@@ -867,10 +880,6 @@ async function syncWorker(options: {
 
   // Before any write: a `vars` defineVars did not build, or a name declared twice, leaves wrangler.jsonc untouched.
   const declaredVars = declaredWorkerVars(target.config, target.capabilities);
-  // Before any write too: the routes are read off the composed app, and a composition the Worker would refuse to
-  // boot, such as a per-user limit on an open route, is refused here with wrangler.jsonc untouched.
-  const routeLimits = await composedRouteRateLimits(env ?? LOCAL_ENVIRONMENT, target.config);
-
   // The route and BASE_URL, written apart from the app capability: `domains` says where this Worker answers,
   // and a Worker with no `app` block still answers somewhere.
   const routes = domains ? await applyDomains(target.dir, scopeDomains(domains, env)) : [];
@@ -893,6 +902,7 @@ async function syncWorker(options: {
   const rateLimits = await reconcileRouteRateLimits({
     workerDir: target.dir,
     limits: routeLimits,
+    ...(project === undefined ? {} : { project }),
     ...(env === undefined ? {} : { env }),
   });
   const testNotes = await writeRouteRateLimitTestBindings(projectDir, target.name, routeLimits);
@@ -1025,6 +1035,7 @@ function syncChanges(report: WorkerSyncReport): string[] {
   for (const run of report.rateLimits) {
     if (run.written.length > 0) lines.push(`${run.env}: ${run.written.join(", ")} written.`);
     if (run.removed.length > 0) lines.push(`${run.env}: ${run.removed.join(", ")} removed.`);
+    for (const entry of run.skipped) lines.push(`${run.env}: ${entry.binding} not written: ${entry.reason}.`);
   }
   lines.push(...report.testNotes);
   if (report.snappyAlias === "written") lines.push("hysnappy aliased to basin's stand-in, for the scheduled runs.");
@@ -1141,7 +1152,7 @@ const sync = withContract(
           serviceRuns.every((run) => !run.changed) &&
           ownedBindings.length === 0 &&
           vars.every((run) => run.written.length === 0 && run.invalid.length === 0) &&
-          rateLimits.every((run) => run.written.length === 0 && run.removed.length === 0) &&
+          rateLimits.every((run) => run.written.length === 0 && run.removed.length === 0 && run.skipped.length === 0) &&
           snappyAlias === "unchanged" &&
           report.testNotes.length === 0
         ) {

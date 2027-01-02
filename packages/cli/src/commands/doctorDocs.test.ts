@@ -568,16 +568,18 @@ describe("docs/commands/doctor.md", () => {
             generatedValues: {
               state: "read",
               drift: [
-                {
-                  name: "AUTH_RATE_LIMITER",
-                  type: "ratelimit",
-                  field: "namespace_id",
-                  expected: "3093",
-                  actual: "1001",
-                  envs: ["dev", "staging", "prod"],
-                  pinnedReason: null,
-                },
-              ],
+                ["dev", "48210377"],
+                ["staging", "612094518"],
+                ["prod", "90355126"],
+              ].map(([env = "", expected = ""]) => ({
+                name: "AUTH_RATE_LIMITER",
+                type: "ratelimit",
+                field: "namespace_id",
+                expected,
+                actual: "3093",
+                envs: [env],
+                pinnedReason: null,
+              })),
               stalePins: [],
             },
           }),

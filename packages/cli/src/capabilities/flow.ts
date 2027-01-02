@@ -703,6 +703,7 @@ export async function runAdd(options: RunAddOptions): Promise<AddResult> {
     const limited = await addRouteRateLimits({
       projectDir,
       workerDir,
+      project: options.project,
       config: () => composeFor(LOCAL_ENVIRONMENT, (load) => load(workerDir, { fresh: true })),
     });
 

@@ -337,7 +337,7 @@ export interface WorkerConfig {
    *
    * The neighboring declaration to {@link WorkerConfig.declinedBindings}, for the neighboring case: a
    * binding this Worker *has*, whose generated value the kit would now write differently. A rate limiter's
-   * `namespace_id` is the known one — written once at `pithy add` and never revisited.
+   * `namespace_id` is the known one: written once, and kept when its derivation changes.
    *
    * `pithy doctor` reports that difference so it stops being invisible. Nothing rewrites it: the number
    * may be the one the adopter meant, and a `namespace_id` is a live budget's identity. Naming the

@@ -830,7 +830,7 @@ export default withContract(
                 projectDir: targetDir,
                 workerDir,
                 worker: worker.value,
-                project: name.value,
+                project: kebab(name.value),
                 account: account.block,
                 billingSubject: billingSubject.value,
                 rails: sold,

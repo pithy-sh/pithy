@@ -2367,18 +2367,30 @@ function generatedValueLines(values: GeneratedValues): string[] {
   if (values.state === "invalid") {
     return ["`pinnedBindings` in pithy.config.ts cannot be read", `${HEALTH_CONT}${values.problem}`];
   }
-  const lines = values.drift.flatMap((entry) =>
-    entry.pinnedReason === null
+  // One finding per value held: a limiter keeping one id in three environments has three to move to, and they belong
+  // on one line.
+  const held = new Map<string, GeneratedValueDrift[]>();
+  for (const entry of values.drift) {
+    const key = `${entry.name} ${entry.field} ${entry.actual}`;
+    held.set(key, [...(held.get(key) ?? []), entry]);
+  }
+  const lines = [...held.values()].flatMap((entries) => {
+    const [entry] = entries;
+    if (entry === undefined) return [];
+    const expected = entries.map(({ expected: id, envs }) => `${id} (${envs.join(", ")})`).join(", ");
+    const subject = `${entry.name} (${entry.type}) ${entry.field} is ${entry.actual}`;
+    return entry.pinnedReason === null
       ? [
-          `${entry.name} (${entry.type}) ${entry.field} is ${entry.actual}, and the kit writes ${entry.expected} today`,
-          `${HEALTH_CONT}env: ${entry.envs.join(", ")}. Yours may be deliberate, so nothing rewrites it.`,
+          `${subject}, and the kit writes ${expected} today`,
+          `${HEALTH_CONT}Limiters on one id count together, in every Worker in the Cloudflare account.`,
+          `${HEALTH_CONT}Yours may be deliberate, so nothing rewrites it.`,
           `${HEALTH_CONT}Change it, or name it in pinnedBindings to settle the line.`,
         ]
       : [
-          `${entry.name} (${entry.type}) ${entry.field} is ${entry.actual}, pinned in pithy.config.ts — ${entry.pinnedReason}`,
-          `${HEALTH_CONT}The kit writes ${entry.expected} today. env: ${entry.envs.join(", ")}.`,
-        ],
-  );
+          `${subject}, pinned in pithy.config.ts — ${entry.pinnedReason}`,
+          `${HEALTH_CONT}The kit writes ${expected} today.`,
+        ];
+  });
   // A pin whose binding matches the kit, or names nothing this Worker composes. Reported for the reason a
   // stale decline is: accepting the kit's value leaves exactly this state, so a red here could never clear.
   for (const pin of values.stalePins) {

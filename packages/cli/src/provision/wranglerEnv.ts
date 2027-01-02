@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { BindingSpec } from "@pithy-sh/core/src/capability/bindings";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { FEATURE_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
@@ -641,6 +641,7 @@ export async function applyProvisionedEnv(options: {
         stanza as WranglerStanza,
         binding?.spec ?? BindingSpec.parse({ type: resource.kind, name: resource.binding }),
         {
+          worker: basename(options.workerDir),
           env: options.scope.stanza,
           capability: binding?.capability.name ?? "provision",
           named,

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "comment-json";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { rateLimitNamespaceId } from "../project/bindingEntries";
+import { rateLimitNamespaceId } from "../project/rateLimitIds";
 import { scaffoldProject } from "../project/scaffold";
 import { WORKERS_TEST_CONFIG } from "../project/workersTestConfig";
 import { linkKitPackages } from "../test-utils/linkKit";
@@ -77,7 +77,12 @@ describe("pithy worker sync writes the rate limiters a Worker's routes declare",
       const stanza = env === "dev" ? config : config.env?.[env];
       expect(stanza?.ratelimits).toContainEqual({
         name: "ROUTE_RATE_LIMIT_20_PER_60S",
-        namespace_id: rateLimitNamespaceId("ROUTE_RATE_LIMIT_20_PER_60S"),
+        namespace_id: rateLimitNamespaceId({
+          project: "replay",
+          worker: "board",
+          env,
+          binding: "ROUTE_RATE_LIMIT_20_PER_60S",
+        }),
         simple: { limit: 20, period: 60 },
       });
     }
@@ -113,7 +118,19 @@ describe("pithy worker sync writes the rate limiters a Worker's routes declare",
     await runCaptured("worker sync", ["--worker", "board"]);
     const source = await readFile(join(dir, WORKERS_TEST_CONFIG), "utf8");
     expect(source).toContain(
-      `ROUTE_RATE_LIMIT_20_PER_60S: { namespace_id: "${rateLimitNamespaceId("ROUTE_RATE_LIMIT_20_PER_60S")}", simple: { limit: 20, period: 60 } }`,
+      `ROUTE_RATE_LIMIT_20_PER_60S: { namespace_id: "1596", simple: { limit: 20, period: 60 } }`,
     );
+  });
+
+  test("a project with no name gets no guessed id: the limiter is skipped, and the output says why", async () => {
+    await writeFile(join(dir, "pithy.config.ts"), "export default {};\n");
+    await writeFile(
+      join(worker, "pithy.config.ts"),
+      limitedConfig(20).replace("capabilities: [], app }", "capabilities: [app] }"),
+    );
+    const before = await readFile(join(worker, "wrangler.jsonc"), "utf8");
+    const lines = (await runCaptured("worker sync", ["--worker", "board"])).join("");
+    expect(lines).toContain("dev: ROUTE_RATE_LIMIT_20_PER_60S not written: no project name is resolved.");
+    expect(await readFile(join(worker, "wrangler.jsonc"), "utf8")).toBe(before);
   });
 });

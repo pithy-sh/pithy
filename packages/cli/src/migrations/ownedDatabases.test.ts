@@ -33,6 +33,7 @@ async function scaffold(workerDir: string, worker: string, owns: boolean): Promi
   const config: WranglerStanza = {};
   appendBinding(config, BindingSpec.parse({ type: "d1", name: "DB" }), {
     project: "my-app",
+    worker,
     env: "dev",
     capability: "app",
     ...(owns ? { owns: { worker, bindings: new Set(["DB"]) }, topLevel: true } : {}),

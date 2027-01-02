@@ -239,6 +239,7 @@ describe("one writer for every binding kind provisioning knows", () => {
   test.each(provisioned)("the shared writer writes a %s entry", (type) => {
     const write = appendBinding({}, BindingSpec.parse(probeSpec(type)), {
       project: "replay",
+      worker: "board",
       env: "staging",
       capability: "app",
     });

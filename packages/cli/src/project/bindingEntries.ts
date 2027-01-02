@@ -10,6 +10,7 @@ import { resourceNames } from "@pithy-sh/core/src/naming/resourceNames";
 import { workflowScriptName } from "@pithy-sh/core/src/workflow/naming";
 import { z } from "zod";
 import { hostOwnerFor, hostWorkerFor } from "../capabilities/hostRegistry";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 
 /**
  * One writer for the `wrangler.jsonc` entry a capability's binding needs, and one reader for whether a
@@ -298,6 +299,8 @@ export type ProposedName = z.infer<typeof ProposedName>;
 export interface BindingScope {
   /** The project name, or absent when none was resolved — in which case nothing is proposed or derived. */
   project?: string;
+  /** The Worker's `apps/` directory name. A rate limiter's id is derived from it. */
+  worker: string;
   /** The environment this stanza *is* — `dev` for the top-level one, else the `env.<name>` key. */
   env: string;
   /** The capability the bindings belong to — the `<capability>` segment of a Workflow's deployed names. */
@@ -348,35 +351,6 @@ const DO_MIGRATION_TAG_PREFIX = "v";
 const RATE_LIMIT_REQUESTS = 100;
 const RATE_LIMIT_PERIOD_SECONDS = 60;
 
-/**
- * The `namespace_id` for a rate limiter, derived from its binding name.
- *
- * Cloudflare has the adopter choose this, and it is the counter's identity: two bindings sharing one id
- * share one budget. Deriving it from the binding name rather than counting entries is what makes the
- * value **stable** — the same across environments, across a re-add, and independent of the order
- * capabilities were composed in. A positional counter would renumber every limiter the moment one was
- * removed, silently merging two budgets.
- *
- * **Stable is not retrofitted.** A limiter's stanza is written once at `pithy add` and never revisited, so a
- * project scaffolded under an older derivation keeps the positional id it was given (`1001` where the kit now
- * writes `3093`). Rewriting one is not the obvious repair either — a `namespace_id` is a live budget's identity, so changing it
- * re-partitions a counter under running traffic. The value is left alone and the difference is
- * **reported**: {@link generatedFieldDrift} is what `pithy doctor` compares, and the adopter decides.
- *
- * Four digits, from an FNV-1a hash: numeric because every Cloudflare example is, and bounded because the
- * id is a label rather than an address. Two different bindings colliding would share one budget — a
- * limiter that trips sooner than its own traffic explains — which is why it is worth saying that no
- * shipped capability declares a second rate limiter, and that this is the line to revisit when one does.
- */
-export function rateLimitNamespaceId(binding: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < binding.length; i++) {
-    hash ^= binding.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return String(1000 + (hash % 9000));
-}
-
 /** One field of a binding's `wrangler.jsonc` entry whose value the kit derives, beside what the entry holds. */
 export interface GeneratedFieldDrift {
   /** The wrangler field, spelled the way wrangler spells it — `namespace_id`. */
@@ -399,8 +373,8 @@ export interface GeneratedFieldDrift {
  * **One kind participates, and the boundary is not shyness — it is the difference between a value the kit
  * owns and a value the kit hands over.**
  *
- * - `ratelimit.namespace_id` is ours: the writer derives it from the binding name and nothing about a
- *   project changes it, so a different number can only mean the entry predates the derivation.
+ * - `ratelimit.namespace_id` is ours: the writer derives it from the project, the environment, the Worker and the
+ *   binding, so a different number means another derivation wrote the entry, or the adopter chose it.
  * - `simple.limit` and `simple.period` are the adopter's, said out loud by the constants above — "the
  *   number belongs in the adopter's config where they can tune it". A tuned limiter reported as drift is
  *   the feature working being called a fault.
@@ -412,15 +386,21 @@ export interface GeneratedFieldDrift {
  *
  * A binding the stanza does not carry yields nothing: that is a *missing* binding, which the reconcile
  * plan already reports and an upgrade already writes. So does an entry with no `namespace_id` at all —
- * wrangler refuses that file outright, and a report about the wrong number would bury the reason.
+ * wrangler refuses that file outright, and a report about the wrong number would bury the reason. Nor does a
+ * project with no name, whose ids cannot be derived; doctor reports the missing name itself.
  */
-export function generatedFieldDrift(stanza: WranglerStanza, binding: BindingSpec): GeneratedFieldDrift[] {
-  if (binding.type !== "ratelimit") return [];
+export function generatedFieldDrift(
+  stanza: WranglerStanza,
+  binding: Pick<BindingSpec, "type" | "name">,
+  scope: Pick<BindingScope, "project" | "worker" | "env">,
+): GeneratedFieldDrift[] {
+  const { project, worker, env } = scope;
+  if (binding.type !== "ratelimit" || project === undefined) return [];
   const entry = (stanza.ratelimits ?? []).find((candidate) => candidate.name === binding.name);
   // `String(…)`, because this stanza is the adopter's hand-editable JSONC read through a cast: wrangler
   // wants the id quoted, and an unquoted `3093` there must compare as the same value rather than as drift.
   if (entry?.namespace_id === undefined) return [];
-  const expected = rateLimitNamespaceId(binding.name);
+  const expected = rateLimitNamespaceId({ project, worker, env, binding: binding.name });
   const actual = String(entry.namespace_id);
   return actual === expected ? [] : [{ field: "namespace_id", expected, actual }];
 }
@@ -714,13 +694,17 @@ export function appendBinding(stanza: WranglerStanza, binding: BindingSpec, scop
       objects.bindings.push(withRemote({ name: binding.name, class_name: binding.className }, binding));
       return { outcome: "written" };
     }
-    case "ratelimit":
+    case "ratelimit": {
+      const { project, worker, env } = scope;
+      // An id derived without the project would be another project's too.
+      if (project === undefined) return { outcome: "skipped", reason: "no project name is resolved" };
       bindingSlot(stanza, "ratelimits", []).push({
         name: binding.name,
-        namespace_id: rateLimitNamespaceId(binding.name),
+        namespace_id: rateLimitNamespaceId({ project, worker, env, binding: binding.name }),
         simple: { limit: RATE_LIMIT_REQUESTS, period: RATE_LIMIT_PERIOD_SECONDS },
       });
       return { outcome: "written" };
+    }
     case "workflow": {
       const entry = workflowEntry(scope, binding);
       if ("reason" in entry) return { outcome: "skipped", reason: entry.reason };
