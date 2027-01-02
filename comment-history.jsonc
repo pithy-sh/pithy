@@ -86,7 +86,6 @@
     "packages/auth/src/caller/request.ts": 1,
     "packages/auth/src/caller/request.workers.test.ts": 1,
     "packages/auth/src/caller/token.ts": 1,
-    "packages/auth/src/client/lifecycle.ts": 1,
     "packages/auth/src/data/verificationOutcome.ts": 1,
     "packages/auth/src/email/send.test.ts": 1,
     "packages/auth/src/email/send.ts": 2,

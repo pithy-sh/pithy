@@ -3,6 +3,7 @@
 
 import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { z } from "zod";
+import { UNEXPLAINED_SUSPENSION } from "../client/lifecycle";
 import { User } from "../data/betterAuth";
 
 /**
@@ -56,28 +57,35 @@ export function accountStanding(columns: Partial<LifecycleColumns>, now: Date): 
   return { state: "active" };
 }
 
-/** What a suspended account is told when nobody wrote a reason. */
-const UNEXPLAINED_SUSPENSION = "This account is suspended.";
-
 /**
  * The refusal for an account that may not act, or `null` for one that may.
  *
  * **The reason an operator gave is the public `message`**, because it is written for the person who is locked
  * out and it is the one thing their screen cannot invent. `params` carries the end of a suspension, or the
  * last day a deletion can be undone, as ISO-8601, for a client that renders the date in its reader's own
- * words. Neither the account id nor who acted crosses: `detail` holds the id for the log, and `clientError`
+ * words. A guest's suspension carries `params.guest`: nobody mailed a guest, and its session is its only way back, so a
+ * screen has to tell one from an account that can sign in again. Neither the account id nor who acted crosses: `detail` holds the id for the log, and `clientError`
  * strips it with `action`.
  *
  * 403 for both, never 401: the credential is genuine, and signing in again cannot help.
  */
-export function lifecycleRefusal(userId: string, standing: AccountStanding, reason: string | null): PithyError | null {
+export function lifecycleRefusal(
+  userId: string,
+  standing: AccountStanding,
+  reason: string | null,
+  guest = false,
+): PithyError | null {
   if (standing.state === "active") return null;
   if (standing.state === "suspended") {
+    const params = {
+      ...(standing.until ? { suspendedUntil: standing.until.toISOString() } : {}),
+      ...(guest ? { guest: true } : {}),
+    };
     return new PithyError({
       code: "auth/account_suspended",
       status: 403,
       message: reason ?? UNEXPLAINED_SUSPENSION,
-      ...(standing.until ? { params: { suspendedUntil: standing.until.toISOString() } } : {}),
+      ...(Object.keys(params).length > 0 ? { params } : {}),
       action: "An operator suspended this account. Reinstate it from the management surface, or let it run out.",
       detail: `user ${userId} is suspended${standing.until ? ` until ${standing.until.toISOString()}` : ""}`,
     });

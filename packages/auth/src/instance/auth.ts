@@ -27,6 +27,7 @@ import type { GuestSeam } from "../guest/seam";
 import { PROVIDER_CHANGE_FRESH_AGE_SECONDS } from "../http/providerFreshness";
 import { verificationLedger } from "../ledger/record";
 import { signInAdmission } from "../lifecycle/enforce";
+import { holdSuspendedGuest } from "../lifecycle/heldSessions";
 import { recordActivity } from "../lifecycle/inactivity";
 import { refuseUnsafeProfile, sanitizeProfile } from "../profile/profile";
 import { issueHandoff } from "../token/handoff";
@@ -377,6 +378,12 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
   // pairs what they saw. See `../ledger/record.ts`.
   const ledger = verificationLedger(deps.db);
   const flow = guestFlow(deps.db, deps.guests, deps.requestHeaders);
+  /**
+   * A session was just written with an ordinary expiry. When a suspension landed while it was being written, hold it
+   * like the guest's others; see `../lifecycle/heldSessions.ts`. Swallowed, because the session already exists.
+   */
+  const holdForGuest = (userId: string) =>
+    holdSuspendedGuest(deps.db, userId, deps.sessionExpiresIn, new Date()).catch(() => undefined);
   const holdIdentity: HoldIdentity = async ({ sealed, challenge }) => {
     const { code } = await issueHandoff(deps.db, { identity: sealed, challenge, now: new Date() });
     await emitHandoffIssued(deps.emit, {
@@ -530,8 +537,8 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
             // the caller: nothing that arrives with a sign-in may say whether its own account is suspended.
             //
             // One exception: a suspended account that signs in to delete itself. The app stores require that a person
-            // can always leave, and a suspension has already revoked every session the account held. Every request the
-            // new session makes is refused except `DELETE /auth/account`; see `admitsDeletionSignIn`.
+            // can always leave, and a suspension has already revoked every session an account with an email held. Every
+            // request the new session makes is refused except `DELETE /auth/account`; see `admitsDeletionSignIn`.
             const meta = ctx?.headers ? parseDeviceMeta(ctx.headers) : undefined;
             try {
               const admission = await signInAdmission(deps.db, session.userId, ctx?.headers, new Date());
@@ -574,6 +581,7 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
             // The account's activity clock, which the retention policy's class ages count from. After, so a
             // refused sign-in stamps nothing; swallowed, because the session it records already exists.
             await recordActivity(deps.db, session.userId, new Date()).catch(() => undefined);
+            await holdForGuest(session.userId);
           },
         },
         update: {
@@ -586,6 +594,7 @@ export function makeAuth<const Plugins extends readonly BetterAuthPlugin[]>(deps
             const userId = (session as { userId?: unknown } | null)?.userId;
             if (typeof userId !== "string") return;
             await recordActivity(deps.db, userId, new Date()).catch(() => undefined);
+            await holdForGuest(userId);
           },
         },
         /**

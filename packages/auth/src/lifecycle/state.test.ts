@@ -85,6 +85,13 @@ describe("lifecycleRefusal", () => {
     expect(refusal?.payload.params).toEqual({ suspendedUntil: at(HOUR).toISOString() });
   });
 
+  test("a guest's suspension says it is a guest's, with or without an end", () => {
+    const open = lifecycleRefusal("u1", { state: "suspended", until: null }, "Review.", true);
+    expect(open?.payload.params).toEqual({ guest: true });
+    const timed = lifecycleRefusal("u1", { state: "suspended", until: at(HOUR) }, "Review.", true);
+    expect(timed?.payload.params).toEqual({ guest: true, suspendedUntil: at(HOUR).toISOString() });
+  });
+
   test("a suspension nobody gave a reason for still says what happened", () => {
     const refusal = lifecycleRefusal("u1", { state: "suspended", until: null }, null);
     expect(refusal?.payload.message).toBe("This account is suspended.");

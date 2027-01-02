@@ -52,7 +52,10 @@ export type UserLifecycleListener<Env = Record<string, unknown>> = (
 
 /** The five hooks, each optional. Passed to `auth()` beside the config; `Env` is the adopter's Worker env. */
 export interface UserLifecycleHooks<Env = Record<string, unknown>> {
-  /** An account was suspended. */
+  /**
+   * An account was suspended. Close its live connections here: a guest keeps its sessions through a suspension, so
+   * `onSessionRevoked` does not fire for one.
+   */
   readonly onUserSuspended?: UserLifecycleListener<Env>;
   /** A suspended account was reinstated. */
   readonly onUserReinstated?: UserLifecycleListener<Env>;

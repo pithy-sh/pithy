@@ -101,7 +101,11 @@ export const AdminSessionView = z
     userAgent: z.string().nullable().describe("The client user-agent at sign-in, or null."),
     createdAt: z.iso.datetime().describe("When the session began, ISO-8601."),
     updatedAt: z.iso.datetime().describe("When it was last refreshed, ISO-8601."),
-    expiresAt: z.iso.datetime().describe("When it lapses, ISO-8601."),
+    expiresAt: z.iso
+      .datetime()
+      .describe(
+        "When it lapses, ISO-8601. A suspended guest's lasts one session lifetime past the end of the suspension, and reads the last day of the year 9999 while the suspension has no end.",
+      ),
   })
   .describe("One session as a management client sees it — without the token, which is the credential itself.");
 export type AdminSessionView = z.output<typeof AdminSessionView>;
@@ -301,7 +305,7 @@ export type AdminDeviceRevokeResponse = z.output<typeof AdminDeviceRevokeRespons
 /**
  * `POST {base}/admin/users/:userId/suspend`.
  *
- * The suspension the account is now under, how many sessions ended with it, and whether the person was told.
+ * The suspension the account is now under, how many sessions ended with it — none of a guest's — and whether the person was told.
  * Not the reason: the caller wrote it, the trail keeps it, and echoing it back would put it in one more place
  * a dashboard logs.
  */
@@ -328,13 +332,16 @@ export const AdminUserSuspendResponse = z
         "Whether the account-suspended mail was enqueued. False for `notify: false`, when the config turns it off, or when no email capability is composed.",
       ),
   })
-  .describe("A suspended account: since when, until when, how many sessions it cost, and whether the person was told.");
+  .describe(
+    "A suspended account: since when, until when, how many sessions it cost, and whether the person was told. A guest loses none: its session is its only way back, so it is kept and refused.",
+  );
 export type AdminUserSuspendResponse = z.output<typeof AdminUserSuspendResponse>;
 
 /**
  * `POST {base}/admin/users/:userId/reinstate`.
  *
- * No session count: a reinstatement restores none. The person signs in again.
+ * No session count: a reinstatement restores none. The person signs in again. A guest was never signed out, and its
+ * sessions work again.
  */
 export const AdminUserReinstateResponse = z
   .object({
@@ -351,7 +358,9 @@ export const AdminUserReinstateResponse = z
         "Whether the account-reinstated mail was enqueued. Always false for `unchanged`, and on the same rule as a suspension's otherwise.",
       ),
   })
-  .describe("A reinstated account, and whether the person was told. Its revoked sessions stay revoked.");
+  .describe(
+    "A reinstated account, and whether the person was told. Its revoked sessions stay revoked; a guest kept its own, and they work again.",
+  );
 export type AdminUserReinstateResponse = z.output<typeof AdminUserReinstateResponse>;
 
 /** When the purge may erase a deleted account, ISO-8601. */

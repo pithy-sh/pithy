@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Pithy
 // SPDX-License-Identifier: MIT
 
+import { SQLiteBoolean } from "@pithy-sh/core/src/data/codecs";
 import type { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import type { AuthDatabase } from "../data/tables";
 import { accountStanding, LifecycleColumns, lifecycleRefusal } from "./state";
@@ -21,8 +22,8 @@ import { accountStanding, LifecycleColumns, lifecycleRefusal } from "./state";
  *   `/update-user` and the rest — refused in `handleBetterAuth` from the middleware's verdict, because
  *   Better Auth resolves its own session there and never asks this capability.
  *
- * The reason for a suspension is the one read only a refused request pays for: it lives in
- * `pithy_auth_user_lifecycle`, not on the user row, so an account in good standing never costs a lookup.
+ * The reason for a suspension, and whether the account is a guest, are the reads only a refused request pays for, so an
+ * account in good standing never costs a lookup.
  */
 
 /** The reason given for the suspension in force — the newest `suspended` row — or null when none was written. */
@@ -64,8 +65,20 @@ export async function lifecycleRefusalFor(
   const held = columns ?? (await readLifecycleColumns(db, userId)) ?? {};
   const standing = accountStanding(held, now);
   if (standing.state === "active") return null;
-  const reason = standing.state === "suspended" ? await suspensionReason(db, userId) : null;
-  return lifecycleRefusal(userId, standing, reason);
+  if (standing.state === "deleted") return lifecycleRefusal(userId, standing, null);
+  const [reason, guest] = await Promise.all([suspensionReason(db, userId), isGuestAccount(db, userId)]);
+  return lifecycleRefusal(userId, standing, reason, guest);
+}
+
+/** Whether an account is a guest, whatever its standing. */
+async function isGuestAccount(db: AuthDatabase, userId: string): Promise<boolean> {
+  const row = await db
+    .selectFrom("pithyAuthUsers")
+    .select("id")
+    .where("id", "=", userId)
+    .where("isGuest", "=", SQLiteBoolean.encode(true))
+    .executeTakeFirst();
+  return row !== undefined;
 }
 
 /** The holder of a refused credential: whose session it is. Known because the credential itself is genuine. */
@@ -115,7 +128,7 @@ export function suspendedHolder(context: object): RefusedHolder | undefined {
  * The header a sign-in carries to ask for a session that can do nothing but delete its account, and the one
  * value it takes.
  *
- * A suspension revokes every session the account holds and refuses every new one, so without this a suspended
+ * A suspension revokes every session an account with an email holds and refuses every new one, so without this a suspended
  * person would hold no credential and could get none — and the one route a suspension leaves open, deleting the
  * account, would be one nobody could reach. With it, the sign-in completes: the person still proves who they are,
  * by the code, the link or the provider, exactly as for any sign-in. **The session that results is still a

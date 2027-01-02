@@ -30,6 +30,7 @@ import type { AuthWiring } from "../capability";
 import { resolveDb } from "../data/binding";
 import { authDatabase, handleDatabase } from "../data/tables";
 import { deleteDevice, deviceSessionTokens } from "../device/registry";
+import { guestStanding } from "../guest/account";
 import { handleSettings } from "../handle/config";
 import { handlesOf } from "../handle/store";
 import { listVerificationOutcomes, resolveVerificationWindow, verificationCounts } from "../ledger/read";
@@ -692,7 +693,8 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
     app.post(
       `${base}/admin/users/:userId/suspend`,
       describeRoute({
-        summary: "Suspend one user, with a reason: their sessions end and every sign-in is refused.",
+        summary:
+          "Suspend one user, with a reason: their sessions end and every sign-in is refused. A guest keeps its sessions, refused until the suspension ends.",
         verification: "control-plane",
         scopes: [AUTH_USERS_SUSPEND_SCOPE],
         responses: { 200: AdminUserSuspendResponse },
@@ -728,7 +730,13 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
         // sign-in could mint one the revocation never saw. Every call revokes, a restatement included, so a
         // credential that slipped past an earlier one does not outlive this one. Through Better Auth's adapter,
         // so `onSessionRevoked` hears each. A refresh token is a session token here, so this ends both.
-        const revoked = await revokeTokens(c, wiring, await userSessionTokens(db(c, wiring), userId));
+        //
+        // A guest's are left: with no email and no provider, its session is its only way back, and the transition
+        // has held them open. Read after the columns too, and from the row: a guest that gained an email before them
+        // is an account that can sign in again, and after them no guest can gain one.
+        const database = db(c, wiring);
+        const keeps = (await guestStanding(database, userId)) !== null;
+        const revoked = keeps ? 0 : await revokeTokens(c, wiring, await userSessionTokens(database, userId));
         await emitControlPlaneAction(c.var.emit, {
           action: AuthAuditActions.adminUserSessionsRevoked,
           subject: caller.subject,
@@ -746,7 +754,8 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
     app.post(
       `${base}/admin/users/:userId/reinstate`,
       describeRoute({
-        summary: "Lift one user's suspension, with a reason. They sign in again; no session is restored.",
+        summary:
+          "Lift one user's suspension, with a reason. They sign in again; no session is restored. A guest's own sessions work again.",
         verification: "control-plane",
         scopes: [AUTH_USERS_SUSPEND_SCOPE],
         responses: { 200: AdminUserReinstateResponse },

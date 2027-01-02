@@ -146,6 +146,8 @@ export interface AuthFailure {
   message: string;
   /** What to do next, when the server offered one. */
   action: string | null;
+  /** The values the server sent with the code, such as when a suspension ends. Absent when it sent none. */
+  params?: Readonly<Record<string, string | number | boolean>>;
 }
 
 /** Either the value, or a failure to render. Never a throw. */
@@ -240,11 +242,21 @@ export function withoutCookies(init: AuthRequestInit | undefined): AuthRequestIn
   return { ...init, credentials: "omit" };
 }
 
+/** The scalar values under an envelope's `params`, or nothing when it carries none. */
+function readParams(value: unknown): Pick<AuthFailure, "params"> {
+  if (!isRecord(value)) return {};
+  const params: Record<string, string | number | boolean> = {};
+  for (const [name, each] of Object.entries(value)) {
+    if (typeof each === "string" || typeof each === "number" || typeof each === "boolean") params[name] = each;
+  }
+  return Object.keys(params).length > 0 ? { params } : {};
+}
+
 /**
  * A failure read off either shape this Worker answers with, or the generic one when the body is neither.
  *
  * **Two shapes, because two packages own routes here and only one of them is ours.** Everything this
- * capability writes answers `{ error: { code, message, action } }` through `pithyErrorHandler`. Every
+ * capability writes answers `{ error: { code, message, params } }` through `pithyErrorHandler`. Every
  * route Better Auth owns — the one-time code, the magic link, sign-out, `get-session`, the social
  * handoff, `update-user` — answers its own flat `{ message, code }`, because better-call renders an
  * endpoint's `APIError` into a Response inside `instance.handler` and nothing on our side of that ever
@@ -265,9 +277,9 @@ function readFailure(body: unknown): AuthFailure {
 
   // The kit's envelope, which every route this capability writes answers with.
   if (isRecord(body.error)) {
-    const { code, message, action } = body.error;
+    const { code, message, action, params } = body.error;
     if (typeof code !== "string" || typeof message !== "string") return AUTH_UNREADABLE;
-    return { code, message, action: typeof action === "string" ? action : null };
+    return { code, message, action: typeof action === "string" ? action : null, ...readParams(params) };
   }
 
   // Better Auth's own, which every route it owns answers with.

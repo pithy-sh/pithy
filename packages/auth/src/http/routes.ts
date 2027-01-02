@@ -721,10 +721,11 @@ async function rotateToken(c: Ctx, wiring: AuthWiring): Promise<Response> {
     });
   }
 
-  // Bound the ledger: a token consumed longer ago than a full session lifetime can no longer match any
-  // live session. Best-effort — a cleanup failure must never fail the rotation it rode in on.
+  // Bound the ledger to one session lifetime, past which an entry is kept only for a family a suspension held
+  // open. Best-effort — a cleanup failure must never fail the rotation it rode in on.
   try {
-    await pruneConsumedTokens(database, new Date(Date.now() - wiring.config.sessionExpiresIn * 1000));
+    const now = new Date();
+    await pruneConsumedTokens(database, new Date(now.getTime() - wiring.config.sessionExpiresIn * 1000), now);
   } catch {
     // Retention pruning is non-critical maintenance.
   }

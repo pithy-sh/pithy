@@ -1,10 +1,11 @@
 import type { AuthSession, AuthUser } from "@pithy-sh/auth/src/client/api";
 import { signOut as endSession, getSession as readSession } from "@pithy-sh/auth/src/client/api";
-import { accountRefusal } from "@pithy-sh/auth/src/client/lifecycle";
+import { accountRefusal, type HeldAccount, heldAccount } from "@pithy-sh/auth/src/client/lifecycle";
 import type { KitErrorCode } from "@pithy-sh/core/src/error/payload";
 import { useAction } from "@pithy-sh/ui-core/src/action";
 import { useRead } from "@pithy-sh/ui-core/src/read";
 import { type ScreenRole, screenPath } from "@pithy-sh/ui-core/src/routes";
+import { useRef, useState } from "react";
 import { authConfig } from "./pithy-config";
 import { routeTable } from "./router";
 
@@ -97,6 +98,47 @@ export function useSignOut(): SignOut {
     window.location.assign(screenPath(await routeTable(), "sign-in"));
   });
   return { run: action.run, pending: action.pending, failure: action.failure };
+}
+
+/** What {@link useHeldAccount} gives the suspended screen. */
+export interface HeldAccountRead {
+  /** The account as last answered, or `null` until the worker has said. Nothing may be assumed of it before then. */
+  readonly account: HeldAccount | null;
+  /** Whether the worker is being asked. */
+  readonly loading: boolean;
+  /** Why the worker could not say, or `null`. */
+  readonly failure: Error | null;
+  /**
+   * Whether the last {@link HeldAccountRead.check} left this screen nothing to say: the account may act, or it was a
+   * guest's and this device no longer holds it. Leave for home.
+   */
+  readonly back: boolean;
+  /** Ask again. */
+  readonly check: () => void;
+}
+
+/** The account this browser is signed in to, for a screen that must not sign a guest out. */
+export function useHeldAccount(): HeldAccountRead {
+  const [checking, setChecking] = useState(false);
+  // An answer that names nobody does not say who was here, so an earlier one that named a guest is remembered.
+  const wasGuest = useRef(false);
+  const read = useRead("held-account", async () => {
+    const held = await heldAccount(client);
+    if (!held.ok) throw new Error(held.failure.code);
+    const { guest, live, suspension } = held.value;
+    wasGuest.current ||= guest;
+    return { account: held.value, leave: live || (wasGuest.current && !guest && suspension === null) };
+  });
+  return {
+    account: read.value?.account ?? null,
+    loading: read.loading,
+    failure: read.failure,
+    back: checking && !read.loading && read.failure === null && read.value?.leave === true,
+    check: () => {
+      setChecking(true);
+      read.refresh();
+    },
+  };
 }
 
 /** The session as component state, plus a `refresh` for after a sign-in completes. */

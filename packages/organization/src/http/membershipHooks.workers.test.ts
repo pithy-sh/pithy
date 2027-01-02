@@ -193,6 +193,7 @@ function verifierFor(granted: readonly ControlPlaneScope[]): ControlPlaneVerifie
 const USERS: UserLifecycleWiring = {
   config: {
     retention: { purgeAfterDays: 30 },
+    sessionExpiresIn: 604_800,
     lifecycleEmails: {
       accountSuspended: true,
       accountReinstated: true,

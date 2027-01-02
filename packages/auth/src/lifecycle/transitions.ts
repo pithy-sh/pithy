@@ -18,6 +18,7 @@ import type { AuthConfig } from "../capability";
 import type { AuthDatabase } from "../data/tables";
 import type { UserLifecycleAction, UserLifecycleActorType } from "../data/userLifecycle";
 import type { HookRuntime } from "../hooks/runtime";
+import { holdSessions, releaseSessions } from "./heldSessions";
 import type { UserLifecycleHookEvent, UserLifecycleHooks, UserLifecycleListener } from "./hooks";
 import { MAX_REASON } from "./reason";
 import { accountStanding, LifecycleColumns } from "./state";
@@ -45,7 +46,9 @@ import { accountStanding, LifecycleColumns } from "./state";
  *
  * **What these do not do is end sessions.** Enforcement does not need them to — a suspended account's session
  * is refused at every door the moment the column is written (`./enforce.ts`) — and revoking them is a route's
- * decision, made through Better Auth so `onSessionRevoked` hears about it.
+ * decision, made through Better Auth so `onSessionRevoked` hears about it. A guest's sessions are the one thing they
+ * move: suspending holds them open and reinstating gives them an ordinary lifetime, in the same batch as the columns
+ * (`./heldSessions.ts`).
  */
 
 /** Who made a transition. */
@@ -64,8 +67,8 @@ export interface LifecycleDeps {
   readonly d1: D1Database;
   /** The audit seam. A no-op when the audit capability is absent. */
   readonly emit: AuditEmit;
-  /** The resolved config: the purge window, and which mails are sent. */
-  readonly config: Pick<AuthConfig, "retention" | "lifecycleEmails">;
+  /** The resolved config: the purge window, which mails are sent, and how long a session lasts. */
+  readonly config: Pick<AuthConfig, "retention" | "lifecycleEmails" | "sessionExpiresIn">;
   /** The adopter's hooks. */
   readonly hooks: UserLifecycleHooks;
   /** The Worker the hooks run in: this run's env, and `waitUntil` inside a request. */
@@ -213,8 +216,15 @@ function prepared(d1: D1Database, compiled: CompiledQuery): D1PreparedStatement 
  * The insert is guarded by `changes()`, which SQLite answers for the statement just before it — the update —
  * so a conditional update that matched nothing writes no row. Not swallowed: until both are written, nothing
  * after them runs.
+ *
+ * `sessions` joins the same transaction, last. It runs whether or not the account moved, so it carries its own guard.
  */
-async function move(deps: LifecycleDeps, update: { compile(): CompiledQuery }, row: HistoryRow): Promise<boolean> {
+async function move(
+  deps: LifecycleDeps,
+  update: { compile(): CompiledQuery },
+  row: HistoryRow,
+  sessions?: { compile(): CompiledQuery },
+): Promise<boolean> {
   const v = encoded(row);
   const insert = deps.db
     .insertInto("pithyAuthUserLifecycle")
@@ -249,7 +259,11 @@ async function move(deps: LifecycleDeps, update: { compile(): CompiledQuery }, r
         .where(sql<number>`changes()`, ">", 0),
     )
     .compile();
-  const [updated] = await deps.d1.batch([prepared(deps.d1, update.compile()), prepared(deps.d1, insert)]);
+  const [updated] = await deps.d1.batch([
+    prepared(deps.d1, update.compile()),
+    prepared(deps.d1, insert),
+    ...(sessions ? [prepared(deps.d1, sessions.compile())] : []),
+  ]);
   return (updated?.meta.changes ?? 0) > 0;
 }
 
@@ -384,6 +398,9 @@ function windowClosed(userId: string, closes: Date): ConflictError {
  * under it any other way, by a reinstatement or a deletion that landed first, is a conflict: what the caller
  * asked for no longer describes the account.
  *
+ * A guest's live sessions are held open until one session lifetime past the end, on a fresh suspension and on a
+ * restatement alike; see `./heldSessions.ts`.
+ *
  * `notify: false` sends no mail, whatever the config says; the config can only turn mail off, never on.
  */
 export async function suspendUser(
@@ -437,9 +454,17 @@ export async function suspendUser(
     at,
     suspendedUntil: until,
   };
+  /** A guest's sessions, held through the suspension that began at `suspendedAt` and ends as this call says. */
+  const held = (suspendedAt: Date) =>
+    holdSessions(
+      deps.db,
+      { userId: input.userId, suspendedAt, suspendedUntil: until },
+      deps.config.sessionExpiresIn,
+      at,
+    );
   let updated = standing.state === "suspended";
   let startedAt = updated && subject.columns.suspendedAt ? subject.columns.suspendedAt : at;
-  if (!(await move(deps, updated ? restatement(startedAt) : fresh, row))) {
+  if (!(await move(deps, updated ? restatement(startedAt) : fresh, row, held(startedAt)))) {
     // A fresh suspension that lost to another suspension landing first finds the account suspended, which
     // is the case a restatement answers: retry once as one. Anything else — a deletion, or a restatement
     // that lost to a reinstatement — means what the caller asked for no longer describes the account.
@@ -448,7 +473,7 @@ export async function suspendUser(
     if (!now?.columns.suspendedAt || moved?.state !== "suspended") throw raced(input.userId);
     updated = true;
     startedAt = now.columns.suspendedAt;
-    if (!(await move(deps, restatement(startedAt), row))) throw raced(input.userId);
+    if (!(await move(deps, restatement(startedAt), row, held(startedAt)))) throw raced(input.userId);
   }
 
   await audit(deps, AuthAuditActions.adminUserSuspended, input.userId, input.actor, {
@@ -488,6 +513,8 @@ export async function suspendUser(
  * for `suspendUser`: deletion outranks the suspension it keeps, so lifting that suspension would mail "you can
  * sign in again" to somebody every sign-in still refuses. Restore it first.
  *
+ * A guest's held sessions get one session lifetime from now, so the device comes back to the same account.
+ *
  * `notify: false` sends no mail, on the same rule as `suspendUser`.
  */
 export async function reinstateUser(
@@ -513,7 +540,8 @@ export async function reinstateUser(
     .where("suspendedAt", "is not", null)
     .where((eb) => eb.or([eb("suspendedUntil", "is", null), eb("suspendedUntil", ">", SQLiteDate.encode(at))]));
   const row: HistoryRow = { userId: input.userId, action: "reinstated", actor: input.actor, reason, at };
-  if (!(await move(deps, update, row))) return { changed: false, mailed: false };
+  const released = releaseSessions(deps.db, input.userId, deps.config.sessionExpiresIn, at);
+  if (!(await move(deps, update, row, released))) return { changed: false, mailed: false };
 
   await audit(deps, AuthAuditActions.adminUserReinstated, input.userId, input.actor, { reason });
   const mailed = await mail(
