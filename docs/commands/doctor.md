@@ -170,7 +170,7 @@ A decline that cannot be honored does fail it, and `pithy upgrade` refuses befor
 
 In `--json`, the resolved declines ride under `project.health.workers[].bindings.declinedBindings`, in the shape `pithy upgrade --json` documents.
 
-The `bindings` line reports one more thing, and it is the neighboring case: a binding this Worker **has**, whose generated value the kit has since changed its mind about. A rate limiter's `namespace_id` is the one that exists today. It is derived from the binding name so two limiters can never share a budget — and it is written once, at `pithy add`, and never revisited, so a project scaffolded before that derivation landed keeps the id the old positional counter gave it. Nothing rewrites it. Both numbers go on the line, because the whole finding is the comparison:
+The `bindings` line reports one more thing, and it is the neighboring case: a binding this Worker **has**, whose generated value the kit has since changed its mind about. A rate limiter's `namespace_id` is the one that exists today. It is derived from the project's name, the environment, the Worker's `apps/` directory and the binding, because Cloudflare counts every limiter in an account that holds one id together. It is written once and kept, so a project that already has limiters keeps the ids it has, and an older id may be one that other apps in the same Cloudflare account hold too. The limiters `pithy worker sync` writes for your routes are compared the same way. With no project name there is no id to compare with, so nothing is reported here and no pin is called stale. Both numbers go on the line, with the environment each new one is for, because the whole finding is the comparison:
 
 ```
 Project health:
@@ -178,8 +178,9 @@ Project health:
     prereqs      every composed capability has its peers ✓
     config       parses against every capability schema ✓
     bindings     all required bindings present ✓
-                 AUTH_RATE_LIMITER (ratelimit) namespace_id is 1001, and the kit writes 3093 today
-                 env: dev, staging, prod. Yours may be deliberate, so nothing rewrites it.
+                 AUTH_RATE_LIMITER (ratelimit) namespace_id is 3093, and the kit writes 48210377 (dev), 612094518 (staging), 90355126 (prod) today
+                 Limiters on one id count together, in every Worker in the Cloudflare account.
+                 Yours may be deliberate, so nothing rewrites it.
                  Change it, or name it in pinnedBindings to settle the line.
     migrations   dev: none pending, none undeclared ✓
                  staging: none pending, none undeclared ✓
@@ -187,7 +188,7 @@ Project health:
     entitlements no gated route without a provider ✓
 ```
 
-**It does not fail the exit, and no command fixes it.** A `namespace_id` is a live budget's identity: two bindings on one id share one counter, so changing it re-partitions traffic that is already flowing. And a value an adopter tuned looks exactly like one that merely predates a change, which is the problem `declinedBindings` solved for absence. So doctor states both numbers and the decision stays yours — edit the stanza, or name the binding in `pinnedBindings` in that Worker's `pithy.config.ts` with the reason you are keeping it (see `docs/CLI.md` §Pinning a generated value). A pinned value still prints, with your sentence in place of the instruction; a pin whose value already matches, or which names nothing this Worker composes, is reported as stale and stays green.
+**It does not fail the exit, and no command fixes it.** A `namespace_id` is a live budget's identity: two bindings on one id share one counter, in any Worker in the account, so changing it re-partitions traffic that is already flowing. And a value an adopter tuned looks exactly like one that merely predates a change, which is the problem `declinedBindings` solved for absence. So doctor states both numbers and the decision stays yours — edit the stanza, or name the binding in `pinnedBindings` in that Worker's `pithy.config.ts` with the reason you are keeping it (see `docs/CLI.md` §Pinning a generated value). A pinned value still prints, with your sentence in place of the instruction; a pin whose value already matches, or which names nothing this Worker composes, is reported as stale and stays green.
 
 In `--json`, the comparison rides under `project.health.workers[].bindings.generatedValues`, in the shape `pithy upgrade --json` documents.
 
@@ -686,7 +687,7 @@ A **`Service bindings:`** block appears when an app's `pithy.config.ts` declares
 
 A **`Kit host bindings:`** block appears when a Worker's Workflow or service binding into a capability host reaches the host that reads another database. A Worker that lists a binding in `ownBindings` that the host binds, such as `DB` for email and audit, gets a host of its own, `<project>-<env>-<worker>---<capability>`, that reads its database. A stanza that still binds the shared host is what a project deployed before that looks like: the Worker's email jobs never send and its audit chain is never checkpointed. Each line names the binding, the host it reaches and the host it belongs on, and each environment gets one remedy: `pithy provision --env <env>` points the binding at the right host, then `pithy deploy --env <env>` ships it. It **fails the exit**. A binding into a script that is no kit host of the capability is left alone. A Worker whose `ownBindings` split storage's or audit's paired bindings is not checked, because `pithy provision` refuses it and names the binding to add.
 
-A **`Rate limiters:`** block appears when a Worker's tracked `wrangler.jsonc` declares a rate-limit `namespace_id` from 1000000000 through 1999999999, at the top level or in any stanza (#643). Every feature of every project in the account binds its limiters in that range, so a declared id there shares counters with a branch. One line per id and where it is declared, then the remedy: a `namespace_id` below 1000000000. The id is read as the integer it spells, so `"01031275746"` is named as `1031275746`. It **fails the exit**: `pithy provision` and `pithy deploy` refuse the same stanza, whether or not the project has features. The kit writes limiters from 1000 through 9999, so no scaffolded project meets it.
+A **`Rate limiters:`** block appears when a Worker's tracked `wrangler.jsonc` declares a rate-limit `namespace_id` from 1000000000 through 1999999999, at the top level or in any stanza (#643). Every feature of every project in the account binds its limiters in that range, so a declared id there shares counters with a branch. One line per id and where it is declared, then the remedy: a `namespace_id` below 1000000000. The id is read as the integer it spells, so `"01031275746"` is named as `1031275746`. It **fails the exit**: `pithy provision` and `pithy deploy` refuse the same stanza, whether or not the project has features. The kit writes limiters from 10000 through 999999999, so no scaffolded project meets it.
 
 A **`Scheduled lakehouse runs:`** block appears when a Worker composes a lakehouse with `schedules: true` and its `wrangler.jsonc` does not alias `hysnappy`. A scheduled run writes its derived table through icebird, which compiles WebAssembly when it loads, and workerd refuses that, so the run fails in a Workflow nobody watches. One line per Worker, naming `pithy worker sync --worker <dir>`, which writes the alias. It **fails the exit**, and its `failures` entry carries that command as its `fix`.
 

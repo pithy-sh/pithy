@@ -13,12 +13,12 @@ import {
   generatedFieldDrift,
   liveDurableObjectClasses,
   placeBinding,
-  rateLimitNamespaceId,
   stanzaHasBinding,
   WRANGLER_KEYS,
   type WranglerStanza,
 } from "./bindingEntries";
 import { formatJsonc } from "./jsonc";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 
 /**
  * The generated half of a binding entry: the value the writer derives, and the comparison that notices
@@ -30,28 +30,9 @@ import { formatJsonc } from "./jsonc";
  */
 
 const LIMITER = BindingSpec.parse({ type: "ratelimit", name: "AUTH_RATE_LIMITER" });
-const SCOPE = { project: "acme", env: "dev", capability: "auth" };
-
-describe("rateLimitNamespaceId", () => {
-  test("derives the id from the binding name, and nothing else", () => {
-    // Reimplemented rather than pasted, on the issue's own method: an expectation copied from the output
-    // is a pin on whatever the function does, which is not the same as a pin on what it is meant to do.
-    const fnv1a = (binding: string): string => {
-      let hash = 0x811c9dc5;
-      for (const character of binding) {
-        hash ^= character.charCodeAt(0);
-        hash = Math.imul(hash, 0x01000193) >>> 0;
-      }
-      return String(1000 + (hash % 9000));
-    };
-    expect(rateLimitNamespaceId("AUTH_RATE_LIMITER")).toBe(fnv1a("AUTH_RATE_LIMITER"));
-    expect(rateLimitNamespaceId("AUTH_RATE_LIMITER")).toBe("3093");
-  });
-
-  test("two bindings do not share a budget", () => {
-    expect(rateLimitNamespaceId("AUTH_RATE_LIMITER")).not.toBe(rateLimitNamespaceId("SUPPORT_RATE_LIMITER"));
-  });
-});
+const SCOPE = { project: "acme", worker: "api", env: "dev", capability: "auth" };
+/** The id derived for `AUTH_RATE_LIMITER` in that scope. */
+const DERIVED = rateLimitNamespaceId({ project: "acme", worker: "api", env: "dev", binding: "AUTH_RATE_LIMITER" });
 
 describe("a binding's declared naming", () => {
   /** The suppression database as `@pithy-sh/email` needs it: one per project, not one per environment. */
@@ -119,7 +100,7 @@ describe("a name already decided in the scope", () => {
       ["JOBS", "acme-f12-fix-jobs"],
     ]);
     const stanza: WranglerStanza = {};
-    const scope = { env: "feature", capability: "app", named };
+    const scope = { worker: "api", env: "feature", capability: "app", named };
     expect(appendBinding(stanza, BindingSpec.parse({ type: "d1", name: "DB" }), scope)).toEqual({
       outcome: "written",
     });
@@ -132,7 +113,11 @@ describe("a name already decided in the scope", () => {
 
   test("a queue nobody named and no project can name is skipped, saying so", () => {
     expect(
-      appendBinding({}, BindingSpec.parse({ type: "queue", name: "JOBS" }), { env: "dev", capability: "app" }),
+      appendBinding({}, BindingSpec.parse({ type: "queue", name: "JOBS" }), {
+        worker: "api",
+        env: "dev",
+        capability: "app",
+      }),
     ).toEqual({
       outcome: "skipped",
       reason: "no project name is resolved",
@@ -151,45 +136,56 @@ describe("generatedFieldDrift", () => {
     // report that fired on everything would be indistinguishable from one that fires on the right thing.
     const stanza: WranglerStanza = {};
     appendBinding(stanza, LIMITER, SCOPE);
-    expect(generatedFieldDrift(stanza, LIMITER)).toEqual([]);
+    expect(generatedFieldDrift(stanza, LIMITER, SCOPE)).toEqual([]);
   });
 
   test("names both numbers for an id the positional counter produced", () => {
-    expect(generatedFieldDrift(stanzaAt("1001"), LIMITER)).toEqual([
-      { field: "namespace_id", expected: "3093", actual: "1001" },
+    expect(generatedFieldDrift(stanzaAt("1001"), LIMITER, SCOPE)).toEqual([
+      { field: "namespace_id", expected: DERIVED, actual: "1001" },
     ]);
   });
 
   test("a tuned limit is the feature working, so it is not reported", () => {
     // `RATE_LIMIT_REQUESTS` is 100 and this stanza says 20. The writer's own comment hands that number to
     // the adopter — reporting it would be calling a tuned limiter drift.
-    expect(generatedFieldDrift(stanzaAt("3093"), LIMITER)).toEqual([]);
+    expect(generatedFieldDrift(stanzaAt(DERIVED), LIMITER, SCOPE)).toEqual([]);
   });
 
   test("an unquoted id in a hand-edited stanza is the same value, not a difference", () => {
     const stanza = {
-      ratelimits: [{ name: "AUTH_RATE_LIMITER", namespace_id: 3093, simple: { limit: 100, period: 60 } }],
+      ratelimits: [{ name: "AUTH_RATE_LIMITER", namespace_id: Number(DERIVED), simple: { limit: 100, period: 60 } }],
     } as unknown as WranglerStanza;
-    expect(generatedFieldDrift(stanza, LIMITER)).toEqual([]);
+    expect(generatedFieldDrift(stanza, LIMITER, SCOPE)).toEqual([]);
   });
 
   test("a binding the stanza does not carry is a missing binding, which something else reports", () => {
-    expect(generatedFieldDrift({}, LIMITER)).toEqual([]);
-    expect(generatedFieldDrift({ ratelimits: [] }, LIMITER)).toEqual([]);
+    expect(generatedFieldDrift({}, LIMITER, SCOPE)).toEqual([]);
+    expect(generatedFieldDrift({ ratelimits: [] }, LIMITER, SCOPE)).toEqual([]);
+  });
+
+  test("a project with no name has no id to compare against", () => {
+    const { project: _, ...nameless } = SCOPE;
+    expect(generatedFieldDrift(stanzaAt("1001"), LIMITER, nameless)).toEqual([]);
+    expect(appendBinding({}, LIMITER, nameless)).toEqual({
+      outcome: "skipped",
+      reason: "no project name is resolved",
+    });
   });
 
   test("an entry with no id at all is wrangler's refusal to make, not a wrong number", () => {
     const stanza = {
       ratelimits: [{ name: "AUTH_RATE_LIMITER", simple: { limit: 100, period: 60 } }],
     } as unknown as WranglerStanza;
-    expect(generatedFieldDrift(stanza, LIMITER)).toEqual([]);
+    expect(generatedFieldDrift(stanza, LIMITER, SCOPE)).toEqual([]);
   });
 
   test("kinds whose value the kit hands over, or reports elsewhere, are left alone", () => {
     // A D1 `database_name` is a proposal an adopter is meant to be able to change, and a `workflows`
     // entry already has its own comparison in `project/workflows.ts`. Both would be noise here.
     const d1 = BindingSpec.parse({ type: "d1", name: "DB" });
-    expect(generatedFieldDrift({ d1_databases: [{ binding: "DB", database_name: "our-own-db" }] }, d1)).toEqual([]);
+    expect(generatedFieldDrift({ d1_databases: [{ binding: "DB", database_name: "our-own-db" }] }, d1, SCOPE)).toEqual(
+      [],
+    );
     const workflow = BindingSpec.parse({
       type: "workflow",
       name: "EMAIL_SENDER",
@@ -200,13 +196,14 @@ describe("generatedFieldDrift", () => {
       generatedFieldDrift(
         { workflows: [{ binding: "EMAIL_SENDER", name: "renamed", class_name: "EmailSender", script_name: "old" }] },
         workflow,
+        SCOPE,
       ),
     ).toEqual([]);
   });
 });
 
 describe("the kinds an app declares and the kit writes but never provisions", () => {
-  const app = { project: "acme", env: "dev", capability: "app" };
+  const app = { project: "acme", worker: "api", env: "dev", capability: "app" };
   const write = (input: Record<string, unknown>, scope: typeof app = app): WranglerStanza => {
     const stanza: WranglerStanza = {};
     expect(appendBinding(stanza, BindingSpec.parse(input), scope)).toEqual({ outcome: "written" });
@@ -331,7 +328,11 @@ describe("the kinds an app declares and the kit writes but never provisions", ()
   test("skips a queue it cannot name, and says why, rather than writing an entry that names nothing", () => {
     const stanza: WranglerStanza = {};
     expect(
-      appendBinding(stanza, BindingSpec.parse({ type: "queue", name: "JOBS" }), { env: "dev", capability: "app" }),
+      appendBinding(stanza, BindingSpec.parse({ type: "queue", name: "JOBS" }), {
+        worker: "api",
+        env: "dev",
+        capability: "app",
+      }),
     ).toEqual({
       outcome: "skipped",
       reason: "no project name is resolved",
@@ -357,6 +358,7 @@ describe("the kinds an app declares and the kit writes but never provisions", ()
     const nameless: WranglerStanza = {};
     expect(
       appendBinding(nameless, BindingSpec.parse({ type: "artifacts", name: "ARTIFACTS" }), {
+        worker: "api",
         env: "dev",
         capability: "app",
       }),
@@ -499,7 +501,7 @@ describe("a workflow binding into a capability host", () => {
     className: "EmailSendWorkflow",
     job: "send",
   });
-  const STAGING = { project: "acme", env: "staging", capability: "email" };
+  const STAGING = { project: "acme", worker: "two", env: "staging", capability: "email" };
 
   test("targets the shared host for a Worker that owns nothing the host binds", () => {
     const stanza: WranglerStanza = {};
@@ -538,7 +540,7 @@ describe("a workflow binding into a capability host", () => {
       className: "AuditCheckpointWorkflow",
       job: "checkpoint",
     });
-    const AUDIT = { project: "acme", env: "staging", capability: "audit" };
+    const AUDIT = { project: "acme", worker: "two", env: "staging", capability: "audit" };
     const composed = (auditDatabase: string) =>
       ({ name: "audit", requiredBindings: [], auditDatabase }) as unknown as Capability;
 

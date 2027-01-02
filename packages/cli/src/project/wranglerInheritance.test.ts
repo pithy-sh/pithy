@@ -8,6 +8,7 @@ import { BindingType, seedPolicy } from "@pithy-sh/core/src/capability/bindings"
 import type { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { describe, expect, test } from "vitest";
 import { WRANGLER_KEYS } from "./bindingEntries";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import {
   CARRIED_INTO_FEATURE,
   CARRIED_WHOLE,
@@ -324,11 +325,42 @@ describe("stanzaFor", () => {
     });
   });
 
+  describe("a declared environment's copied rate limiters", () => {
+    const derived = (env: string, worker = "api") =>
+      rateLimitNamespaceId({ project: "acme", worker, env, binding: "AUTH_RATE_LIMITER" });
+    const limiter = (namespace_id: string) => ({
+      name: "AUTH_RATE_LIMITER",
+      namespace_id,
+      simple: { limit: 20, period: 60 },
+    });
+    const vars = { PROJECT: "acme", WORKER: "api" };
+
+    test("get ids of their own, and keep their policy", () => {
+      const config = { vars, ratelimits: [limiter(derived("dev"))] };
+      expect(stanzaFor(config, "staging").ratelimits).toEqual([limiter(derived("staging"))]);
+      expect(stanzaFor(config, "prod").ratelimits).toEqual([limiter(derived("prod"))]);
+      expect(config.ratelimits).toEqual([limiter(derived("dev"))]);
+    });
+
+    test("keep an id the adopter chose, and one derived under another Worker's name", () => {
+      for (const id of ["42", derived("dev", "admin")]) {
+        expect(stanzaFor({ vars, ratelimits: [limiter(id)] }, "staging").ratelimits).toEqual([limiter(id)]);
+      }
+    });
+
+    test("keep the copied id when the Worker stamps no project or no name", () => {
+      for (const partial of [{ WORKER: "api" }, { PROJECT: "acme" }, {}]) {
+        const config = { vars: partial, ratelimits: [limiter(derived("dev"))] };
+        expect(stanzaFor(config, "staging").ratelimits).toEqual([limiter(derived("dev"))]);
+      }
+    });
+  });
+
   /**
-   * **A rate limiter is the same in every environment, so a new stanza carries it.** Its `namespace_id`
-   * is derived from the binding name alone and its policy is the adopter's, so nothing in it is an environment's
-   * own resource. Emptied, a feature's generated stanza would bind no `AUTH_RATE_LIMITER` and auth would refuse
-   * every request. Workflows are not carried: their entries name `dev`'s Workflows.
+   * **A rate limiter's policy is the same in every environment, so a new stanza carries it.** A feature's keeps
+   * the top level's `namespace_id`, which provisioning offsets. Emptied, a feature's generated stanza would bind no
+   * `AUTH_RATE_LIMITER` and auth would refuse every request. Workflows are not carried: their entries name `dev`'s
+   * Workflows.
    */
   test("carries rate limiters whole, and still empties the Workflows, which name dev's", () => {
     const limiter = { name: "AUTH_RATE_LIMITER", namespace_id: "3093", simple: { limit: 100, period: 60 } };

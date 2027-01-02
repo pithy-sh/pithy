@@ -1055,7 +1055,9 @@ describe("a binding the Worker's own app declares", () => {
     // The top level as `pithy upgrade` writes it — the same writer, so this is not a hand-written guess at it.
     const top: WranglerStanza & { name: string } = { name: "replay-board" };
     for (const spec of board.requiredBindings) {
-      expect(appendBinding(top, spec, { project: "replay", env: "dev", capability: "board" }).outcome).toBe("written");
+      expect(
+        appendBinding(top, spec, { project: "replay", worker: "board", env: "dev", capability: "board" }).outcome,
+      ).toBe("written");
     }
     await writeFile(join(workerDir, "wrangler.jsonc"), stringify(top, null, 2));
 

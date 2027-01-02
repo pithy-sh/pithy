@@ -14,6 +14,7 @@ import {
 } from "@pithy-sh/core/src/capability/manifest";
 import { commandName, workerDirOf } from "@pithy-sh/core/src/cli/command";
 import { type PithyError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import { isRouteRateLimitBinding } from "@pithy-sh/core/src/http/routeRateLimit";
 import { z } from "zod";
 import type { CloudflareAccountSelection } from "../cloudflare/config";
 import { type DatabaseRun, migrateProject, ProjectLedger, readProjectLedger } from "../migrations/run";
@@ -27,7 +28,14 @@ import {
   type WranglerStanza,
 } from "../project/bindingEntries";
 import { composeFor } from "../project/composeFor";
-import { allCapabilities, readDeclinedBindings, readPinnedBindings, type WorkerConfig } from "../project/config";
+import {
+  allCapabilities,
+  loadProject,
+  readDeclinedBindings,
+  readPinnedBindings,
+  requireProjectName,
+  type WorkerConfig,
+} from "../project/config";
 import { readOptionalFile } from "../project/readOptionalFile";
 import { applyVersionMetadata, hasVersionMetadata } from "../project/versionMetadata";
 import { workerIdentity } from "../project/workerIdentity";
@@ -104,7 +112,9 @@ export const BindingDecline = z
     z
       .object({
         state: z.literal("honored").describe("The decline is being applied — this binding is left out."),
-        name: z.string().describe("The binding name, as the adopter wrote it and as the capability declares it."),
+        name: z
+          .string()
+          .describe("The binding name, as the adopter wrote it and as the capability or the route declares it."),
         type: BindingType.describe("The kind of Cloudflare resource the declined binding refers to."),
         capability: z.string().describe("The composed capability that declares this binding as optional."),
         reason: z.string().describe("The adopter's own reason, printed back verbatim by `pithy doctor`."),
@@ -190,7 +200,7 @@ export type BindingDeclines = z.infer<typeof BindingDeclines>;
  */
 export const GeneratedValueDrift = z
   .object({
-    name: z.string().describe("The binding whose entry holds the value, as the capability declares it."),
+    name: z.string().describe("The binding whose entry holds the value, as the capability or the route declares it."),
     type: BindingType.describe("The kind of Cloudflare resource the binding refers to."),
     field: z.string().describe('The wrangler field, spelled the way wrangler spells it — "namespace_id".'),
     expected: z.string().describe("What `pithy add` would write for this binding today."),
@@ -765,12 +775,15 @@ function honoredDeclines(plan: ReconcilePlan): ReadonlySet<string> {
  * **Scoped to what this Worker composes, never to what the stanzas contain.** Walking `ratelimits`
  * directly would be shorter and would report an adopter's own hand-written limiter as kit drift — a
  * finding about a binding the kit never wrote and has no opinion about. So the composed bindings lead and
- * the stanza is what they are looked up in, exactly as the missing-binding scan does it.
+ * the stanza is what they are looked up in, exactly as the missing-binding scan does it. A route's limiter is the one
+ * exception: no manifest declares it, and its reserved name says the kit wrote it.
+ *
+ * With no project name nothing can be derived to compare, so there is no drift and no pin is called stale.
  *
  * Declined bindings are excluded through the same `effectiveBindings` every other contributor uses: a
  * binding this Worker is deliberately leaving out is not one to report a number for.
  *
- * Grouped on `(name, field, actual)` so one derivation change is one line naming its environments, and
+ * Grouped on `(name, field, actual, expected)`, so environments the kit would write one value into share a line, and
  * sorted, so two runs over one unchanged project print the same report — a `--json` consumer diffing two
  * runs must not read a reordering as a change.
  */
@@ -782,27 +795,39 @@ function resolveGeneratedValues(
   instances: ReadonlyMap<string, Capability>,
   declined: ReadonlySet<string>,
   pinned: Record<string, string>,
+  limiters: { project: string | undefined; worker: string },
 ): { drift: GeneratedValueDrift[]; stalePins: { name: string; reason: string }[] } {
   const byKey = new Map<string, GeneratedValueDrift>();
+  const compare = (env: string, stanza: WranglerStanza, binding: Pick<BindingSpec, "type" | "name">): void => {
+    for (const field of generatedFieldDrift(stanza, binding, { ...limiters, env })) {
+      const key = `${binding.name} ${field.field} ${field.actual} ${field.expected}`;
+      // Two capabilities may declare one binding name — that is how Workers share a resource — so the
+      // first to reach a given value owns the entry and the rest only add their environments.
+      const entry = byKey.get(key) ?? {
+        name: binding.name,
+        type: binding.type,
+        ...field,
+        envs: [],
+        pinnedReason: pinned[binding.name] ?? null,
+      };
+      if (!entry.envs.includes(env)) entry.envs.push(env);
+      byKey.set(key, entry);
+    }
+  };
   for (const manifest of manifests) {
     if (!composed.has(manifest.name) || ejected.includes(manifest.name)) continue;
     for (const binding of effectiveBindings(manifest, instances.get(manifest.name), declined)) {
-      for (const { env, stanza } of stanzas) {
-        for (const field of generatedFieldDrift(stanza, binding)) {
-          const key = `${binding.name} ${field.field} ${field.actual}`;
-          // Two capabilities may declare one binding name — that is how Workers share a resource — so the
-          // first to reach a given value owns the entry and the rest only add their environments.
-          const entry = byKey.get(key) ?? {
-            name: binding.name,
-            type: binding.type,
-            ...field,
-            envs: [],
-            pinnedReason: pinned[binding.name] ?? null,
-          };
-          if (!entry.envs.includes(env)) entry.envs.push(env);
-          byKey.set(key, entry);
-        }
-      }
+      for (const { env, stanza } of stanzas) compare(env, stanza, binding);
+    }
+  }
+  // The limiters `pithy worker sync` writes for routes. No manifest declares them, and the name alone says whose
+  // they are, so they are read off the stanza.
+  for (const { env, stanza } of stanzas) {
+    // Hand-editable JSONC read through a cast: a malformed list or entry is wrangler's to refuse.
+    const entries: readonly ({ name?: unknown } | null)[] = Array.isArray(stanza.ratelimits) ? stanza.ratelimits : [];
+    for (const entry of entries) {
+      const name = entry?.name;
+      if (typeof name === "string" && isRouteRateLimitBinding(name)) compare(env, stanza, { type: "ratelimit", name });
     }
   }
   const drift = [...byKey.values()].sort(
@@ -810,7 +835,7 @@ function resolveGeneratedValues(
   );
   const differing = new Set(drift.map((entry) => entry.name));
   const stalePins = Object.entries(pinned)
-    .filter(([name]) => !differing.has(name))
+    .filter(([name]) => limiters.project !== undefined && !differing.has(name))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([name, reason]) => ({ name, reason }));
   return { drift, stalePins };
@@ -1272,6 +1297,9 @@ export async function buildReconcilePlan(options: BuildReconcilePlanOptions): Pr
   // binding this Worker does not have; this is about one it does, whose generated value the kit has since
   // changed its mind about. Report-only in both commands, so nothing downstream gates on it.
   const pins = readPinnedBindings(options.workerConfig ?? { capabilities });
+  const project = await loadProject(projectDir)
+    .then(requireProjectName)
+    .catch(() => undefined);
   const generatedValues: GeneratedValues =
     pins.state === "invalid"
       ? { state: "invalid", problem: pins.problem }
@@ -1285,6 +1313,7 @@ export async function buildReconcilePlan(options: BuildReconcilePlanOptions): Pr
             byName,
             honored,
             pins.declared,
+            { project, worker: basename(workerDir) },
           ),
         };
 
@@ -1643,6 +1672,7 @@ async function applyBindings(
         manifest,
         {
           ...(project === undefined ? {} : { project }),
+          worker: basename(workerDir),
           env,
           capability: manifest.name,
           ...(owns === undefined ? {} : { owns, topLevel: stanza === config }),

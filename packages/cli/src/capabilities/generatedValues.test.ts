@@ -5,18 +5,17 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CapabilityManifest } from "@pithy-sh/core/src/capability/manifest";
+import { parse } from "comment-json";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { rateLimitNamespaceId } from "../project/rateLimitIds";
 import { DEFAULT_WORKER, scaffoldProject } from "../project/scaffold";
 import { applyReconcilePlan, buildReconcilePlan } from "./reconcile";
 
 /**
- * A generated binding value the kit has since changed its mind about, over a real scaffolded project
- * (#499).
+ * A generated binding value that differs from the one the kit derives, over a real scaffolded project.
  *
- * **The whole finding is a comparison, so a fabricated plan cannot make it.** What went wrong was that a
- * limiter's `namespace_id` was written once at `pithy add` and never revisited, and the only way anyone
- * could see it was to scaffold a second project and diff. So every case here writes the stanza with the
- * real writer, edits it the way an older project already differs, and asks the real plan what it sees.
+ * **The whole finding is a comparison, so a fabricated plan cannot make it.** Every case here writes the stanza with
+ * the real writer, edits it to hold another id, and asks the real plan what it sees.
  *
  * The first test is the one that makes the rest mean anything: what this kit writes today must compare
  * clean, or the report fires on every project and says nothing about any of them.
@@ -42,8 +41,9 @@ const LIMITED_OPTIONAL = CapabilityManifest.parse({
   ],
 });
 
-/** What the FNV-1a derivation answers for that binding, and what a positional counter left behind. */
-const DERIVED = "3093";
+/** What the kit derives for that binding in each environment, and what a positional counter left behind. */
+const derived = (env: string): string =>
+  rateLimitNamespaceId({ project: "generated", worker: DEFAULT_WORKER, env, binding: "AUTH_RATE_LIMITER" });
 const POSITIONAL = "1001";
 
 describe("a generated binding value the kit would now write differently", () => {
@@ -74,6 +74,7 @@ describe("a generated binding value the kit would now write differently", () => 
     });
     await applyReconcilePlan({
       account: null,
+      project: "generated",
       projectDir: dir,
       workerDir: worker,
       env: "dev",
@@ -99,8 +100,13 @@ describe("a generated binding value the kit would now write differently", () => 
   async function ageTheLimiter(): Promise<void> {
     const path = join(worker, "wrangler.jsonc");
     const before = await readFile(path, "utf8");
-    if (!before.includes(`"${DERIVED}"`)) throw new Error("nothing wrote the derived id — the fixture is broken");
-    await writeFile(path, before.replaceAll(`"${DERIVED}"`, `"${POSITIONAL}"`));
+    let aged = before;
+    for (const env of ["dev", "staging", "prod"]) {
+      if (!before.includes(`"${derived(env)}"`))
+        throw new Error("nothing wrote the derived id — the fixture is broken");
+      aged = aged.replaceAll(`"${derived(env)}"`, `"${POSITIONAL}"`);
+    }
+    await writeFile(path, aged);
   }
 
   beforeEach(async () => {
@@ -120,18 +126,44 @@ describe("a generated binding value the kit would now write differently", () => 
     expect((await plan(LIMITED)).generatedValues).toEqual({ state: "read", drift: [], stalePins: [] });
   });
 
-  test("an older project's id is reported with both numbers and every environment it is in", async () => {
+  test("an older project's id is reported with both numbers, for every environment it is in", async () => {
     await ageTheLimiter();
     const values = (await plan(LIMITED)).generatedValues;
-    expect(values.state === "read" && values.drift).toEqual([
+    const entry = (env: string) => ({
+      name: "AUTH_RATE_LIMITER",
+      type: "ratelimit",
+      field: "namespace_id",
+      expected: derived(env),
+      actual: POSITIONAL,
+      envs: [env],
+      pinnedReason: null,
+    });
+    // One line an environment: each has its own id to move to, so they cannot share a line.
+    expect(values.state === "read" && values.drift).toEqual(["dev", "staging", "prod"].map(entry));
+  });
+
+  test("a route's limiter is compared too, since no manifest declares it", async () => {
+    const path = join(worker, "wrangler.jsonc");
+    const before = await readFile(path, "utf8");
+    await writeFile(
+      path,
+      before.replace(
+        `"ratelimits": [`,
+        `"ratelimits": [\n    { "name": "ROUTE_RATE_LIMIT_20_PER_60S", "namespace_id": "1596", "simple": { "limit": 20, "period": 60 } },`,
+      ),
+    );
+    const values = (await plan(LIMITED)).generatedValues;
+    expect(values.state === "read" && values.drift).toMatchObject([
       {
-        name: "AUTH_RATE_LIMITER",
-        type: "ratelimit",
-        field: "namespace_id",
-        expected: DERIVED,
-        actual: POSITIONAL,
-        envs: ["dev", "staging", "prod"],
-        pinnedReason: null,
+        name: "ROUTE_RATE_LIMIT_20_PER_60S",
+        actual: "1596",
+        expected: rateLimitNamespaceId({
+          project: "generated",
+          worker: DEFAULT_WORKER,
+          env: "dev",
+          binding: "ROUTE_RATE_LIMIT_20_PER_60S",
+        }),
+        envs: ["dev"],
       },
     ]);
   });
@@ -163,6 +195,19 @@ describe("a generated binding value the kit would now write differently", () => 
     ]);
   });
 
+  test("with no project name nothing is compared, so no pin is called stale", async () => {
+    // A project of its own: this process caches the config `beforeEach` already loaded.
+    await rm(dir, { recursive: true, force: true });
+    dir = await mkdtemp(join(tmpdir(), "pithy-generated-nameless-"));
+    await scaffoldProject({ targetDir: dir, appName: "generated" });
+    worker = join(dir, "apps", DEFAULT_WORKER);
+    await writeManifest(LIMITED);
+    await writeFile(join(dir, "pithy.config.ts"), "export default {};\n");
+    const values = (await plan(LIMITED, { pinnedBindings: { AUTH_RATE_LIMITER: "our budget, tuned" } }))
+      .generatedValues;
+    expect(values).toEqual({ state: "read", drift: [], stalePins: [] });
+  });
+
   test("a pin naming a binding nothing composes is stale too", async () => {
     const values = (await plan(LIMITED, { pinnedBindings: { NOT_A_BINDING: "kept on purpose" } })).generatedValues;
     expect(values.state === "read" && values.stalePins).toEqual([{ name: "NOT_A_BINDING", reason: "kept on purpose" }]);
@@ -183,6 +228,19 @@ describe("a generated binding value the kit would now write differently", () => 
     const values = (await plan(LIMITED_OPTIONAL, { declinedBindings: { AUTH_RATE_LIMITER: "we rate limit upstream" } }))
       .generatedValues;
     expect(values.state === "read" && values.drift).toEqual([]);
+  });
+
+  test.each([
+    ["an object", {}],
+    ["a null entry", [null]],
+  ])("a `ratelimits` that is %s still gets a plan where nothing composes a limiter", async (_shape, ratelimits) => {
+    const path = join(worker, "wrangler.jsonc");
+    const config = parse(await readFile(path, "utf8")) as unknown as Record<string, unknown>;
+    await writeFile(path, JSON.stringify({ ...config, ratelimits, env: {} }));
+    const unlimited = CapabilityManifest.parse({ ...LIMITED, requiredBindings: [{ type: "d1", name: "DB" }] });
+    await writeManifest(unlimited);
+    const built = await plan(unlimited);
+    expect(built.generatedValues).toEqual({ state: "read", drift: [], stalePins: [] });
   });
 
   test("a limiter no capability declares is the adopter's own, and is never reported", async () => {

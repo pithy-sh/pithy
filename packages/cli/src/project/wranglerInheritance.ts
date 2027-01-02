@@ -4,8 +4,9 @@
 import { BindingType, type SeedPolicy, seedPolicy } from "@pithy-sh/core/src/capability/bindings";
 import { InternalError } from "@pithy-sh/core/src/error/pithyError";
 import { FEATURE_ENVIRONMENT, LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
-import { ENVIRONMENT_VAR } from "@pithy-sh/core/src/worker/identity";
+import { ENVIRONMENT_VAR, PROJECT_VAR, WORKER_VAR } from "@pithy-sh/core/src/worker/identity";
 import { WRANGLER_KEYS } from "./bindingEntries";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import { setStanzaVar, stanzaVarsOf } from "./stanzaVars";
 
 /**
@@ -276,10 +277,9 @@ function keysWithPolicy(...policies: SeedPolicy[]): readonly string[] {
  * `dispatch_namespaces` all name account-level resources that {@link seedValue}'s shape rule would empty, and each
  * would fail silently, because no capability's `requiredBindings` names them.
  *
- * A rate limiter is the model. `pithy add` derives its `namespace_id` from its binding name alone, identical in
- * every environment, and its `simple` policy is the adopter's, stated once. Nothing in the entry names a resource
- * an environment owns. `send_email`, `hyperdrive` and `pipelines` are not here: each kind's policy is `branch`
- * ({@link CARRIED_INTO_FEATURE}), because the top level's entry is dev's mail routing, dev's Postgres or dev's sink.
+ * A rate limiter is the model: its `simple` policy is the adopter's, stated once. Its `namespace_id` is the one part
+ * that is not the same everywhere, and {@link stanzaFor} gives a declared environment's copy its own. `send_email`,
+ * `hyperdrive` and `pipelines` are not here: each kind's policy is `branch` ({@link CARRIED_INTO_FEATURE}), because the top level's entry is dev's mail routing, dev's Postgres or dev's sink.
  * `workflows` and `queues` are not here either: a Workflow entry names `dev`'s Workflow, and a producer names
  * `dev`'s queue, so each is `provision` and refilled by the writer that owns its scope.
  */
@@ -300,6 +300,28 @@ export const CARRIED_INTO_FEATURE: readonly string[] = keysWithPolicy("carry", "
 interface StanzaHost {
   env?: Record<string, Record<string, unknown> | undefined>;
   [key: string]: unknown;
+}
+
+/**
+ * Give each rate limiter copied into a new stanza this environment's own `namespace_id`, so it does not count
+ * together with the top level's.
+ *
+ * Only an id that is exactly the one derived for the top level moves. Any other was chosen, or derived under another
+ * project or Worker name, so it is copied as it is and `pithy doctor` compares the kit's own. The project and the
+ * Worker are read from the identity vars the copy carries, and that match is what shows they are the right ones.
+ */
+function ownRateLimitIds(stanza: Record<string, unknown>, env: string): void {
+  const vars = stanzaVarsOf(stanza);
+  const project = vars?.[PROJECT_VAR];
+  const worker = vars?.[WORKER_VAR];
+  if (typeof project !== "string" || typeof worker !== "string" || !Array.isArray(stanza.ratelimits)) return;
+  for (const entry of stanza.ratelimits) {
+    const limiter = asRecord(entry);
+    if (typeof limiter?.name !== "string") continue;
+    const identity = { project, worker, binding: limiter.name };
+    if (String(limiter.namespace_id) !== rateLimitNamespaceId({ ...identity, env: LOCAL_ENVIRONMENT })) continue;
+    limiter.namespace_id = rateLimitNamespaceId({ ...identity, env });
+  }
 }
 
 /**
@@ -326,6 +348,9 @@ interface StanzaHost {
  * — repeating the key while breaking the thing it is read for. Where an adopter stamps no `ENVIRONMENT`,
  * none is invented.
  *
+ * A declared environment's derived rate-limit ids become its own ({@link ownRateLimitIds}). A feature's are copied as
+ * they are, because provisioning offsets them into the range features share.
+ *
  * Mutates `config` and returns the live stanza, so the caller goes on writing into it.
  */
 export function stanzaFor(config: unknown, env: string): Record<string, unknown> {
@@ -349,6 +374,7 @@ export function stanzaFor(config: unknown, env: string): Record<string, unknown>
     seeded[key] = carried.includes(key) ? value : seedValue(value);
   }
   if (typeof stanzaVarsOf(seeded)?.[ENVIRONMENT_VAR] === "string") setStanzaVar(seeded, ENVIRONMENT_VAR, env);
+  if (env !== FEATURE_ENVIRONMENT) ownRateLimitIds(seeded, env);
   host.env[env] = seeded;
   return seeded;
 }

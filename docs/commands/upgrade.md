@@ -68,7 +68,7 @@ Over every composed capability, not only the ones with a missing binding — a p
 
 **A malformed manifest is named, not skipped in silence.** Faults are project-wide — the root's `node_modules` and every workspace member's are read, and a broken package is named once — so they are reported once, above the Workers. A capability with a fault appears in no other line of the report: its manifest could not be read, so it contributes no drift and the run reconciles around the hole.
 
-A dry run resolves no project name and proposes none, so nothing can be written. An apply resolves the name from the root `pithy.config.ts`, because a capability wired by `upgrade` must get the same `<project>-<env>-<binding>` resource name it would have got from `add`. With `--migrate`, the name is required and checked first, so a nameless project fails having written nothing rather than mid-fan-out.
+A dry run resolves no project name and proposes none, so nothing can be written. An apply resolves the name from the root `pithy.config.ts`, because a capability wired by `upgrade` must get the same `<project>-<env>-<binding>` resource name it would have got from `add`. With no name, a rate limiter is skipped with the reason, because its `namespace_id` is derived from the name. With `--migrate`, the name is required and checked first, so a nameless project fails having written nothing rather than mid-fan-out.
 
 **The Pithy block in `AGENTS.md` is refreshed too**, once per run, project-wide, after the Workers resolve — so `upgrade` in a directory that is not a project fails on that and writes nothing. The block is what `pithy init` writes for the agent working in the project (`docs/CLI.md` §1.5), and a newer CLI has newer things to say. Only the lines from `<!-- pithy:begin` through `<!-- pithy:end -->` are replaced; every byte outside them is left exactly as it was. A project scaffolded before the block existed gets it, appended after a blank line, or a new `AGENTS.md` holding it. A current block is not rewritten and gets no line. `--worker` does not narrow it, because the file is the project's. `--dry-run` says what it would do and writes nothing. Markers already there and broken — an open with no close, two blocks — and a symlinked `AGENTS.md` are refused and named, never guessed at, and the run's exit is unchanged by it. `CLAUDE.md` is never touched: its pointer is `init`'s, and a line you removed stays removed.
 
@@ -253,15 +253,15 @@ Every *other* Worker still reports in full. A run that loses four Workers' repor
 | `generatedValues` | object | Generated binding values this Worker holds that the current kit would derive differently, with each `pinnedBindings` entry resolved. **Report-only in both commands**: an upgrade writes a binding it finds missing and never rewrites one that is there, because a generated value already deployed is a live identity rather than a default. `pithy doctor` is where it is rendered |
 | `generatedValues.state` | `"read"` \| `"invalid"` | Whether the `pinnedBindings` declaration parsed |
 | `generatedValues.problem` | string | Present when `invalid`: what is wrong, naming the entry |
-| `generatedValues.drift` | array | Present when `read`: one entry per differing value, sorted by binding name. Empty is the ordinary case |
+| `generatedValues.drift` | array | Present when `read`: one entry per binding, `actual` and `expected`, sorted by binding name. A `namespace_id` is derived per environment, so one limiter can have an entry for each. Empty when the project has no name to derive from. Empty is the ordinary case |
 | `generatedValues.drift[].name` | string | The binding whose entry holds the value |
 | `generatedValues.drift[].type` | string | The kind of Cloudflare resource, on `missingBindings[].type`'s scale |
 | `generatedValues.drift[].field` | string | The wrangler field, spelled the way wrangler spells it — `namespace_id` |
-| `generatedValues.drift[].expected` | string | What `pithy add` would write for this binding today |
+| `generatedValues.drift[].expected` | string | What the kit would write for this binding today in the environments `envs` lists |
 | `generatedValues.drift[].actual` | string | What this Worker's `wrangler.jsonc` carries instead |
-| `generatedValues.drift[].envs` | string[] | Environments whose stanza carries `actual` — `dev` for the top-level one, else the `env.<name>` key |
+| `generatedValues.drift[].envs` | string[] | Environments whose stanza carries `actual` where the kit would write `expected` — `dev` for the top-level one, else the `env.<name>` key |
 | `generatedValues.drift[].pinnedReason` | string \| null | The reason written in `pinnedBindings`, or `null` where this binding is not named there |
-| `generatedValues.stalePins` | array | Present when `read`: pins whose binding holds exactly what the kit would write, or which name nothing this Worker composes. Each carries its `name` and `reason`. Reported, never fatal |
+| `generatedValues.stalePins` | array | Present when `read`: pins whose binding holds exactly what the kit would write, or which name nothing this Worker composes. Each carries its `name` and `reason`. Empty when the project has no name, since nothing can be compared. Reported, never fatal |
 | `ledger` | object | What `env`'s databases have applied against what this Worker declares. **The counts sit behind `state`**, so a sum taken over some of the databases cannot be read as a sum over all of them |
 | `ledger.state` | `"read"` \| `"partial"` \| `"unavailable"` | Whether every database in scope answered, some did, or none did |
 | `ledger.pending` | integer | Unapplied migrations for `env` across this Worker's databases. Applied only with `--migrate`. Present on `read` alone |

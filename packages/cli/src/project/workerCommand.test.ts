@@ -11,6 +11,7 @@ import { devConfigPath, readDevConfig } from "../feature/devConfig";
 import { setWorkerAutostart } from "../feature/ports";
 import { Plan } from "../plan/plan";
 import { snapshotTree } from "../test-utils/treeSnapshot";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import { addWorker, type DeployedScriptProbe, listWorkers, removeWorker, renameWorker } from "./workerCommand";
 import { type WorkerIdentity, workerIdentity } from "./workerIdentity";
 import { discoverWorkers, type WorkerTarget } from "./workers";
@@ -694,6 +695,58 @@ describe("renameWorker", () => {
       expect(planned.plan?.files.at(-1)).toMatchObject({ path: ".dev.config.json", action: "edit" });
       expect(planned.reconciled).toBe(false);
     });
+  });
+
+  test("moves each limiter's derived id to the new name, and leaves an id the adopter chose", async () => {
+    const workerDir = await scaffold("api");
+    const derived = (worker: string, env: string) =>
+      rateLimitNamespaceId({ project: "acme", worker, env, binding: "AUTH_RATE_LIMITER" });
+    const limiter = (namespace_id: string) => ({
+      name: "AUTH_RATE_LIMITER",
+      namespace_id,
+      simple: { limit: 100, period: 60 },
+    });
+    const path = join(workerDir, "wrangler.jsonc");
+    const config = parse(await readFile(path, "utf8")) as unknown as {
+      ratelimits?: unknown[];
+      env: Record<string, { ratelimits?: unknown[] }>;
+    };
+    config.ratelimits = [limiter(derived("api", "dev"))];
+    config.env.staging = { ...config.env.staging, ratelimits: [limiter("3093")] };
+    config.env.prod = { ...config.env.prod, ratelimits: [limiter(derived("api", "prod"))] };
+    await writeFile(path, JSON.stringify(config, null, 2));
+
+    await renameWorker({
+      projectDir: dir,
+      from: "api",
+      to: "board",
+      mainRoot: dir,
+      discoverWorkers: discover(dir, ["api"]),
+      probeDeployed: account(),
+    });
+
+    const renamed = (await wranglerOf("board")) as unknown as typeof config;
+    expect(renamed.ratelimits).toEqual([limiter(derived("board", "dev"))]);
+    expect(renamed.env.staging?.ratelimits).toEqual([limiter("3093")]);
+    expect(renamed.env.prod?.ratelimits).toEqual([limiter(derived("board", "prod"))]);
+  });
+
+  test.each([
+    ["an object", {}],
+    ["a null entry", [null]],
+  ])("a `ratelimits` that is %s does not stop the move", async (_shape, ratelimits) => {
+    const path = join(await scaffold("api"), "wrangler.jsonc");
+    const config = parse(await readFile(path, "utf8")) as unknown as Record<string, unknown>;
+    await writeFile(path, JSON.stringify({ ...config, ratelimits }, null, 2));
+    await renameWorker({
+      projectDir: dir,
+      from: "api",
+      to: "board",
+      mainRoot: dir,
+      discoverWorkers: discover(dir, ["api"]),
+      probeDeployed: account(),
+    });
+    expect(await wranglerOf("board")).toMatchObject({ name: "acme-board", ratelimits });
   });
 
   test("moves the directory and reconciles all three stamps", async () => {

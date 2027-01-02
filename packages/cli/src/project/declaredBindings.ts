@@ -135,6 +135,7 @@ export async function reconcileDeclaredBindings(
     for (const { capability, spec, kind } of bindings) {
       const write = appendBinding(stanza, spec, {
         ...(options.project === undefined ? {} : { project: options.project }),
+        worker: owns.worker,
         env,
         capability: capability.name,
         owns,

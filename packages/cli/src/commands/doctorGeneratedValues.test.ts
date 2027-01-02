@@ -10,7 +10,7 @@ const harness = doctorHarness();
 const { baseOptions } = harness;
 
 /**
- * What `pithy doctor` says about a generated binding value the kit would now write differently (#499).
+ * What `pithy doctor` says about a generated binding value the kit would now write differently.
  *
  * **The report is the whole feature.** Nothing rewrites the value — a `namespace_id` is a live budget's
  * identity, and the adopter's number may be the one they meant — so a line an adopter can read is the
@@ -24,22 +24,26 @@ async function reportWith(generatedValues: GeneratedValues) {
   return buildDoctorReport(baseOptions({ buildPlan: planStub({ ...cleanPlanFor("api"), generatedValues }) }));
 }
 
-/** The limiter an older project holds, at the id its positional counter produced. */
-const LIMITER: GeneratedValueDrift = {
+/** The limiter an older project holds: one id in every environment, where the kit derives one for each. */
+const LIMITERS: GeneratedValueDrift[] = [
+  ["dev", "48210377"],
+  ["staging", "612094518"],
+  ["prod", "90355126"],
+].map(([env = "", expected = ""]) => ({
   name: "AUTH_RATE_LIMITER",
   type: "ratelimit",
   field: "namespace_id",
-  expected: "3093",
-  actual: "1001",
-  envs: ["dev", "staging", "prod"],
+  expected,
+  actual: "3093",
+  envs: [env],
   pinnedReason: null,
-};
+}));
 
-const AGED: GeneratedValues = { state: "read", drift: [LIMITER], stalePins: [] };
+const AGED: GeneratedValues = { state: "read", drift: LIMITERS, stalePins: [] };
 
 const PINNED: GeneratedValues = {
   state: "read",
-  drift: [{ ...LIMITER, pinnedReason: "our budget, tuned in 2025" }],
+  drift: LIMITERS.map((entry) => ({ ...entry, pinnedReason: "our budget, tuned in 2025" })),
   stalePins: [],
 };
 
@@ -50,16 +54,20 @@ describe("a differing generated value on an otherwise green project", () => {
     expect(text).not.toContain("api: healthy ✓");
   });
 
-  test("names both numbers on one line, because the finding is the comparison", async () => {
+  test("names both numbers on one line, whatever number of environments hold it, because the finding is the comparison", async () => {
     // One number sends the reader to a scaffold they would have to generate to learn the other, which is
     // the state this was found from.
     const text = renderDoctorText(await reportWith(AGED), "/home/u");
-    expect(text).toContain("AUTH_RATE_LIMITER (ratelimit) namespace_id is 1001, and the kit writes 3093 today");
+    expect(text).toContain(
+      "AUTH_RATE_LIMITER (ratelimit) namespace_id is 3093, and the kit writes 48210377 (dev), 612094518 (staging), 90355126 (prod) today",
+    );
+    expect(text.split("namespace_id is 3093")).toHaveLength(2);
   });
 
-  test("names the environments, says nothing rewrites it, and names the way to settle the line", async () => {
+  test("says what sharing an id means, that nothing rewrites it, and names the way to settle the line", async () => {
     const text = renderDoctorText(await reportWith(AGED), "/home/u");
-    expect(text).toContain("env: dev, staging, prod. Yours may be deliberate, so nothing rewrites it.");
+    expect(text).toContain("Yours may be deliberate, so nothing rewrites it.");
+    expect(text).toContain("Limiters on one id count together, in every Worker in the Cloudflare account.");
     expect(text).toContain("Change it, or name it in pinnedBindings to settle the line.");
   });
 
@@ -95,9 +103,9 @@ describe("a pinned value", () => {
   test("prints the adopter's reason in place of the instruction", async () => {
     const text = renderDoctorText(await reportWith(PINNED), "/home/u");
     expect(text).toContain(
-      "AUTH_RATE_LIMITER (ratelimit) namespace_id is 1001, pinned in pithy.config.ts — our budget, tuned in 2025",
+      "AUTH_RATE_LIMITER (ratelimit) namespace_id is 3093, pinned in pithy.config.ts — our budget, tuned in 2025",
     );
-    expect(text).toContain("The kit writes 3093 today. env: dev, staging, prod.");
+    expect(text).toContain("The kit writes 48210377 (dev), 612094518 (staging), 90355126 (prod) today.");
     expect(text).not.toContain("Change it, or name it in pinnedBindings");
   });
 
@@ -140,10 +148,10 @@ describe("--json", () => {
     const report = await reportWith(AGED);
     const json = renderDoctorJson(report) as { project: { health: unknown } };
     expect(checkedWorker(report.project?.health).bindings.generatedValues).toEqual(AGED);
-    // Each differing value is a finding with its `fix` beside it (#697): `null`, since the remedy is a decision.
+    // Each differing value is a finding with its `fix` beside it: `null`, since the remedy is a decision.
     expect(JSON.parse(JSON.stringify(json)).project.health.workers[0].bindings.generatedValues).toEqual({
       ...AGED,
-      drift: [{ ...LIMITER, fix: null }],
+      drift: LIMITERS.map((entry) => ({ ...entry, fix: null })),
     });
   });
 });

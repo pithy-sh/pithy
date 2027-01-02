@@ -5,6 +5,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { pithyCommand } from "@pithy-sh/core/src/cli/command";
 import { ConflictError, InternalError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { SELF_BINDING, WORKER_VAR } from "@pithy-sh/core/src/worker/identity";
 import { cloudflareClients } from "../cloudflare/clients";
 import { type CloudflareAccountSelection, cloudflareEnv } from "../cloudflare/config";
@@ -26,6 +27,7 @@ import { loadProject, loadProjectEnvironments, projectCloudflareAccount, require
 import { retargetServiceBindings } from "./configBindingSource";
 import { formatJsonc } from "./jsonc";
 import { detectPackageManager, runPackageManager } from "./packageManager";
+import { rateLimitNamespaceId } from "./rateLimitIds";
 import { assertWorkerName, ensureScaffoldPath, pathExists, removeScaffoldPath } from "./scaffold";
 import { setStanzaVar, stanzaVarsOf } from "./stanzaVars";
 import { bindersOf, boundRefusal, readServiceProject } from "./workerBind";
@@ -425,6 +427,7 @@ interface RenamableWrangler {
   name?: string;
   vars?: Record<string, string | undefined>;
   services?: { binding?: string; service?: string }[];
+  ratelimits?: { name?: string; namespace_id?: string }[];
   env?: Record<string, RenamableWrangler | undefined>;
 }
 
@@ -644,6 +647,10 @@ export async function renameWorker(options: RenameWorkerOptions): Promise<Rename
   // Read before the config is renamed in memory: a dry run diffs against these bytes.
   const wranglerBefore = options.dryRun ? await readFile(join(target.dir, "wrangler.jsonc"), "utf8") : "";
   const script = renameConfig(config, from, options.to);
+  const project = await loadProject(options.projectDir)
+    .then(requireProjectName)
+    .catch(() => undefined);
+  if (project !== undefined) renameRateLimits(config, project, from, options.to);
   // Old script to new, stanza by stanza: the same walk over the renamed config lines the two lists up.
   const newScripts = deployedScriptNames(config);
   const movedScripts = new Map(oldScripts.map((old, index) => [old, newScripts[index] ?? old]));
@@ -741,6 +748,23 @@ function renameConfig(config: RenamableWrangler, from: string, to: string): { fr
     if (self?.service !== undefined) self.service = renamedScript(self.service, from, to) ?? self.service;
   }
   return script;
+}
+
+/**
+ * Give each limiter whose id was derived for the old name the one derived for the new. A Worker added later under
+ * the old name derives the same id again, and the two would count together. An id the adopter chose is left alone.
+ */
+function renameRateLimits(config: RenamableWrangler, project: string, from: string, to: string): void {
+  const stanzas = [[LOCAL_ENVIRONMENT, config] as const, ...Object.entries(config.env ?? {})];
+  for (const [env, stanza] of stanzas) {
+    // Hand-editable JSONC read through a cast: a malformed list or entry is wrangler's to refuse.
+    for (const limiter of Array.isArray(stanza?.ratelimits) ? stanza.ratelimits : []) {
+      if (limiter?.name === undefined) continue;
+      const identity = { project, env, binding: limiter.name };
+      if (String(limiter.namespace_id) !== rateLimitNamespaceId({ ...identity, worker: from })) continue;
+      limiter.namespace_id = rateLimitNamespaceId({ ...identity, worker: to });
+    }
+  }
 }
 
 /** One file a rename rewrites outside the renamed Worker: its path, and its bytes before and after. */
