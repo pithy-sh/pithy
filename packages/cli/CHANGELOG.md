@@ -1,5 +1,11 @@
 # @pithy-sh/cli
 
+## 0.34.1
+
+### Patch Changes
+
+- [#1162](https://github.com/pithy-sh/pithy/pull/1162) [`226e2e0`](https://github.com/pithy-sh/pithy/commit/226e2e071eb68ba0d6a2360334b1186502ad135d) Thanks [@kingmesal](https://github.com/kingmesal)! - Each app, Worker and environment now gets its own rate limits. Apps in one Cloudflare account used to share them. Existing projects keep their ids, and `pithy doctor` names the ones to change.
+
 ## 0.34.0
 
 ### Minor Changes

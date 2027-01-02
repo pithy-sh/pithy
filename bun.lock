@@ -82,7 +82,7 @@
     },
     "packages/auth": {
       "name": "@pithy-sh/auth",
-      "version": "0.20.0",
+      "version": "0.20.1",
       "dependencies": {
         "@better-auth/cimd": "^1.7.11",
         "@better-auth/core": "^1.7.11",
@@ -163,7 +163,7 @@
     },
     "packages/cli": {
       "name": "@pithy-sh/cli",
-      "version": "0.34.0",
+      "version": "0.34.1",
       "bin": {
         "pithy": "./dist/bin.js",
       },
