@@ -240,7 +240,10 @@ export const EXIT_CLASS_BY_CODE = {
   "turnstile/failed": "precondition",
   "auth/attestation_failed": "precondition",
   "auth/guest_required": "precondition",
+  "auth/handle_changed": "precondition",
   "auth/handle_cooldown": "precondition",
+  "auth/handle_none_free": "precondition",
+  "auth/handle_not_set": "precondition",
   "auth/handle_taken": "precondition",
   "vector/index_not_found": "precondition",
   // Upstream or transient (4): a service the kit does not control failed or asked us to slow down. Three

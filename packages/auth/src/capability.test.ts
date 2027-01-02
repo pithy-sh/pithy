@@ -766,16 +766,22 @@ describe("public handles", () => {
     const db = cap.databases?.app;
     expect(Object.keys(db?.tables ?? {})).not.toContain("pithyAuthHandles");
     expect(Object.keys(db?.tables ?? {})).not.toContain("pithyAuthHandleHolds");
+    expect(Object.keys(db?.tables ?? {})).not.toContain("pithyAuthHandleBlocks");
     expect(Object.keys(db?.migrations ?? {})).not.toContain("0012_handles");
+    expect(Object.keys(db?.migrations ?? {})).not.toContain("0014_handle_blocks");
+    expect((cap.adminRoutes ?? []).filter((route) => route.path.includes("handle"))).toEqual([]);
     for (const route of handleRoutes) expect(declared(cap)).not.toContain(route);
     expect(cap.middleware?.length).toBe(3);
   });
 
-  test("handles: true adds the migration, both tables, the three routes and the identity middleware", () => {
+  test("handles: true adds the migrations, the tables, the routes and the identity middleware", () => {
     const cap = build({ handles: true });
     const db = cap.databases?.app;
-    expect(Object.keys(db?.tables ?? {})).toEqual(expect.arrayContaining(["pithyAuthHandles", "pithyAuthHandleHolds"]));
-    expect(Object.keys(db?.migrations ?? {}).at(-1)).toBe("0012_handles");
+    expect(Object.keys(db?.tables ?? {})).toEqual(
+      expect.arrayContaining(["pithyAuthHandles", "pithyAuthHandleHolds", "pithyAuthHandleBlocks"]),
+    );
+    expect(Object.keys(db?.migrations ?? {}).slice(-2)).toEqual(["0012_handles", "0014_handle_blocks"]);
+    expect((cap.adminRoutes ?? []).filter((route) => route.path.includes("handle"))).toHaveLength(4);
     expect(db?.migrationOrder).toBe(AUTH_MIGRATION_ORDER);
     expect(declared(cap)).toEqual(expect.arrayContaining(handleRoutes));
     // The handle routes are ahead of Better Auth's catch-all, which is last.

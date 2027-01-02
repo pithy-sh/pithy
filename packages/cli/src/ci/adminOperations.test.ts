@@ -65,6 +65,10 @@ const PUBLISHED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
     "users.restore": "POST /auth/admin/users/:userId/restore",
     "verifications.list": "GET /auth/admin/verifications",
     "users.export": "POST /auth/admin/users/:userId/export",
+    "handles.lookup": "POST /auth/admin/handles/lookup",
+    "handles.blocks.list": "GET /auth/admin/handles/blocks",
+    "handles.unblock": "POST /auth/admin/handles/unblock",
+    "users.handle.reset": "POST /auth/admin/users/:userId/handle/reset",
   },
   turnstile: {
     "widgets.list": "GET /turnstile/admin/widgets",

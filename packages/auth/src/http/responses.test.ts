@@ -322,6 +322,15 @@ describe("auth admin response schemas", () => {
       sessions: { state: "unavailable" },
       devices: { state: "unavailable" },
     });
+    // The handle is null for a user with none, and absent from a Worker that cannot say.
+    const lists = {
+      user: userView(USER, NOW),
+      providers: { state: "unavailable" },
+      sessions: { state: "unavailable" },
+      devices: { state: "unavailable" },
+    };
+    accepts(AdminUserResponse, { ...lists, handle: "Ada" });
+    accepts(AdminUserResponse, { ...lists, handle: null });
     accepts(AdminDevicesResponse, { devices: [deviceView(DEVICE)], nextCursor: null });
     accepts(AdminRevokeResponse, { revoked: 3 });
     accepts(AdminDeviceRevokeResponse, { revoked: 1, removed: true });

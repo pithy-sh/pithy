@@ -71,6 +71,9 @@ describe("ErrorPayload (the kit taxonomy)", () => {
       ["auth/handle_rejected", 400],
       ["auth/handle_in_review", 400],
       ["auth/handle_cooldown", 409],
+      ["auth/handle_not_set", 409],
+      ["auth/handle_changed", 409],
+      ["auth/handle_none_free", 409],
       ["core/not_found", 404],
       ["core/conflict", 409],
       ["rate_limit/exceeded", 429],
@@ -285,7 +288,7 @@ describe("ExtendedErrorPayload (the adopter seam)", () => {
  * And the code itself also needs: the Spanish sentence in `packages/i18n/src/catalogs/es/errors.ts`,
  * and `bun run docs-catalog` to regenerate `docs/catalog.generated.json`.
  */
-const KIT_ERROR_CODE_COUNT = 193;
+const KIT_ERROR_CODE_COUNT = 196;
 
 /** One member of either kit union — the public projection or its `action`/`detail` twin. */
 type KitUnionMember = (typeof KitErrorPayload | typeof KitPublicErrorPayload)["options"][number];

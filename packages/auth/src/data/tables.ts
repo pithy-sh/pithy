@@ -8,7 +8,7 @@ import { AppAttestKey } from "./appAttestKey";
 import { AttestationChallenge } from "./attestationChallenge";
 import { Account, Jwks, RateLimit, Session, User, Verification } from "./betterAuth";
 import { Device } from "./device";
-import { HandleHold, UserHandle } from "./handle";
+import { HandleBlock, HandleHold, UserHandle } from "./handle";
 import { RotatedToken } from "./rotatedToken";
 import { UserLifecycleEvent } from "./userLifecycle";
 import { VerificationOutcome } from "./verificationOutcome";
@@ -47,12 +47,14 @@ export function authDatabase(d1: D1Database): AuthDatabase {
 }
 
 /**
- * The tables `auth({ handles })` adds: each account's handle, and the handles held after a change or an erasure.
+ * The tables `auth({ handles })` adds: each account's handle, the handles held after a change or an
+ * erasure, and the handles an operator blocked.
  * Declared and migrated only while handles are on.
  */
 export const authHandleTables = {
   pithyAuthHandles: UserHandle,
   pithyAuthHandleHolds: HandleHold,
+  pithyAuthHandleBlocks: HandleBlock,
 };
 export type AuthHandleTables = typeof authHandleTables;
 

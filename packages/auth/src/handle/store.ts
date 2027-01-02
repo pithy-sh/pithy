@@ -7,18 +7,19 @@ import type { ModerationVerdict } from "@pithy-sh/core/src/moderation/moderator"
 import { type CompiledQuery, sql } from "kysely";
 import { HandleHold, UserHandle } from "../data/handle";
 import type { HandleDatabase } from "../data/tables";
+import { blockOn, isBlocked } from "./blocks";
 import type { HandleSettings } from "./config";
 import { HandleCooldownError, HandleInReviewError, HandleRejectedError, HandleTakenError } from "./errors";
 import { assertHandleRule, foldHandle } from "./rule";
 
 /**
  * Reading and writing public handles: the rule, the moderator, the cooldown and the hold, over `pithy_auth_handles`
- * and `pithy_auth_handle_holds`.
+ * and `pithy_auth_handle_holds`. A handle an operator blocked is refused to everyone (`./blocks.ts`).
  *
- * A write is one `d1.batch()`, so it is one transaction: the stale holds go, the caller's own hold on the handle
- * they are taking back goes, the handle is written only while nobody else holds it, and the handle it replaces is
- * held for them only once it is. The unique index on the folded form refuses a second account the same handle,
- * whatever two requests race.
+ * A write is one `d1.batch()`, so it is one transaction. Each change to the caller's handle and holds carries the same
+ * condition: the account is still as it was read, nobody else holds the handle, and it is not blocked. So either every
+ * one lands or none does, whatever the caller, an operator or anybody else does meanwhile. The unique index on the
+ * folded form refuses a second account the same handle, whatever two requests race.
  */
 
 const HOUR = 3_600_000;
@@ -53,23 +54,28 @@ function changeableAt(changedAt: Date | null, settings: HandleSettings, now: Dat
   return next.getTime() > now.getTime() ? next : null;
 }
 
-function prepared(d1: D1Database, compiled: CompiledQuery): D1PreparedStatement {
+/** Bind a compiled statement to D1, so it can join a `batch`. */
+export function prepared(d1: D1Database, compiled: CompiledQuery): D1PreparedStatement {
   return d1.prepare(compiled.sql).bind(...(compiled.parameters as unknown[]));
 }
 
-async function currentHandle(db: HandleDatabase, userId: string): Promise<UserHandle | null> {
+/** The handle row of one account, or null when it has none. */
+export async function currentHandle(db: HandleDatabase, userId: string): Promise<UserHandle | null> {
   const row = await db.selectFrom("pithyAuthHandles").selectAll().where("userId", "=", userId).executeTakeFirst();
   return row ? UserHandle.parse(row) : null;
 }
 
+/** The hold on a folded handle that has not ended at `now`, as a query to read or to guard a write with. */
+export function liveHoldOn(db: HandleDatabase, folded: string, now: Date) {
+  return db
+    .selectFrom("pithyAuthHandleHolds")
+    .where("folded", "=", folded)
+    .where("expiresAt", ">", SQLiteDate.encode(now));
+}
+
 /** The hold on a folded handle that has not ended at `now`, or null. */
 async function liveHold(db: HandleDatabase, folded: string, now: Date): Promise<HandleHold | null> {
-  const row = await db
-    .selectFrom("pithyAuthHandleHolds")
-    .selectAll()
-    .where("folded", "=", folded)
-    .where("expiresAt", ">", SQLiteDate.encode(now))
-    .executeTakeFirst();
+  const row = await liveHoldOn(db, folded, now).selectAll().executeTakeFirst();
   return row ? HandleHold.parse(row) : null;
 }
 
@@ -96,6 +102,9 @@ export async function readOwnHandle(
  * A take-back undoes the change, and nothing more. The handle it gives up is held for nobody, and only until the hold
  * it took back would have ended, so it cannot be taken back in turn: switching back and forth is refused, no take-back
  * renews a hold, and an account never keeps more than the one handle its last change gave up.
+ *
+ * After an operator's reset one change is free, whether it is a new handle or a take-back, and it starts the cooldown.
+ * A blocked handle is taken, for its previous owner too.
  */
 export async function setHandle(db: HandleDatabase, d1: D1Database, input: SetHandleInput): Promise<OwnHandle> {
   const { userId, handle, settings, now } = input;
@@ -105,6 +114,7 @@ export async function setHandle(db: HandleDatabase, d1: D1Database, input: SetHa
   if (current?.handle === handle) {
     return { handle, changeableAt: changeableAt(current.changedAt, settings, now) };
   }
+  if (await isBlocked(db, folded)) throw new HandleTakenError({ detail: `folded handle "${folded}" is blocked` });
   const hold = await liveHold(db, folded, now);
   /** The caller's own hold on the handle they are taking back, or null when this is no take-back. */
   const reclaimed = hold?.userId === userId ? hold : null;
@@ -133,21 +143,16 @@ export async function setHandle(db: HandleDatabase, d1: D1Database, input: SetHa
   }
 
   const at = SQLiteDate.encode(now);
-  const changedAt = current === null ? null : reclaim ? current.changedAt : now;
+  const changedAt = current === null ? null : reclaim ? (current.changedAt ?? now) : now;
   const encodedChangedAt = changedAt === null ? null : SQLiteDate.encode(changedAt);
-  const unheld = db
-    .selectFrom("pithyAuthHandleHolds")
+  const heldByAnother = liveHoldOn(db, folded, now)
     .select("folded")
-    .where("folded", "=", folded)
-    .where("expiresAt", ">", at);
-  const write = current
-    ? db
-        .updateTable("pithyAuthHandles")
-        .set({ handle, folded, changedAt: encodedChangedAt })
-        .where("userId", "=", userId)
-        .where("folded", "=", current.folded)
-        .where(({ not, exists }) => not(exists(unheld)))
-    : db
+    .where(({ or, eb }) => or([eb("userId", "is", null), eb("userId", "!=", userId)]));
+  const blocked = blockOn(db, folded);
+  const statements = [db.deleteFrom("pithyAuthHandleHolds").where("expiresAt", "<=", at).compile()];
+  if (current === null) {
+    statements.push(
+      db
         .insertInto("pithyAuthHandles")
         .columns(["userId", "handle", "folded", "setAt", "changedAt"])
         .expression(
@@ -159,40 +164,74 @@ export async function setHandle(db: HandleDatabase, d1: D1Database, input: SetHa
               sql<number>`${at}`.as("setAt"),
               sql<null>`null`.as("changedAt"),
             ])
-            .where(({ not, exists }) => not(exists(unheld))),
-        );
-  const statements = [
-    db.deleteFrom("pithyAuthHandleHolds").where("expiresAt", "<=", at),
-    db.deleteFrom("pithyAuthHandleHolds").where("folded", "=", folded).where("userId", "=", userId),
-    write,
-  ].map((query) => prepared(d1, query.compile()));
-  if (current && current.folded !== folded) {
-    // A change holds what it gives up for its owner, for the cooldown. A take-back holds it for nobody, until the
-    // hold it took back would have ended: renewing it, or holding it for the owner, would let them switch forever.
-    const heldFor = reclaim ? null : userId;
-    const expiresAt = SQLiteDate.encode(reclaimed ? reclaimed.expiresAt : new Date(now.getTime() + cooldown(settings)));
-    const holdGivenUp = db
-      .insertInto("pithyAuthHandleHolds")
-      .columns(["folded", "userId", "expiresAt"])
-      .expression(
+            .where(({ and, not, exists }) => and([not(exists(heldByAnother)), not(exists(blocked))])),
+        )
+        .compile(),
+    );
+  } else {
+    // The account as it was read, while the handle is free to it. `changedAt` is part of it, because a change of case
+    // keeps the folded form and still spends the change.
+    const allowed = db
+      .selectFrom("pithyAuthHandles")
+      .where("userId", "=", userId)
+      .where("handle", "=", current.handle)
+      .where("changedAt", "is", current.changedAt === null ? null : SQLiteDate.encode(current.changedAt))
+      .where(({ and, not, exists }) => and([not(exists(heldByAnother)), not(exists(blocked))]));
+    const stillAllowed = allowed.select("folded");
+    statements.push(
+      reclaim
+        ? db
+            .deleteFrom("pithyAuthHandleHolds")
+            .where("folded", "=", folded)
+            .where("userId", "=", userId)
+            .where(({ exists }) => exists(stillAllowed))
+            .compile()
+        : // A reset leaves the account the handle it gave up before. Once it spends its free change on another, that one
+          // is no longer its own to take back, or the take-back would be a second free change.
+          db
+            .updateTable("pithyAuthHandleHolds")
+            .set({ userId: null })
+            .where("userId", "=", userId)
+            .where(({ exists }) => exists(stillAllowed))
+            .compile(),
+    );
+    if (current.folded !== folded) {
+      // A change holds what it gives up for its owner, for the cooldown. A take-back holds it for nobody, until the
+      // hold it took back would have ended: renewing it, or holding it for the owner, would let them switch forever.
+      const heldFor = reclaim ? null : userId;
+      const expiresAt = SQLiteDate.encode(
+        reclaimed ? reclaimed.expiresAt : new Date(now.getTime() + cooldown(settings)),
+      );
+      statements.push(
         db
-          .selectFrom("pithyAuthHandles")
-          .select([
-            sql<string>`${current.folded}`.as("folded"),
-            sql<string | null>`${heldFor}`.as("userId"),
-            sql<number>`${expiresAt}`.as("expiresAt"),
-          ])
-          .where("userId", "=", userId)
-          .where("folded", "=", folded),
-      )
-      .onConflict((conflict) => conflict.column("folded").doUpdateSet({ userId: heldFor, expiresAt }));
-    statements.push(prepared(d1, holdGivenUp.compile()));
+          .insertInto("pithyAuthHandleHolds")
+          .columns(["folded", "userId", "expiresAt"])
+          .expression(
+            allowed.select([
+              "folded",
+              sql<string | null>`${heldFor}`.as("userId"),
+              sql<number>`${expiresAt}`.as("expiresAt"),
+            ]),
+          )
+          .onConflict((conflict) => conflict.column("folded").doUpdateSet({ userId: heldFor, expiresAt }))
+          .compile(),
+      );
+    }
+    // Last, because it ends the condition the others carry.
+    statements.push(
+      db
+        .updateTable("pithyAuthHandles")
+        .set({ handle, folded, changedAt: encodedChangedAt })
+        .where("userId", "=", userId)
+        .where(({ exists }) => exists(stillAllowed))
+        .compile(),
+    );
   }
 
   let written: number;
   try {
-    const results = await d1.batch(statements);
-    written = results[2]?.meta.changes ?? 0;
+    const results = await d1.batch(statements.map((statement) => prepared(d1, statement)));
+    written = results.at(-1)?.meta.changes ?? 0;
   } catch (error) {
     if (error instanceof Error && /UNIQUE/.test(error.message)) {
       throw new HandleTakenError({ detail: `folded handle "${folded}" was taken by a concurrent write` });
@@ -205,7 +244,10 @@ export async function setHandle(db: HandleDatabase, d1: D1Database, input: SetHa
   return { handle, changeableAt: changeableAt(changedAt, settings, now) };
 }
 
-/** Whether a handle is taken: its owner's handle as shown, or the asked handle marked held, or null when free. */
+/**
+ * Whether a handle is taken: its owner's handle as shown, or the asked handle marked held, or null when free. A
+ * blocked handle answers as a held one does.
+ */
 export async function lookupHandle(
   db: HandleDatabase,
   handle: string,
@@ -214,7 +256,21 @@ export async function lookupHandle(
   const folded = foldHandle(handle);
   const row = await db.selectFrom("pithyAuthHandles").select("handle").where("folded", "=", folded).executeTakeFirst();
   if (row) return { handle: row.handle, held: false };
-  return (await liveHold(db, folded, now)) ? { handle, held: true } : null;
+  const [hold, blocked] = await Promise.all([liveHold(db, folded, now), isBlocked(db, folded)]);
+  return hold || blocked ? { handle, held: true } : null;
+}
+
+/** Who shows a handle, folded as uniqueness folds it, or null when nobody does. For an operator, never a player. */
+export async function findByHandle(
+  db: HandleDatabase,
+  handle: string,
+): Promise<{ userId: string; handle: string } | null> {
+  const row = await db
+    .selectFrom("pithyAuthHandles")
+    .select(["userId", "handle"])
+    .where("folded", "=", foldHandle(handle))
+    .executeTakeFirst();
+  return row ?? null;
 }
 
 /** Each id's handle, for every id that has one. */
@@ -240,7 +296,10 @@ export interface HandleExport {
   held: { folded: string; expiresAt: string }[];
 }
 
-/** An account's handle, when it was set and changed, and every hold kept for it; null when it has none. */
+/**
+ * An account's handle, when it was set and changed, and every handle held for it to take back; null when it has none.
+ * A blocked handle cannot be taken back, so it is not among them.
+ */
 export async function exportHandle(db: HandleDatabase, userId: string): Promise<HandleExport | null> {
   const current = await currentHandle(db, userId);
   if (!current) return null;
@@ -248,6 +307,7 @@ export async function exportHandle(db: HandleDatabase, userId: string): Promise<
     .selectFrom("pithyAuthHandleHolds")
     .selectAll()
     .where("userId", "=", userId)
+    .where("folded", "not in", db.selectFrom("pithyAuthHandleBlocks").select("folded"))
     .orderBy("folded", "asc")
     .execute();
   return {
@@ -263,7 +323,8 @@ export async function exportHandle(db: HandleDatabase, userId: string): Promise<
 
 /**
  * The statements that erase an account's handle, for the purge's one batch: every hold kept for it loses its owner,
- * its handle is held for nobody for the cooldown, and its handle row goes. No row names the account after them.
+ * its handle is held for nobody for the cooldown, and its handle row goes. No row names the account after them. A block
+ * names no account, so it stays.
  */
 export function eraseHandleStatements(
   db: HandleDatabase,

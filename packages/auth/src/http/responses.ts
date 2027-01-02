@@ -191,6 +191,13 @@ export const AdminUserResponse = z
     ),
     sessions: boundedList(AdminSessionView, "Their live sessions, newest first, bounded."),
     devices: boundedList(AdminDeviceView, "Their registered devices, most recently seen first, bounded."),
+    handle: z
+      .string()
+      .nullable()
+      .optional()
+      .describe(
+        "Their public handle as they typed it, or null when they have none. Absent when handles are off, when it could not be read, and when the Worker predates the field.",
+      ),
   })
   .describe(
     "One user with their live sessions, registered devices, and linked providers. The user is the subject and its absence is a 404; the three lists are contributors, and one that will not read costs its own list and not the page (#380).",
@@ -742,8 +749,57 @@ export const HandleLookupResponse = z
     held: z
       .boolean()
       .describe(
-        "True when nobody shows the handle and it is not free: it was given up or its account erased, and it is held until the cooldown ends.",
+        "True when nobody shows the handle and it is not free: it was given up, its account was erased, or an operator blocked it. Which of them is not said.",
       ),
   })
   .describe("The handle is taken.");
 export type HandleLookupResponse = z.output<typeof HandleLookupResponse>;
+
+/** `POST {base}/admin/handles/lookup` on a hit. A miss is 404 `core/not_found`. */
+export const AdminHandleLookupResponse = z
+  .object({
+    user: AdminUserView.describe("The user who shows the handle."),
+    handle: z.string().describe("The handle as they typed it. A reset names it exactly this way."),
+  })
+  .describe("The user who shows a handle.");
+export type AdminHandleLookupResponse = z.output<typeof AdminHandleLookupResponse>;
+
+/** One blocked handle, as a management client sees it. Nobody is named: the block does not know whose it was. */
+export const AdminHandleBlockView = z
+  .object({
+    handle: z.string().describe("The handle as its user showed it when it was blocked."),
+    reason: z.string().describe("Why it was blocked, in the operator's words."),
+    blockedAt: z.iso.datetime().describe("When it was blocked, ISO-8601."),
+  })
+  .describe("One blocked handle. Nobody can take it, or one that folds to the same form.");
+export type AdminHandleBlockView = z.output<typeof AdminHandleBlockView>;
+
+/** `GET {base}/admin/handles/blocks`. */
+export const AdminHandleBlocksResponse = z
+  .object({
+    blocks: z.array(AdminHandleBlockView).describe("The page, newest first."),
+    nextCursor: NextCursor,
+  })
+  .describe("A page of the blocked handles.");
+export type AdminHandleBlocksResponse = z.output<typeof AdminHandleBlocksResponse>;
+
+/** `POST {base}/admin/handles/unblock`. */
+export const AdminHandleUnblockResponse = z
+  .object({
+    handle: z.string().describe("The handle as it was blocked, or as asked when it was not."),
+    outcome: z
+      .enum(["unblocked", "unchanged"])
+      .describe("`unblocked` when this call lifted a block; `unchanged` when the handle was not blocked."),
+  })
+  .describe("The handle is not blocked.");
+export type AdminHandleUnblockResponse = z.output<typeof AdminHandleUnblockResponse>;
+
+/** `POST {base}/admin/users/:userId/handle/reset`. */
+export const AdminHandleResetResponse = z
+  .object({
+    userId: z.string().describe("The user whose handle was reset."),
+    handle: z.string().describe("The random handle they have now. They can change it at once."),
+    blocked: z.string().describe("The handle that was taken away, blocked until an operator unblocks it."),
+  })
+  .describe("A handle reset: what the user has now, and what is blocked.");
+export type AdminHandleResetResponse = z.output<typeof AdminHandleResetResponse>;

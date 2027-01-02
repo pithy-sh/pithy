@@ -4,6 +4,7 @@
 import type { PurgeExportEntry } from "@pithy-sh/core/src/capability/purge";
 import type { Account, Session, User } from "../data/betterAuth";
 import type { Device } from "../data/device";
+import type { HandleBlock } from "../data/handle";
 import type { UserLifecycleEvent } from "../data/userLifecycle";
 import { type VerificationOutcome, verificationStateAt } from "../data/verificationOutcome";
 import type { HandleExport } from "../handle/store";
@@ -18,6 +19,7 @@ import type {
 import type {
   AccountDeleteResponse,
   AdminDeviceView,
+  AdminHandleBlockView,
   AdminSessionView,
   AdminUserDeleteResponse,
   AdminUserExportResponse,
@@ -219,6 +221,11 @@ export function restorationView(userId: string, result: RestoreTransition): Admi
 /** The self-service deletion projection. */
 export function accountDeletionView(result: DeleteTransition): AccountDeleteResponse {
   return { state: "deleted", purgeAfter: result.purgeAfter.toISOString(), mailed: result.mailed };
+}
+
+/** One blocked handle, without the folded form uniqueness is judged by. */
+export function handleBlockView(block: HandleBlock): AdminHandleBlockView {
+  return { handle: block.handle, reason: block.reason, blockedAt: block.blockedAt.toISOString() };
 }
 
 /** A date as the wire carries it, or null. */

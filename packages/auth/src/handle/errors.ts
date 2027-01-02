@@ -101,3 +101,45 @@ export class HandleCooldownError extends PithyError {
     });
   }
 }
+
+/** `auth/handle_not_set` (409): an operator asked to reset the handle of an account that has none. */
+export class HandleNotSetError extends PithyError {
+  constructor(args: HandleErrorArgs = {}) {
+    super({
+      code: "auth/handle_not_set",
+      status: 409,
+      message: args.message ?? "That user has no handle.",
+      action: args.action,
+      detail: args.detail,
+      params: args.params,
+    });
+  }
+}
+
+/** `auth/handle_changed` (409): the account no longer has the handle an operator asked to reset. */
+export class HandleChangedError extends PithyError {
+  constructor(args: HandleErrorArgs = {}) {
+    super({
+      code: "auth/handle_changed",
+      status: 409,
+      message: args.message ?? "That user's handle has changed. Read it again.",
+      action: args.action,
+      detail: args.detail,
+      params: args.params,
+    });
+  }
+}
+
+/** `auth/handle_none_free` (409): a reset found no free handle inside the configured length range. */
+export class HandleNoneFreeError extends PithyError {
+  constructor(args: HandleErrorArgs = {}) {
+    super({
+      code: "auth/handle_none_free",
+      status: 409,
+      message: args.message ?? "No free handle was found to give that user. Nothing changed.",
+      action: args.action ?? "Raise `handles.maxLength` in `auth()`, then reset the handle again.",
+      detail: args.detail,
+      params: args.params,
+    });
+  }
+}

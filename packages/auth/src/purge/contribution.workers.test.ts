@@ -32,6 +32,7 @@ const TABLES = [
   "pithy_auth_app_attest_keys",
   "pithy_auth_attestation_challenges",
   "pithy_auth_devices",
+  "pithy_auth_handle_blocks",
   "pithy_auth_handle_holds",
   "pithy_auth_handles",
   "pithy_auth_jwks",

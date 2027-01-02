@@ -138,13 +138,13 @@ Guest sign-in is always gated: a native app attests, and a web page solves Turns
 
 ## Public handles
 
-`auth({ handles: true })` gives each player a unique public handle, the name other players see beside a score. It is off by default, and with it off nothing changes: no table, no migration, no route. On, it adds one migration (`pithy_auth_handles` and `pithy_auth_handle_holds`), three routes, and fills core's `PublicIdentity` seam, `c.var.publicIdentity`, which resolves a batch of user ids to handles in one call. A capability reads handles through that seam, never through auth: `@pithy-sh/leaderboard` returns them beside each entry with `include=handle`.
+`auth({ handles: true })` gives each player a unique public handle, the name other players see beside a score. It is off by default, and with it off nothing changes: no table, no migration, no route. On, it adds two migrations (`pithy_auth_handles` and `pithy_auth_handle_holds`, then `pithy_auth_handle_blocks`), three routes for players, four for an operator, and fills core's `PublicIdentity` seam, `c.var.publicIdentity`, which resolves a batch of user ids to handles in one call. A capability reads handles through that seam, never through auth: `@pithy-sh/leaderboard` returns them beside each entry with `include=handle`.
 
 A handle is 3 to 20 characters: ASCII letters, digits, `_` and `-`, starting with a letter or a digit. A handle outside the length is `auth/handle_length`, with `params.minLength` and `params.maxLength`; a character outside the rule is `auth/handle_charset`. It is unique after folding case and the ASCII look-alikes (`0` as `o`; `1`, `l` and `i` as one; `rn` and `m` as one; `vv` and `w` as one, wherever they fall, so `vw`, `wv` and `vvv` are one handle), so `Bob` and `b0b` cannot both be held, and a taken one is `auth/handle_taken` (409). The folded form is what the unique index holds; the handle as typed is what everyone sees.
 
 Every write is checked by the text moderator, `c.var.moderator`, as a `handle` ([`docs/MODERATION.md`](../../docs/MODERATION.md)). `reject` is `auth/handle_rejected`, with the moderator's reason in `params.reason`. `review` leaves the handle as it was and answers `auth/handle_in_review`, so a client can ask for another.
 
-The first set is free. After it, a handle changes at most once per cooldown, 24 hours by default; a change inside it is `auth/handle_cooldown` (409), with `params.changeableAt`. A handle given up by a change is held for the cooldown: its previous owner can take it back inside the hold, at any time, and nobody else can claim it. A take-back undoes the change and nothing more: the handle it gives up is held for nobody until the hold it took back would have ended, so it cannot be taken back in turn, and switching back and forth is `auth/handle_taken`. A handle freed by an account's erasure is held for the same window with no owner; the hold keeps only the folded handle and its expiry.
+The first set is free. After it, a handle changes at most once per cooldown, 24 hours by default; a change inside it is `auth/handle_cooldown` (409), with `params.changeableAt`. A handle given up by a change is held for the cooldown: its previous owner can take it back inside the hold, at any time, and nobody else can claim it. An operator's reset is the one exception, [below](#reset-an-abusive-handle). A take-back undoes the change and nothing more: the handle it gives up is held for nobody until the hold it took back would have ended, so it cannot be taken back in turn, and switching back and forth is `auth/handle_taken`. A handle freed by an account's erasure is held for the same window with no owner; the hold keeps only the folded handle and its expiry.
 
 | Route | Verification | What it does |
 | --- | --- | --- |
@@ -154,7 +154,28 @@ The first set is free. After it, a handle changes at most once per cooldown, 24 
 
 The lookup is a `POST` because a handle is something a person typed, and a URL is written to every log between the client and the Worker. Its rate limit is its own Workers Rate Limiting binding, `ROUTE_RATE_LIMIT_30_PER_60S`: run `pithy worker sync` after turning handles on, or the Worker refuses auth's routes naming the missing binding.
 
-Configure the range and the cooldown with `handles: { minLength, maxLength, cooldownHours }`; `minLength` must not exceed `maxLength`, and neither may exceed 32. The account export carries the handle, when it was set and last changed, and the handles held for the account. The purge erases the handle and turns every hold the account had into an ownerless one, so no row names the person after it. Once the migration has run, keep `handles` on: `pithy migrate` refuses a migration set that no longer names one it applied.
+Configure the range and the cooldown with `handles: { minLength, maxLength, cooldownHours }`; `minLength` must not exceed `maxLength`, and neither may exceed 32. The account export carries the handle, when it was set and last changed, and the handles held for the account. The purge erases the handle and turns every hold the account had into an ownerless one, so no row names the person after it. Once the migrations have run, keep `handles` on: `pithy migrate` refuses a migration set that no longer names one it applied.
+
+**Upgrading with `handles` already on?** Run `pithy migrate --env <env>` before you deploy this version. It adds `pithy_auth_handle_blocks` (`0014_handle_blocks`), which the new code reads. `pithy deploy` counts pending migrations and never runs them. Until the table exists, setting a handle fails, and so do looking up one nobody shows, a reset, and auth's part of an account export.
+
+### Reset an abusive handle
+
+The moderator checks a handle when it is set. One that slips through stays until an operator acts on it. These routes are on the control plane, so they answer a signed management credential and never an app session. A new dashboard connection holds `auth:users:read` by default and never `auth:handles:moderate`, because that one writes: grant it by name, or with `--scope all`. A connection you already have needs it added the same way, with [`pithy dashboard connect --update`](../../docs/commands/dashboard.md) and every scope it should hold.
+
+| Route | Scope | What it does |
+| --- | --- | --- |
+| `POST /auth/admin/handles/lookup { handle }` | `auth:users:read` | Find the user who shows a handle, folded as uniqueness folds it. 404 `core/not_found` when nobody does. |
+| `POST /auth/admin/users/:userId/handle/reset { handle, reason }` | `auth:handles:moderate` | Give the user a random handle and block the old one. |
+| `GET /auth/admin/handles/blocks` | `auth:users:read` | The blocked handles, newest first, each with its reason. Paged with `cursor` and `limit`. |
+| `POST /auth/admin/handles/unblock { handle, reason }` | `auth:handles:moderate` | Free a blocked handle. `outcome` is `unchanged` when it was not blocked. |
+
+**The reset** replaces the handle with a random one, such as `player-4821`. Nobody types a name. Where `maxLength` leaves no room for that, it is random letters and digits. The body names the handle being reset, exactly as the user shows it: one they have changed since is `auth/handle_changed` (409), and a user with no handle is `auth/handle_not_set` (409). The new handle, the block and its reason are one transaction, so a refused reset changes nothing. `auth/handle_none_free` (409) means no random handle was free, which only a very short `maxLength` can reach.
+
+**The block** covers the old handle and every handle that folds to the same form. Setting one is `auth/handle_taken` for everyone, its previous owner included, and `POST /auth/handles/lookup` answers it as held. It lasts until an operator unblocks it. It holds no user id, so it stays when the account is purged, and so does its reason: leave the person's name out of it. Unblocking gives the handle back to nobody. Anyone can take it.
+
+**What the player sees.** Their handle is the random one everywhere, from the next `GET /auth/handle`. Any cooldown is cleared, so they can choose again at once; the change after that waits out the cooldown. A handle they gave up before the reset, and still hold, is theirs to take back as that one free change. If they choose another instead, they lose it: it stays held, for nobody, until its hold ends. The kit does not tell them why. Your app can, when the handle it reads is not the one it knew.
+
+`GET /auth/admin/users/:userId` carries the user's `handle`, null when they have none. A reset writes `auth/admin_handle_reset` to the audit trail with the operator, the reason and the user id, and an unblock writes `auth/admin_handle_unblocked` with the operator and the reason, and the handle when one was unblocked. A call to either that is refused after the scope check is recorded as `denied`, with its code. The reads are on the trail too: a lookup as `auth/admin_users_listed`, never with the handle, and the block list as `auth/admin_handle_blocks_listed`.
 
 ## Account lifecycle
 

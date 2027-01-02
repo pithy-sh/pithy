@@ -13,6 +13,7 @@ import { kitCapabilities } from "./kitDocument";
  */
 const PUBLISHED: Readonly<Record<Exclude<ScopeKind, "reads">, readonly string[]>> = {
   writes: [
+    "auth:handles:moderate",
     "auth:users:suspend",
     "leaderboard:entries:moderate",
     "matchmaking:queues:moderate",

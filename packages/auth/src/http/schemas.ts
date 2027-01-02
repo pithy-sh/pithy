@@ -443,3 +443,45 @@ export const LookupHandleBody = z
   .object({ handle: HandleText.describe("The handle to look up. Case and ASCII look-alikes are folded.") })
   .describe("A handle to check.");
 export type LookupHandleBody = z.output<typeof LookupHandleBody>;
+
+/** The body of `POST /admin/handles/lookup`. In a body, because a handle is something a person typed. */
+export const AdminLookupHandleBody = z
+  .object({ handle: HandleText.describe("The handle to find. Case and ASCII look-alikes are folded.") })
+  .strict()
+  .describe("The handle whose user an operator is looking for.");
+export type AdminLookupHandleBody = z.output<typeof AdminLookupHandleBody>;
+
+/** The query of `GET /admin/handles/blocks`. */
+export const ListHandleBlocksQuery = z
+  .object({ cursor: PageCursorParam, limit: PageLimit })
+  .describe("The blocked handles: how many to return, and where to resume.");
+export type ListHandleBlocksQuery = z.output<typeof ListHandleBlocksQuery>;
+
+/** Why an operator acted on a handle. Free text, so it is in the body only. */
+const HandleReason = freeText(z.string().trim().min(1).max(MAX_REASON));
+
+/** The body of `POST /admin/users/:userId/handle/reset`. It takes no replacement: nobody types one. */
+export const ResetHandleBody = z
+  .object({
+    handle: HandleText.describe(
+      "The handle being reset, exactly as the user shows it. When they have changed it since, the reset is refused.",
+    ),
+    reason: HandleReason.describe(
+      "Why the handle is being taken away. Kept on the block and on the audit trail. The block outlives the account, so leave the person's name out of it.",
+    ),
+  })
+  .strict()
+  .describe("A handle reset: which handle, and why.");
+export type ResetHandleBody = z.output<typeof ResetHandleBody>;
+
+/** The body of `POST /admin/handles/unblock`. */
+export const UnblockHandleBody = z
+  .object({
+    handle: HandleText.describe(
+      "The handle to unblock. Case and ASCII look-alikes are folded, as the block folds them.",
+    ),
+    reason: HandleReason.describe("Why the handle is free again. Recorded on the audit trail."),
+  })
+  .strict()
+  .describe("A handle to unblock, and why.");
+export type UnblockHandleBody = z.output<typeof UnblockHandleBody>;

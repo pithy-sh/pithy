@@ -8,7 +8,7 @@ import { requireControlPlane } from "@pithy-sh/core/src/controlPlane/http/guard"
 import { MAX_PAGE_SIZE } from "@pithy-sh/core/src/data/cursor";
 import { InternalError, NotFoundError } from "@pithy-sh/core/src/error/pithyError";
 import { describeRoute } from "@pithy-sh/core/src/http/routeSpec";
-import { validate } from "@pithy-sh/core/src/http/validation";
+import { type InvalidRequestListener, validate } from "@pithy-sh/core/src/http/validation";
 import { composedTranslator } from "@pithy-sh/core/src/i18n/composed";
 import { workflowBindingFor } from "@pithy-sh/core/src/workflow/dispatch";
 import type { Context, Hono } from "hono";
@@ -28,8 +28,10 @@ import { AuthAuditActions } from "../audit/actions";
 import { correlation, emitControlPlaneAction } from "../audit/emit";
 import type { AuthWiring } from "../capability";
 import { resolveDb } from "../data/binding";
-import { authDatabase } from "../data/tables";
+import { authDatabase, handleDatabase } from "../data/tables";
 import { deleteDevice, deviceSessionTokens } from "../device/registry";
+import { handleSettings } from "../handle/config";
+import { handlesOf } from "../handle/store";
 import { listVerificationOutcomes, resolveVerificationWindow, verificationCounts } from "../ledger/read";
 import { auditedLifecycleCall, recordLifecycleRefusal } from "../lifecycle/audited";
 import { MAX_REASON } from "../lifecycle/reason";
@@ -98,7 +100,7 @@ import {
   verificationView,
 } from "./views";
 
-type Ctx = Context<PithyHonoEnv>;
+export type Ctx = Context<PithyHonoEnv>;
 
 /**
  * The control-plane admin surface: the reads a management dashboard's user panes resolve to, and the
@@ -117,6 +119,8 @@ type Ctx = Context<PithyHonoEnv>;
  *   DELETE {base}/admin/users/:userId                auth:users:delete     param + json: DeleteUserBody
  *   POST {base}/admin/users/:userId/restore          auth:users:delete     param + json: RestoreUserBody
  *   POST {base}/admin/users/:userId/export           auth:users:export     param + json: ExportUserBody
+ *
+ * `auth({ handles })` adds four more, in `handleAdminRoutes.ts`.
  *
  * ## Registered before the catch-all, or dead
  *
@@ -195,6 +199,20 @@ async function readWhole<T>(
 }
 
 /**
+ * One user's handle for the pane: null for none, and undefined where nothing was established — handles are off, or the
+ * read failed, which costs the handle and not the page.
+ */
+async function userHandle(c: Ctx, wiring: AuthWiring, userId: string): Promise<string | null | undefined> {
+  if (handleSettings(wiring.config.handles) === null) return undefined;
+  try {
+    const handles = await handlesOf(handleDatabase(resolveDb(c.env, wiring.config.database)), [userId]);
+    return handles.get(userId) ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The verified management client behind a control-plane call.
  *
  * `requireControlPlane()` has run on every route below, so a null context is a wiring mistake rather
@@ -202,7 +220,7 @@ async function readWhole<T>(
  * a management client has no user row and no session, and keeping the two accessors apart is what stops
  * a control-plane caller from being recorded as, or mistaken for, a user of this app.
  */
-function controlPlaneCaller(c: Ctx): ControlPlaneContext {
+export function controlPlaneCaller(c: Ctx): ControlPlaneContext {
   const caller = c.var.controlPlane;
   if (!caller) {
     throw new InternalError({
@@ -214,7 +232,7 @@ function controlPlaneCaller(c: Ctx): ControlPlaneContext {
 }
 
 /** The request correlation every admin audit event carries. */
-function context(c: Ctx): { ip?: string; userAgent?: string; requestId?: string } {
+export function context(c: Ctx): { ip?: string; userAgent?: string; requestId?: string } {
   return { ...correlation(c.req.raw.headers), requestId: c.req.header("cf-ray") };
 }
 
@@ -238,7 +256,7 @@ async function revokeTokens(c: Ctx, wiring: AuthWiring, tokens: readonly string[
  * The actor is the token's verified `sub` — which person at the dashboard — the same id every other admin
  * event records, so the trail and the history table name the same somebody.
  */
-function lifecycleCall(c: Ctx, wiring: AuthWiring, caller: ControlPlaneContext, userId: string, reason: string) {
+export function lifecycleCall(c: Ctx, wiring: AuthWiring, caller: ControlPlaneContext, userId: string, reason: string) {
   const correlated = context(c);
   return {
     deps: lifecycleDeps(c, wiring, { ...correlated, metadata: { connectionId: caller.connectionId } }),
@@ -249,18 +267,23 @@ function lifecycleCall(c: Ctx, wiring: AuthWiring, caller: ControlPlaneContext, 
   };
 }
 
+/** The reason a refused body carried, cut to the limit a reason has, or null when it carried none. */
+export function refusedReason(body: unknown): string | null {
+  const reason = body && typeof body === "object" ? (body as { reason?: unknown }).reason : undefined;
+  return typeof reason === "string" ? reason.slice(0, MAX_REASON) : null;
+}
+
 /**
- * A lifecycle route's body validator, which audits the bodies it refuses. Every call is on the trail,
+ * What records the bodies a lifecycle route's validator refuses. Every call is on the trail,
  * a refusal included, and a body the validator turns away never reaches `auditedLifecycleCall`. So it is
  * recorded here, as `denied` under the route's own action, with whatever reason the body carried — cut to the
  * reason's own limit, so a refused essay is not stored whole — and the 400 is thrown as before.
  */
-function lifecycleBody<Schema extends z.ZodType>(schema: Schema, action: string | ((body: unknown) => string)) {
-  return validate("json", schema, async (raw, error, body) => {
+export function recordRefusedBody(action: string | ((body: unknown) => string)): InvalidRequestListener {
+  return async (raw, error, body) => {
     // The route validated its `:userId` before its body, so it is readable here.
     const c = raw as Context<PithyHonoEnv, string, { out: { param: z.output<typeof UserIdParam> } }>;
     const caller = controlPlaneCaller(c);
-    const reason = body && typeof body === "object" ? (body as { reason?: unknown }).reason : undefined;
     await recordLifecycleRefusal(
       c.var.emit,
       {
@@ -268,14 +291,19 @@ function lifecycleBody<Schema extends z.ZodType>(schema: Schema, action: string 
         subject: caller.subject,
         connectionId: caller.connectionId,
         userId: c.req.valid("param").userId,
-        reason: typeof reason === "string" ? reason.slice(0, MAX_REASON) : null,
+        reason: refusedReason(body),
         ...context(c),
       },
       error,
       // Hono's own refusal of a body that is not JSON carries no code; the client sees this one.
       { code: "validation/invalid_input", outcome: "denied" },
     );
-  });
+  };
+}
+
+/** A lifecycle route's body validator, which audits the bodies it refuses. */
+function lifecycleBody<Schema extends z.ZodType>(schema: Schema, action: string | ((body: unknown) => string)) {
+  return validate("json", schema, recordRefusedBody(action));
 }
 
 /**
@@ -420,7 +448,7 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
     app.get(
       `${base}/admin/users/:userId`,
       describeRoute({
-        summary: "Read one user with their sessions, devices and linked providers.",
+        summary: "Read one user with their sessions, devices, linked providers and handle.",
         verification: "control-plane",
         scopes: [AUTH_USERS_READ_SCOPE],
         responses: { 200: AdminUserResponse },
@@ -442,10 +470,11 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
         // Each read is guarded on its own: they are three independent tables, and one that will not read
         // must not take the user and the other two lists with it, on the pane a support agent opens when an
         // account is already in trouble. Still concurrent: the guard is inside each arm.
-        const [sessions, devices, providers] = await Promise.all([
+        const [sessions, devices, providers, handle] = await Promise.all([
           readBounded(() => listUserSessions(database, userId, MAX_PAGE_SIZE), sessionView),
           readBounded(() => listUserDevices(database, userId, MAX_PAGE_SIZE), deviceView),
           readWhole(() => userProviders(database, userId)),
+          userHandle(c, wiring, userId),
         ]);
 
         await emitControlPlaneAction(c.var.emit, {
@@ -468,6 +497,7 @@ export function registerAuthAdminRoutes(wiring: AuthWiring): (app: Hono<PithyHon
           providers,
           sessions,
           devices,
+          ...(handle === undefined ? {} : { handle }),
         } satisfies AdminUserResponse);
       },
     );

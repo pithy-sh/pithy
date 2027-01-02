@@ -1590,6 +1590,14 @@
       "remedy": "Run the `fix` command"
     },
     {
+      "code": "auth/handle_changed",
+      "status": 409,
+      "exitClass": "precondition",
+      "exit": 3,
+      "retryable": false,
+      "remedy": "Run the `fix` command"
+    },
+    {
       "code": "auth/handle_charset",
       "status": 400,
       "exitClass": "usage",
@@ -1620,6 +1628,22 @@
       "exit": 2,
       "retryable": false,
       "remedy": "Fix the call"
+    },
+    {
+      "code": "auth/handle_none_free",
+      "status": 409,
+      "exitClass": "precondition",
+      "exit": 3,
+      "retryable": false,
+      "remedy": "Run the `fix` command"
+    },
+    {
+      "code": "auth/handle_not_set",
+      "status": 409,
+      "exitClass": "precondition",
+      "exit": 3,
+      "retryable": false,
+      "remedy": "Run the `fix` command"
     },
     {
       "code": "auth/handle_rejected",
