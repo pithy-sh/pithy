@@ -5,10 +5,17 @@ import { defineCapability } from "@pithy-sh/core/src/capability/capability";
 import { featureResourceName, featureWorkerName } from "@pithy-sh/core/src/naming/feature";
 import { environmentScope } from "@pithy-sh/core/src/naming/provisionScope";
 import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { HOST_WORKERS } from "../capabilities/hostRegistry";
-import { featureHostNameLeaks, featureHostScripts, featureOwnedIds, hostedWorkflowEntries } from "./hosts";
+import {
+  featureHostCapabilities,
+  featureHostNameLeaks,
+  featureHostScripts,
+  featureOwnedIds,
+  hostedWorkflowEntries,
+} from "./hosts";
 
 /**
  * **What a feature host may be called.** Every account-wide name in a feature host's config is the
@@ -132,12 +139,29 @@ describe("featureHostNameLeaks", () => {
   });
 });
 
+describe("featureHostCapabilities", () => {
+  test("names leaderboard only when its config needs the rank worker", () => {
+    const board = { key: "daily-points", direction: "desc", window: "0 0 * * *" } as const;
+    expect(featureHostCapabilities([leaderboard({ boards: [{ ...board, retain: 7 }] })])).toEqual(["leaderboard"]);
+    expect(featureHostCapabilities([leaderboard({ boards: [board] })])).toEqual([]);
+  });
+});
+
 describe("featureHostScripts", () => {
   test("names a script for every host the registry knows, each the feature's own and each distinct", () => {
     const scripts = featureHostScripts({ project: "replay", issue: "643", slug: "feature-address" });
     expect(scripts.map((host) => host.capability)).toEqual(HOST_WORKERS.map((spec) => spec.capability));
     expect(new Set(scripts.map((host) => host.script)).size).toBe(scripts.length);
     for (const host of scripts) expect(host.script.startsWith("replay-f643-feature-address--")).toBe(true);
+  });
+
+  /** Destroy deletes these by name, whatever the config says by then, so a rank worker is never left running. */
+  test("names the rank worker, shared and owned, with no config read", () => {
+    const scripts = featureHostScripts({ project: "replay", issue: "958", slug: "owners" }, ["two"]);
+    expect(scripts.filter((host) => host.capability === "leaderboard").map((host) => host.script)).toEqual([
+      "replay-f958-owners--leaderboard",
+      "replay-f958-owners--two---leaderboard",
+    ]);
   });
 
   test("names each owning Worker's own script for every host beside the shared one", () => {

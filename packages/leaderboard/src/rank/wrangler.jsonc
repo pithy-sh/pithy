@@ -1,33 +1,16 @@
 {
-  // The leaderboard rank-refresh worker. This is a TEMPLATE, not a wrangler env-stanza file: the
-  // `<...>` placeholders and the cron are meant to be filled per environment from the adopter's
-  // `rank: { materialize }` setting, and each resolved config deployed with `wrangler deploy --config
-  // <resolved>`.
-  //
-  // **Nothing in the kit does that yet, and this file is not deployed by any command.**
-  // `cli/src/capabilities/hostRegistry.ts` leaves `@pithy-sh/leaderboard` out of `HOST_WORKERS`
-  // deliberately: the rank worker ships this template and a `RankRefreshWorkflow`, but no
-  // `resolveLeaderboardConfig` and no provisioner, so there is nothing to drive — and
-  // `hostRegistry.test.ts` pins that absence so it cannot become an oversight. Filling and deploying it
-  // is an adopter's own step today. This comment said otherwise for as long as the template has
-  // existed, which is the kind of claim that sends somebody looking for a command that was never
-  // written.
-  //
-  // It does NOT have to be its own worker. What the refresh actually needs is three things: the
-  // `RankRefreshWorkflow` class, a `scheduled()` handler that starts an instance, and a cron trigger.
-  // This template deploys them as a small dedicated worker by default — simplest, and isolated from the
-  // request path — but the same three pieces can be folded into the adopter's app worker instead. A cron
-  // trigger is the one hard requirement; a separate worker is not.
+  // The leaderboard rank worker. This is a TEMPLATE, not a wrangler env-stanza file: `pithy deploy` fills the
+  // `<...>` placeholders and the cron for one environment and deploys the result, and `pithy dev` runs the same
+  // template against the local database. Both do so only when the config needs the worker: a board or family
+  // sets `retain` or `retainDays`, or `rank` is `{ materialize }`. When the config stops needing it, the next
+  // `pithy deploy` deletes it.
   //
   // Why a Workflow rather than a plain scheduled pass: a Worker invocation is wall-clock bounded, which
   // once capped the refresh at ~64k entries per run. A Workflow step has unlimited wall-clock and burns
   // no CPU while awaiting D1, so a board of any size ranks across bounded, individually-durable steps
   // that checkpoint a keyset cursor. See `worker.entry.ts`.
-  // A placeholder, not the deployed name. When something does resolve this template it will compose
-  // `<project>-<env>-leaderboard` — `workflowHostName` in `core/src/workflow/naming.ts` is
-  // `<project>-<env>-<capability>`, so the project leads and the environment is second, never trailing
-  // and never `production`. Worker script names are account-scoped, which is what makes the project
-  // segment load-bearing: without it a second Pithy project's deploy overwrites this one's worker.
+  // A placeholder, not the deployed name. A deploy names it `<project>-<env>-leaderboard`, because Worker script
+  // names are account-wide and the project segment keeps two projects apart.
   "name": "pithy-leaderboard-rank",
   "main": "./worker.entry.ts",
   // The compatibility date every Worker in this repository runs on. Stated once in the repository
@@ -42,11 +25,10 @@
 
   // The app database. The same `DB` the routes write to — the rank column lives on the entries table, so
   // there is no second store to keep in step.
-  "d1_databases": [
-    { "binding": "DB", "database_name": "<filled-at-provision>", "database_id": "<filled-at-provision>" }
-  ],
+  "d1_databases": [{ "binding": "DB", "database_name": "pithy-app", "database_id": "<filled-at-provision>" }],
 
-  // The refresh Workflow this worker hosts and its own scheduled() handler starts.
+  // The refresh Workflow this worker hosts and its own scheduled() handler starts. A deploy names it
+  // `<project>-<env>-leaderboard-rank`.
   "workflows": [{ "binding": "RANK_REFRESH", "name": "pithy-leaderboard-rank", "class_name": "RankRefreshWorkflow" }],
 
   // The refresh cron. Resolved to the adopter's `rank: { materialize: <cron> }` schedule when set;
@@ -61,8 +43,8 @@
     // Optional. How long a held refresh lock stays valid before a crashed instance's lock is reclaimed,
     // in ms. Defaults to one hour — raise it only if a deployment refreshes boards that take longer than
     // that (well past the ~1M-player shard boundary). A whole number of milliseconds from 1 to 86400000;
-    // anything else is refused by name on the first fire rather than quietly removing the lock. See
-    // `rank/lock.ts`.
+    // anything else is refused by name on the first fire rather than quietly removing the lock. A deploy
+    // leaves it unset. See `rank/lock.ts`.
     // "LEADERBOARD_LOCK_STALE_MS": "3600000",
     "ENVIRONMENT": "<filled-at-provision>"
   }

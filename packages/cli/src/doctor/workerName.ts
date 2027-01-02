@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 import { basename } from "node:path";
+import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { kebab } from "@pithy-sh/core/src/naming/resource";
-import { HOST_WORKERS, hostWorkerFor } from "../capabilities/hostRegistry";
-import { loadProject } from "../project/config";
+import { HOST_WORKERS, type HostWorkerSpec, hostWorkerFor, takesSharedHostName } from "../capabilities/hostRegistry";
+import { composeFor } from "../project/composeFor";
+import { allCapabilities, loadProject } from "../project/config";
 import { environmentWorkerName } from "../project/scaffold";
 import { discoverWorkers, type WorkerTarget } from "../project/workers";
 import { readWranglerConfig } from "../project/wrangler";
@@ -64,6 +66,9 @@ export interface WorkerNameMismatch {
  *
  * `assertWorkerName` refuses to *create* such a worker. This is the same rule asked of a project that
  * already exists — a hand-written stanza, or a directory renamed before the refusal shipped.
+ *
+ * A host the configuration decides on, leaderboard's rank worker, takes its name only in an environment whose
+ * composition needs it. An `apps/leaderboard` in a project that needs none collides with nothing.
  */
 export interface ReservedWorkerName {
   /** The `apps/<dir>` basename whose config declares it. */
@@ -127,11 +132,12 @@ interface NamedWorkerConfig {
  * Worker joins this check the day it is registered; a literal list here would go stale silently, and the
  * failure it would let through is the one this check exists to find.
  */
-function environmentNameFindings(
+async function environmentNameFindings(
   worker: string,
   config: NamedWorkerConfig,
   project: string | null,
-): { reserved: ReservedWorkerName[]; convention: WorkerNameConvention | null } {
+  takesName: (spec: HostWorkerSpec, env: string) => Promise<boolean>,
+): Promise<{ reserved: ReservedWorkerName[]; convention: WorkerNameConvention | null }> {
   const reserved: ReservedWorkerName[] = [];
   const suffixed: WorkerNameConvention["environments"] = [];
   // No project name is no basis for either answer: both compose `<project>-<env>-…`, and a check that
@@ -159,13 +165,27 @@ function environmentNameFindings(
         });
       continue;
     }
-    const capability = HOST_WORKERS.map((spec) => spec.capability).find(
-      (name) => declared === environmentWorkerName(project, env, name),
-    );
-    if (capability !== undefined) reserved.push({ worker, env, name: declared, capability });
+    const spec = HOST_WORKERS.find((host) => declared === environmentWorkerName(project, env, host.capability));
+    if (spec !== undefined && (await takesName(spec, env)))
+      reserved.push({ worker, env, name: declared, capability: spec.capability });
   }
 
   return { reserved, convention: suffixed.length > 0 ? { worker, environments: suffixed } : null };
+}
+
+/**
+ * Every Worker's composition for one environment. A Worker whose config will not load composes nothing here: what it
+ * needs is unknown, and a clash is reported only when the project's files establish one.
+ */
+function compositionsFor(env: string, workers: readonly WorkerTarget[]) {
+  return composeFor(env, async (load) => {
+    const found: { dir: string; ownBindings?: readonly string[]; capabilities: Capability[] }[] = [];
+    for (const { dir, ownBindings } of workers) {
+      const capabilities = await load(dir).then(allCapabilities, () => []);
+      found.push({ dir, ...(ownBindings ? { ownBindings } : {}), capabilities });
+    }
+    return found;
+  });
 }
 
 /** Every environment's stanza: the top-level one (the dev environment) plus each `env.<name>`. */
@@ -241,6 +261,9 @@ export async function checkWorkerNames(projectDir: string): Promise<WorkerNameCh
   }
 
   const project = await configuredProject(projectDir);
+  // Composed only for a host the configuration decides on, whose name some stanza declares.
+  const takesName = async (spec: HostWorkerSpec, env: string): Promise<boolean> =>
+    takesSharedHostName(spec, spec.needed === undefined ? [] : await compositionsFor(env, workers));
   const mismatches: WorkerNameMismatch[] = [];
   const reserved: ReservedWorkerName[] = [];
   const convention: WorkerNameConvention[] = [];
@@ -265,7 +288,7 @@ export async function checkWorkerNames(projectDir: string): Promise<WorkerNameCh
       });
     }
     mismatches.push(...workerVarMismatches(worker, config));
-    const findings = environmentNameFindings(worker, config, project);
+    const findings = await environmentNameFindings(worker, config, project, takesName);
     reserved.push(...findings.reserved);
     if (findings.convention) convention.push(findings.convention);
   }

@@ -17,7 +17,7 @@ import { workflowHostName, workflowScriptName } from "@pithy-sh/core/src/workflo
 import { composeWorkflows } from "@pithy-sh/core/src/workflow/register";
 import { secretsWriteWorkflowName } from "@pithy-sh/secrets/src/manager/dispatcher";
 import { masterKeySecretName } from "@pithy-sh/secrets/src/provision/provisionSecrets";
-import { hostOwnerFor, hostWorkerFor } from "../capabilities/hostRegistry";
+import { hostOwnerFor, hostWorkerFor, hostWorkflowNames } from "../capabilities/hostRegistry";
 import { resolveWorkersFor } from "../project/composeFor";
 import { loadProject, requireProjectName } from "../project/config";
 import { projectCapabilities } from "../project/workerScope";
@@ -96,9 +96,7 @@ export async function featureNameShapes(sources: FeatureNameSources): Promise<Fe
       if (!owner) continue;
       const host = { ...scope.workflowHost, capability: capability.name, owner };
       add("worker", workflowHostName(host));
-      for (const entry of Object.values(composeWorkflows([capability]))) {
-        add("workflow", workflowScriptName({ ...host, job: entry.job }));
-      }
+      for (const name of hostWorkflowNames(spec, capability, host)) add("workflow", name);
       if (capability.name === "secrets") {
         add("workflow", secretsWriteWorkflowName(probe.project, FEATURE_ENVIRONMENT, probe, owner));
       }
@@ -109,6 +107,10 @@ export async function featureNameShapes(sources: FeatureNameSources): Promise<Fe
   for (const capability of sources.capabilities) {
     for (const entry of Object.values(composeWorkflows([capability]))) {
       add("workflow", workflowScriptName({ ...scope.workflowHost, capability: capability.name, job: entry.job }));
+    }
+    // And the ones only its kit host starts.
+    for (const job of hostWorkerFor(capability.name)?.jobs ?? []) {
+      add("workflow", workflowScriptName({ ...scope.workflowHost, capability: capability.name, job }));
     }
   }
   const registry = workerSecretRegistry(sources.capabilities);

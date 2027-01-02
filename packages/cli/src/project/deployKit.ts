@@ -3,14 +3,17 @@
 
 import { basename, dirname } from "node:path";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
-import { remedy as commandRemedy } from "@pithy-sh/core/src/cli/command";
+import { remedy as commandRemedy, isCommandPath, pithyCommand } from "@pithy-sh/core/src/cli/command";
 import { messageOf, PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { FEATURE_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import type { FeatureIdentity } from "@pithy-sh/core/src/naming/feature";
+import { featureWorkerScriptNames } from "@pithy-sh/core/src/naming/provisionScope";
 import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
+import { workflowHostName } from "@pithy-sh/core/src/workflow/naming";
 import { managerWorkerName, type OwnedVault } from "@pithy-sh/secrets/src/provision/resolveManagerConfig";
 import { parse } from "comment-json";
 import { z } from "zod";
+import type { CliAuditEmit } from "../audit/cliAudit";
 import { type AddPlan, addAction } from "../capabilities/addCommand";
 import { projectEncryptedColumns } from "../capabilities/encryptedColumns";
 import {
@@ -21,20 +24,25 @@ import {
   type RunHostDeploy,
 } from "../capabilities/hostDeploy";
 import { hostEntrySource } from "../capabilities/hostEntry";
-import { hostTemplatePath, readHostTemplate as readHostTemplateDefault } from "../capabilities/hostRegistry";
+import {
+  hostTemplatePath,
+  hostWorkflowNames,
+  readHostTemplate as readHostTemplateDefault,
+} from "../capabilities/hostRegistry";
+import { composable } from "../capabilities/hostWorkflows";
 import { resolveAdd } from "../capabilities/notComposed";
 import { capabilityProvisionRemedy } from "../capabilities/provisionCommand";
 import { ownedVaultOf } from "../capabilities/secretsOwner";
-import { cloudflareClients } from "../cloudflare/clients";
+import { cloudflareClients, cloudflareWorkflows } from "../cloudflare/clients";
 import { type CloudflareAccountSelection, cloudflareAccountConfirmation, cloudflareEnv } from "../cloudflare/config";
-import { discoverHostWorkers, type HostWorker, hostWorkerDir } from "../dev/hostWorkers";
+import { discoverHostWorkers, type HostWorker, hostWorkerDir, type LeftoverHost } from "../dev/hostWorkers";
 import {
   assertNoFeatureHostCollision,
   type FeatureOwnedIds,
   featureHostNameLeaks,
   featureOwnedIds,
 } from "../feature/hosts";
-import type { ReadWorkerVars, WriteWorkerVar } from "../provision/deployStamp";
+import { type ReadWorkerVars, readDeployedStamp, type WriteWorkerVar } from "../provision/deployStamp";
 import { isSourceEnvironment, wranglerConfigPath } from "../provision/featureConfig";
 import { provisionRemedy } from "../provision/provisionFix";
 import { cloudflareProvisioners } from "../provision/resources";
@@ -42,6 +50,7 @@ import { settleStep } from "../terminal/progress";
 import { red } from "../terminal/style";
 import { workersVarsReader, workersVarWriter } from "./accountVars";
 import { loadWorkerConfig, loadWorkerDomains, type WorkerConfig } from "./config";
+import { type LeftoverAccount, removeLeftoverHost } from "./leftoverHost";
 import { readOptionalFile } from "./readOptionalFile";
 import { type AddressStanza, inheritAddressKeys, resolveWorkerAddress } from "./workerAddress";
 import { workerDirName } from "./workerIdentity";
@@ -56,6 +65,11 @@ import { readOptionalWranglerConfig } from "./wrangler";
  * that owns a binding such a host binds. `pithy <capability> provision` also creates buckets, namespaces,
  * databases, secrets and Email Routing rules, which nobody wants on every merge; without this pass those Workers
  * would go stale, silently, holding a theme and a base URL and a locale catalog from the day they were provisioned.
+ *
+ * **It deletes one thing: a kit Worker the config no longer needs.** Leaderboard's rank worker is wanted only while a
+ * board sets a retention limit or materializes its rank, and a worker left running after that keeps deleting windows
+ * by the last config it was given. {@link removeLeftovers} finds it by its exact name, and deletes it only when the
+ * deployed script says it is the kit's.
  *
  * **This creates nothing.** Every binding id it needs is read off the project's own tracked
  * `wrangler.jsonc` files — the same read `assertEnvironmentProvisioned` makes — and the two
@@ -72,7 +86,8 @@ import { readOptionalWranglerConfig } from "./wrangler";
  *
  * **And the configuration is the adopter's, from that same discovery.** Reading `apps/` yields the
  * composed `Capability` objects, not just their names, so each host resolves against the project's own
- * `media({ basePath })` or `vector({ indexes })` — byte-identical to what
+ * `media({ basePath })` or `vector({ indexes })`, composed for the environment being deployed, so a
+ * config that varies by environment ships that environment's half. For one that does not, it is byte-identical to what
  * `pithy <capability> provision` would deploy. `hostConfigParity.test.ts` holds the two paths equal, so neither
  * overwrites the other's configuration of the same Worker.
  *
@@ -95,11 +110,17 @@ export const KitWorkerDeploy = z
       ),
     worker: z.string().nullable().describe("The deployed script name, or `null` when none was derived."),
     outcome: z
-      .enum(["deployed", "unchanged", "skipped", "failed"])
+      .enum(["deployed", "unchanged", "deleted", "skipped", "failed"])
       .describe(
-        "`deployed` — wrangler ran. `unchanged` — the stamp matched, so it did not. `skipped` — this project cannot deploy it yet, and the reason names what to run. `failed` — it was attempted and did not work.",
+        "`deployed` — wrangler ran. `unchanged` — the stamp matched, so it did not. `deleted` — the config no longer needs it, so this run deleted it and its Workflows. `skipped` — this project cannot deploy it yet, and the reason names what to run. `failed` — it was attempted and did not work.",
       ),
     reason: z.string().describe("One sentence. Never empty: an outcome nobody can explain is a failure."),
+    prunes: z
+      .array(z.string().describe("One board or family and its rule, such as `daily-points keeps 7 windows`."))
+      .optional()
+      .describe(
+        "What the Worker this run uploaded deletes on its first run, one line per rule: everything past each limit, for good. Present only when that Worker prunes and the run did not find it already there, deployed in full.",
+      ),
   })
   .describe("What one kit Worker's deploy did.");
 export type KitWorkerDeploy = z.infer<typeof KitWorkerDeploy>;
@@ -126,6 +147,22 @@ export interface KitDeployReport {
    * `deployed` says an upload happened. The rows that remain are the outcomes a run reaches without one.
    */
   planned?: PlannedKitUpload[];
+  /** Under `dryRun` only, and only when there is one: each Worker the run would delete, and why. */
+  deletions?: PlannedKitDeletion[];
+}
+
+/** One kit Worker `pithy deploy --dry-run` would delete, because the config no longer needs it. */
+export interface PlannedKitDeletion {
+  /** The capability that owned the Worker. */
+  capability: string;
+  /** The `apps/<owner>` Worker it was the own host of, when it was one. */
+  owner?: string;
+  /** The script it would delete. */
+  worker: string;
+  /** The Workflows it would delete with it. */
+  workflows: string[];
+  /** The sentence the run would print beside `deleted`. */
+  reason: string;
 }
 
 /** One kit Worker `pithy deploy --dry-run` would upload. */
@@ -138,6 +175,8 @@ export interface PlannedKitUpload {
   worker: string;
   /** The sentence the run would print beside `deployed`. */
   reason: string;
+  /** What the Worker would delete on its first run, when it prunes and was not found already there. */
+  prunes?: string[];
 }
 
 /** Options for {@link deployKitWorkers}. */
@@ -214,6 +253,13 @@ export interface DeployKitOptions {
    * checked.
    */
   sharedVaultId?: () => Promise<string | undefined>;
+  /**
+   * Test seam: the account a host the config no longer needs is looked for on. Defaults to the resolved credentials'.
+   * With none, such a host is a skipped row saying it was not checked.
+   */
+  leftoverAccount?: LeftoverAccount;
+  /** Records each Worker and Workflow this run deletes. Omitted, nothing is recorded. */
+  audit?: CliAuditEmit;
 }
 
 /** Whether the Secrets Store `storeId` holds an entry named `name`. A read: it never writes. */
@@ -404,12 +450,14 @@ export async function deployKitWorkers(options: DeployKitOptions): Promise<KitDe
   const workers: KitWorkerDeploy[] = [];
   const problems: string[] = [];
   const planned: PlannedKitUpload[] = [];
+  const deletions: PlannedKitDeletion[] = [];
   try {
-    await runKitDeploy(options, { rows: workers, problems, planned });
+    await runKitDeploy(options, { rows: workers, problems, planned, deletions });
   } catch (error) {
     problems.push(failureReason(error));
   }
-  return options.dryRun ? { workers, problems, planned } : { workers, problems };
+  if (!options.dryRun) return { workers, problems };
+  return { workers, problems, planned, ...(deletions.length > 0 ? { deletions } : {}) };
 }
 
 /** Where the pass puts what it reaches: the caller's arrays, so a throw never loses any of it. */
@@ -417,21 +465,46 @@ interface KitSinks {
   rows: KitWorkerDeploy[];
   problems: string[];
   planned: PlannedKitUpload[];
+  deletions: PlannedKitDeletion[];
 }
 
-/** The pass itself. */
-async function runKitDeploy(options: DeployKitOptions, { rows, problems, planned }: KitSinks): Promise<void> {
+/** The pass itself: the hosts the composition needs, then the ones it no longer does. */
+async function runKitDeploy(options: DeployKitOptions, sinks: KitSinks): Promise<void> {
   const workers = options.workers ?? (await discoverWorkers(options.projectDir));
-  const { hosts, notes } = await discoverHostWorkers({
+  const { hosts, leftovers, notes } = await discoverHostWorkers({
     projectDir: options.projectDir,
     workers,
+    env: options.env,
     ...(options.capabilitiesFor ? { capabilitiesFor: options.capabilitiesFor } : {}),
   });
   // Every note is a Worker whose capabilities this run could not read, so it is a problem here rather
   // than the line `pithy dev` prints: the hosts that Worker composes are missing from the set below,
   // and nothing else would ever say so.
-  problems.push(...notes);
-  if (hosts.length === 0) return;
+  sinks.problems.push(...notes);
+  if (hosts.length > 0) await deployHosts(options, workers, hosts, sinks);
+  if (leftovers.length > 0) await removeLeftovers(options, workers, leftovers, sinks);
+}
+
+/** What resolves one Worker's credentials, once, for either half of the pass. */
+function kitCredentials(options: DeployKitOptions): {
+  vars: Record<string, string>;
+  credentials: { accountId: string; apiToken: string } | undefined;
+} {
+  const vars = cloudflareEnv({ account: options.account });
+  const credentials =
+    vars.CLOUDFLARE_ACCOUNT_ID && vars.CLOUDFLARE_API_TOKEN
+      ? { accountId: vars.CLOUDFLARE_ACCOUNT_ID, apiToken: vars.CLOUDFLARE_API_TOKEN }
+      : undefined;
+  return { vars, credentials };
+}
+
+/** Deploy every host the composition needs. */
+async function deployHosts(
+  options: DeployKitOptions,
+  workers: readonly WorkerTarget[],
+  hosts: HostWorker[],
+  { rows, problems, planned }: KitSinks,
+): Promise<void> {
   // A feature's hosts are named for the feature, so a pass that does not know which feature cannot name one.
   if (options.env === FEATURE_ENVIRONMENT && options.feature === undefined) {
     problems.push(
@@ -444,15 +517,12 @@ async function runKitDeploy(options: DeployKitOptions, { rows, problems, planned
     assertNoFeatureHostCollision(
       options.feature,
       workers.map((worker) => ({ app: basename(worker.dir), script: worker.name })),
+      (spec) => spec.needed === undefined || hosts.some((host) => host.capability === spec.capability && !host.owner),
     );
   }
 
   const readTemplate = options.readTemplate ?? readHostTemplateDefault;
-  const vars = cloudflareEnv({ account: options.account });
-  const credentials =
-    vars.CLOUDFLARE_ACCOUNT_ID && vars.CLOUDFLARE_API_TOKEN
-      ? { accountId: vars.CLOUDFLARE_ACCOUNT_ID, apiToken: vars.CLOUDFLARE_API_TOKEN }
-      : undefined;
+  const { vars, credentials } = kitCredentials(options);
   // No credentials means no stamp can be read, which the gate treats as doubt and therefore deploys —
   // wrangler still authenticates on its own OAuth login, exactly as `pithy deploy` always could.
   const readVars = options.readVars ?? (credentials ? await workersVarsReader(credentials) : undefined);
@@ -491,6 +561,12 @@ async function runKitDeploy(options: DeployKitOptions, { rows, problems, planned
     return stanza ? [{ stanza, ownBindings: worker.ownBindings ?? [] }] : [];
   });
   const databaseIds = collectDatabaseIds(declared);
+  // The script each app Worker deploys as here. One that is also a host's is the adopter's live Worker.
+  const appScripts = new Map(
+    workers
+      .filter((worker) => worker.hasWrangler !== false)
+      .map((worker) => [stanzas.get(worker.dir)?.name ?? `${worker.name}-${options.env}`, basename(worker.dir)]),
+  );
   // **The shared secrets manager rotates every owned vault, so it ships whenever an owner's manager does.** With every
   // Worker composing `secrets` owning `SECRETS`, discovery finds no Worker sharing it, and its vault is named by no
   // stanza: it is the D1 `pithy secrets provision` created under the manager's own name.
@@ -545,6 +621,7 @@ async function runKitDeploy(options: DeployKitOptions, { rows, problems, planned
           : databaseIds,
       ...(owned ? { owned } : {}),
       stanza: stanzas.get(host.sourceDir),
+      appScripts,
       ownedVaults,
       storeId: options.ids?.storeId ?? vars.SECRETS_STORE_ID,
       accountId: options.ids?.accountId ?? vars.CLOUDFLARE_ACCOUNT_ID,
@@ -562,6 +639,103 @@ async function runKitDeploy(options: DeployKitOptions, { rows, problems, planned
     // accounts for itself while the run is still going rather than in a block at the end.
     settleStep(summarizeKitDeploy(row), { kit: row });
   }
+}
+
+/**
+ * Every script name one app Worker of this project deploys under here. A host that is not needed is not in the dev set,
+ * so nothing has refused an app Worker that took its name, and that Worker is live and the adopter's.
+ */
+async function appScriptNames(options: DeployKitOptions, workers: readonly WorkerTarget[]): Promise<Set<string>> {
+  const names = new Set<string>();
+  for (const worker of workers) {
+    names.add(worker.name);
+    names.add(`${worker.name}-${options.env}`);
+    const declared = (await stanzaFor(worker, options.env))?.name;
+    if (declared !== undefined) names.add(declared);
+    if (options.feature) {
+      const scripts = { app: basename(worker.dir), script: worker.name };
+      for (const name of featureWorkerScriptNames(options.feature, scripts)) names.add(name);
+    }
+  }
+  return names;
+}
+
+/** The account a leftover host is looked for on, from the resolved credentials. */
+async function leftoverAccount(
+  options: DeployKitOptions,
+  credentials: { accountId: string; apiToken: string },
+): Promise<LeftoverAccount> {
+  return {
+    account: {
+      accountId: credentials.accountId,
+      confirmation: cloudflareAccountConfirmation({ account: options.account }),
+    },
+    workers: (await cloudflareClients(credentials)).workers(),
+    workflows: await cloudflareWorkflows(credentials),
+  };
+}
+
+/**
+ * **Delete each host the configuration no longer needs, where one is deployed.** Under the exact names a deploy gave
+ * it in this environment, never one an `apps/` Worker deploys under, and only a script that says it is that host.
+ */
+async function removeLeftovers(
+  options: DeployKitOptions,
+  workers: readonly WorkerTarget[],
+  leftovers: readonly LeftoverHost[],
+  { rows, deletions }: KitSinks,
+): Promise<void> {
+  // A feature's hosts are named for the feature. With no feature to name, there is none to look for, and
+  // `pithy feature destroy` deletes every host the feature has.
+  if (options.env === FEATURE_ENVIRONMENT && options.feature === undefined) return;
+  const apps = await appScriptNames(options, workers);
+  const { credentials } = kitCredentials(options);
+  const on = options.leftoverAccount ?? (credentials ? await leftoverAccount(options, credentials) : undefined);
+  for (const { spec, capability, owner, byOwnership } of leftovers) {
+    if (on === undefined && byOwnership) continue;
+    const label: RowLabel = { capability: spec.capability, ...(owner === undefined ? {} : { owner }) };
+    const parts = {
+      project: options.project,
+      env: options.env,
+      ...(options.feature ? { feature: options.feature } : {}),
+      ...(owner === undefined ? {} : { owner }),
+    };
+    // A name the namer refuses is one no deploy could have given a host.
+    const [script] = composable(() => workflowHostName({ ...parts, capability: spec.capability }));
+    const [workflows] = composable(() => hostWorkflowNames(spec, capability, parts));
+    if (script === undefined || workflows === undefined || apps.has(script)) continue;
+    const settled =
+      on === undefined
+        ? uncheckedLeftover(label, script)
+        : await removeLeftoverHost({
+            label,
+            script,
+            workflows,
+            env: options.env,
+            on,
+            ...(options.dryRun ? { dryRun: true } : {}),
+            ...(options.audit ? { audit: options.audit } : {}),
+          });
+    if (settled === undefined) continue;
+    if ("deletion" in settled) {
+      deletions.push(settled.deletion);
+      settleStep(summarizePlannedKitDeletion(settled.deletion));
+      continue;
+    }
+    rows.push(settled);
+    settleStep(summarizeKitDeploy(settled), { kit: settled });
+  }
+}
+
+/** The row of a host the config does not need, on a run with no API credentials to look for one with. */
+function uncheckedLeftover(label: RowLabel, script: string): KitWorkerDeploy {
+  return {
+    ...label,
+    worker: script,
+    outcome: "skipped",
+    reason:
+      "The config does not need this Worker. Whether one is still deployed was not checked: that needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN.",
+  };
 }
 
 /**
@@ -658,6 +832,8 @@ async function deployOneKitWorker(input: {
   /** A feature's own databases and namespaces, id → name — what the host gate follows a bound id to. */
   owned?: FeatureOwnedIds;
   stanza: KitStanza | undefined;
+  /** Each app Worker's directory name, by the script it deploys as in this environment. */
+  appScripts: ReadonlyMap<string, string>;
   /** The vaults of the Workers that own `SECRETS`, which the shared secrets manager binds. */
   ownedVaults: readonly OwnedVault[];
   storeId: string | undefined;
@@ -673,9 +849,10 @@ async function deployOneKitWorker(input: {
   // the flag, while `vector provision` acts on one and defaults to dev, so a staging skip that left it out
   // would name a provision of dev that never clears the skip. And the Worker that composes it, by name: in a
   // project with several, a bare provision is refused.
+  // A capability with no provision of its own binds only what `pithy provision` creates.
   const remedy =
-    options.env === FEATURE_ENVIRONMENT
-      ? provisionRemedy(FEATURE_ENVIRONMENT)
+    options.env === FEATURE_ENVIRONMENT || !isCommandPath(`${capability} provision`)
+      ? provisionRemedy(options.env, options.productionEnvironments ?? [])
       : capabilityProvisionRemedy(
           capability,
           workerDirName(input.source),
@@ -683,7 +860,7 @@ async function deployOneKitWorker(input: {
           options.productionEnvironments ?? [],
         );
   const provision = remedy.say((command) => `Run ${command}.`);
-  const baseUrl = await baseUrlFor(input.source, options.env, input.stanza);
+  const baseUrl = host.spec.linkless ? "" : await baseUrlFor(input.source, options.env, input.stanza);
   if (baseUrl === null) {
     return skipped(
       label,
@@ -742,6 +919,7 @@ async function deployOneKitWorker(input: {
       // the configured object is right here — and passing it is what makes `pithy deploy --kit` ship
       // the same config `pithy <capability> provision` does rather than schema defaults.
       capability: host.composed,
+      sharers: host.sharers,
       siblings: host.siblings,
       ...(host.owner ? { owner: host.owner } : {}),
       ...(options.environments === undefined ? {} : { environments: options.environments }),
@@ -749,6 +927,23 @@ async function deployOneKitWorker(input: {
     });
   } catch (error) {
     return { ...label, worker: null, outcome: "failed", reason: failureReason(error) };
+  }
+  const holder = input.appScripts.get(config.name);
+  if (holder !== undefined) {
+    // A rename moves only a script name that ends in the directory's, and refuses a live one without --force.
+    const renames = config.name.endsWith(`-${holder}`);
+    const rename = pithyCommand("worker rename", {
+      flags: { "--from": holder, "--to": `${holder}-api`, "--force": true },
+    });
+    const free = renames
+      ? `Rename it with ${rename}, then deploy again. --force renames a Worker that is already deployed: it`
+      : `Change env.${options.env}.name in apps/${holder}/wrangler.jsonc, then deploy again. If it is already deployed, it`;
+    return {
+      ...label,
+      worker: config.name,
+      outcome: "failed",
+      reason: `apps/${holder} deploys as ${config.name}, the name ${capability}'s own Worker takes. ${free} ships as a new script, and ${capability}'s own Worker replaces the old one.`,
+    };
   }
   // **A feature's host is named for the feature, or it is not deployed.** A resolver that does not read
   // the feature composes `<project>-feature-<capability>`: one Worker, and one set of Workflows, buckets and keys,
@@ -803,18 +998,31 @@ async function deployOneKitWorker(input: {
       account: options.account,
       force: options.force,
     };
+    const prunes = await prunesOf(hostOptions, host);
     if (options.dryRun) {
       // The gate, and nothing after it: the same verdict and the same refusals, no temporary config, no upload.
       const plan = await planHostDeploy(hostOptions);
       return plan.deploy
-        ? { planned: { ...label, worker: plan.worker, reason: plan.reason } }
+        ? { planned: { ...label, worker: plan.worker, reason: plan.reason, ...prunes } }
         : { ...label, worker: plan.worker, outcome: "unchanged", reason: plan.reason };
     }
-    const outcome = await deployHostWorker(hostOptions);
-    return { ...label, worker: outcome.worker, outcome: outcome.outcome, reason: outcome.reason };
+    const { worker, outcome, reason } = await deployHostWorker(hostOptions);
+    return { ...label, worker, outcome, reason, ...(outcome === "deployed" ? prunes : {}) };
   } catch (error) {
     return { ...label, worker: config.name, outcome: "failed", reason: failureReason(error) };
   }
+}
+
+/**
+ * What an upload of this host will delete on its first run, as a row's own key. Nothing once the host is known to be
+ * there and deployed in full. An account that does not answer, and a deploy that never finished, leave that unknown,
+ * and a deletion nobody can undo is said rather than left out. Asked before the upload, and under `--force` too.
+ */
+async function prunesOf(options: HostDeployOptions, host: HostWorker): Promise<{ prunes?: string[] }> {
+  const notes = host.sharers.flatMap((one) => [...(host.spec.createdNotes?.(one.capability) ?? [])]);
+  if (notes.length === 0) return {};
+  const { state } = await readDeployedStamp(options.readVars, options.config.name);
+  return state === "read" || state === "unstamped" ? {} : { prunes: [...new Set(notes)] };
 }
 
 /** Whether this run should fail the command. */
@@ -828,13 +1036,23 @@ export function kitDeployFailed(report: KitDeployReport): boolean {
   // to learn that from the exit code rather than from reading rows nobody prints on a green build.
   // Under `--dry-run` a Worker it would upload is planned rather than a row, and it counts as shipping.
   if ((report.planned?.length ?? 0) > 0) return false;
-  return report.workers.length > 0 && report.workers.every((row) => row.outcome === "skipped");
+  // A Worker the config does not need was never going to ship, whether it was deleted or could not be looked for. Its
+  // skip is the one that names a Worker: every other skip stops before there is a name.
+  const wanted = report.workers.filter(
+    (row) => row.outcome !== "deleted" && !(row.outcome === "skipped" && row.worker !== null),
+  );
+  return wanted.length > 0 && wanted.every((row) => row.outcome === "skipped");
+}
+
+/** The lines under a Worker this run uploads, one per board or family it will prune. */
+function pruneLines(prunes: readonly string[] | undefined): string {
+  return (prunes ?? []).map((line) => `\n  ${line}.`).join("");
 }
 
 /** One kit row's human summary line — brand voice, the reason always beside the outcome. */
 export function summarizeKitDeploy(row: KitWorkerDeploy): string {
   const name = row.worker ?? row.capability;
-  const line = `${name}: ${row.outcome}. ${row.reason}`;
+  const line = `${name}: ${row.outcome}. ${row.reason}${pruneLines(row.prunes)}`;
   // Red for the one outcome that fails the command on its own. A skip is a fact about the project,
   // not a fault of this run, and coloring it as one would train an operator to ignore both.
   return row.outcome === "failed" ? red(line) : line;
@@ -842,7 +1060,12 @@ export function summarizeKitDeploy(row: KitWorkerDeploy): string {
 
 /** One planned kit upload's line, under `--dry-run`: what would happen, and the reason the run would give. */
 export function summarizePlannedKitDeploy(planned: PlannedKitUpload): string {
-  return `${planned.worker}: would deploy. ${planned.reason}`;
+  return `${planned.worker}: would deploy. ${planned.reason}${pruneLines(planned.prunes)}`;
+}
+
+/** One planned deletion's line, under `--dry-run`. */
+export function summarizePlannedKitDeletion(planned: PlannedKitDeletion): string {
+  return `${planned.worker}: would delete. ${planned.reason}`;
 }
 
 /**

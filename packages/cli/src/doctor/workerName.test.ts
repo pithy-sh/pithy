@@ -173,7 +173,7 @@ function everyRecommendationIsCreatable(check: WorkerNameCheck): void {
 }
 
 describe("environment names", () => {
-  test.each(HOST_WORKERS.map((spec) => spec.capability))(
+  test.each(HOST_WORKERS.filter((spec) => spec.needed === undefined).map((spec) => spec.capability))(
     "a stanza named after the %s host Worker is a fault, not a note",
     async (capability) => {
       await writeWorker("api", {
@@ -189,6 +189,39 @@ describe("environment names", () => {
       expect(check.convention).toEqual([]);
     },
   );
+
+  describe("an apps/leaderboard, which collides only with a rank worker the config needs", () => {
+    /** A Worker beside it that composes leaderboard, needing the rank worker where `when` holds. */
+    async function composing(when: string, manifest?: string): Promise<void> {
+      await writeWorker("api", scaffolded("acme", "api"));
+      await writeFile(
+        join(dir, "apps", "api", "pithy.config.ts"),
+        `export default { capabilities: [{ name: "leaderboard", requiredBindings: [], rankWorker: { needed: ${when}, prunes: [] } }] };\n`,
+      );
+      if (manifest) await writeFile(join(dir, "apps", "api", "pithy.worker.jsonc"), manifest);
+    }
+    beforeEach(() => writeWorker("leaderboard", scaffolded("acme", "leaderboard")));
+
+    test("is ok when nothing composes leaderboard, and when its config needs no rank worker", async () => {
+      expect((await checkWorkerNames(dir)).state).toBe("ok");
+      await composing("false");
+      expect((await checkWorkerNames(dir)).state).toBe("ok");
+    });
+
+    test("is a fault in each environment that needs one, and only there", async () => {
+      await composing('process.env.ENVIRONMENT === "prod"');
+      const check = await checkWorkerNames(dir);
+      expect(check.state).toBe("drifted");
+      expect(check.reserved).toEqual([
+        { worker: "leaderboard", env: "prod", name: "acme-prod-leaderboard", capability: "leaderboard" },
+      ]);
+    });
+
+    test("is ok when the Worker that needs one owns its database, so its rank worker has another name", async () => {
+      await composing("true", '{ "ownBindings": ["DB"] }\n');
+      expect((await checkWorkerNames(dir)).state).toBe("ok");
+    });
+  });
 
   test("a worker still on wrangler's suffix is reported and stays ok", async () => {
     await writeWorker("board", { name: "acme-board", env: { staging: {}, prod: {} } });

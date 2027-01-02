@@ -277,7 +277,7 @@ const DeployPayload = z
       .array(KitWorkerDeploy)
       .nullable()
       .describe(
-        "The kit's Workers, or `null` when the kit half did not run. Under `--dry-run`, a Worker that would upload is in `plan.resources` instead.",
+        "The kit's Workers, or `null` when the kit half did not run. Under `--dry-run`, a Worker that would upload is in `plan.resources` instead, and one that would be deleted in `plan.deletions`.",
       ),
     kitProblems: z
       .array(z.string().describe("One problem."))
@@ -427,6 +427,7 @@ export default withContract(
                   productionEnvironments: (await loadProject(projectDir)).seed?.productionEnvironments ?? [],
                   account,
                   force: args.force,
+                  audit,
                   // A feature's kit Workers are named for the feature, and the branch is which feature. A
                   // checkout that is not on one is the pass's own problem to state, not a throw that loses the report.
                   ...(await featureOf(projectDir, env as string)),
@@ -514,8 +515,8 @@ export default withContract(
   }),
   {
     output: "document",
-    // 2: `plan.resources[].kind` takes `queue`, the fourth kind provisioning creates.
-    schemaVersion: 2,
+    // 3: a kit Worker's `outcome`, in the payload and the events, takes `deleted`.
+    schemaVersion: 3,
     payload: DeployPayload,
     events: DeployEvents,
     mutates: true,
@@ -545,7 +546,7 @@ interface PlanDeployOptions {
  * says so. Then each app Worker is built, in a private copy of the project, and handed to `wrangler deploy
  * --dry-run`, under its own step, so a bundle that does not build fails here with the build's error rather than
  * at the deploy, and its stamp is compared as the deploy compares it. The kit half reads each stamp and plans the
- * uploads it would make. Nothing is uploaded and nothing is audited.
+ * uploads it would make, and the kit Workers it would delete. Nothing is uploaded and nothing is audited.
  *
  * It exits the way the real deploy would have: 0, or 1 for a Worker that would fail — a report with a failed
  * row, as the deploy's own is (`docs/CLI.md` §3.8).

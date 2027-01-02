@@ -17,7 +17,7 @@ import { removeTempDir } from "../test-utils/tempRepo";
 import { provisionProgress } from "./provision";
 
 /**
- * **`pithy provision --json --events`: the run, said as it goes (#697).** A record per step on stdout, and
+ * **`pithy provision --json --events`: the run, said as it goes.** A record per step on stdout, and
  * nothing a person reads — not the plan the confirmation is hung off, not the step lines. The real command, in
  * a scaffolded project, against an account that refuses its first write: the stream up to the failure is
  * what is asserted, and the error line goes to stderr as every `--json` refusal does. One case lets that write
@@ -158,7 +158,7 @@ describe("pithy provision --json --events", () => {
     }
     expect(JSON.parse(lines[0] as string)).toEqual({
       command: "provision",
-      schemaVersion: 2,
+      schemaVersion: 3,
       event: "start",
       what: "acme-staging-db",
       binding: "DB",
@@ -168,7 +168,7 @@ describe("pithy provision --json --events", () => {
   });
 
   /**
-   * **The stream is closed by the document (#697).** A run that reaches its end writes a record per step and
+   * **The stream is closed by the document.** A run that reaches its end writes a record per step and
    * then the `--json` document as the last line: compact, carrying `schemaVersion`, and the one line with no
    * `event` — which is how a reader knows the stream is over.
    */
@@ -208,7 +208,7 @@ describe("pithy provision --json --events", () => {
 
     const result = records.at(-1) as Record<string, unknown>;
     expect(result).not.toHaveProperty("event");
-    expect(result).toMatchObject({ command: "provision", schemaVersion: 2, env: "staging" });
+    expect(result).toMatchObject({ command: "provision", schemaVersion: 3, env: "staging" });
     expect(result.resources).toEqual([
       { kind: "d1", binding: "DB", name: "acme-staging-db", id: "d1-1", created: true, workers: ["acme-api"] },
     ]);

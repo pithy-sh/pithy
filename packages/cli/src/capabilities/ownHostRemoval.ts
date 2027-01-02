@@ -4,14 +4,12 @@
 import type { CloudflareClients } from "@pithy-sh/cloudflare/src/client/clients";
 import type { CloudflareWorkflowsClient } from "@pithy-sh/cloudflare/src/workflows/workflowsClient";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
-import { hostWorkflowsFor } from "@pithy-sh/core/src/workflow/host";
 import { workflowHostName } from "@pithy-sh/core/src/workflow/naming";
-import { composeWorkflows } from "@pithy-sh/core/src/workflow/register";
 import type { ManagedEnvironment } from "@pithy-sh/secrets/src/scope";
 import type { CliAuditEmit } from "../audit/cliAudit";
 import { type ConfirmedAccount, findOnConfirmedAccount } from "../cloudflare/accountAnswer";
 import { AUDIT_RESOURCE_TYPE } from "../provision/resources";
-import { hostOwnerFor, hostWorkerFor } from "./hostRegistry";
+import { hostOwnerFor, hostWorkerFor, hostWorkflowNames } from "./hostRegistry";
 import { deleteHostWorkflows } from "./hostWorkflows";
 
 /** One environment's own host of a Worker: its script and every Workflow it was deployed with. */
@@ -45,7 +43,7 @@ export function ownHostNames(
   return {
     owner,
     script: workflowHostName(parts),
-    workflows: hostWorkflowsFor(composeWorkflows([capability]), parts).workflows.map((workflow) => workflow.name),
+    workflows: hostWorkflowNames(spec, capability, parts),
   };
 }
 

@@ -342,8 +342,8 @@ export function doctorFailures(report: DoctorReport): DoctorFailure[] {
     }
   }
 
-  // A service binding that cannot land: a loop, a target that is no Worker, a kit Worker nothing composes.
-  // Each is established by the project's own configs. A binding to nothing is unbound; the other two are choices.
+  // A service binding that cannot land: a loop, a target that is no Worker, a kit Worker that is not deployed.
+  // Each is established by the project's own configs. A binding to nothing is unbound; the others are choices.
   if (report.serviceBindings?.state === "faulty") {
     for (const fault of report.serviceBindings.faults) {
       add("serviceBindings", serviceBindingDetail(fault), serviceBindingFix(fault));

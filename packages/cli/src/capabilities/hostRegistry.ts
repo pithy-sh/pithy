@@ -7,7 +7,9 @@ import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { ValidationError } from "@pithy-sh/core/src/error/pithyError";
 import type { FeatureIdentity } from "@pithy-sh/core/src/naming/feature";
 import { environmentScope, featureScope } from "@pithy-sh/core/src/naming/provisionScope";
-import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
+import { hostWorkflowsFor, type WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
+import { type WorkflowHostNameParts, workflowScriptName } from "@pithy-sh/core/src/workflow/naming";
+import { composeWorkflows } from "@pithy-sh/core/src/workflow/register";
 import type { OwnedVault, StampedEncryptedColumns } from "@pithy-sh/secrets/src/provision/resolveManagerConfig";
 import { parse } from "comment-json";
 import { kitImport } from "../project/kitResolve";
@@ -50,6 +52,13 @@ import { capabilityLoadError } from "./loadFailure";
  * its defaults out loud instead**: `pithy dev` answers `storeId()` with the empty string at its own call site, where
  * the sentence explaining that a developer's machine has no Secrets Store can be read.
  */
+
+/** One Worker a host serves, and how it composes the host's capability. */
+export interface HostSharer {
+  /** The `apps/<worker>` directory name. */
+  worker: string;
+  capability: Capability;
+}
 
 /** What one host resolution needs, stated without reference to any particular capability. */
 export interface HostResolveContext {
@@ -123,6 +132,11 @@ export interface HostResolveContext {
    * adopter's Worker from schema defaults.
    */
   capability: Capability;
+  /**
+   * Every sharing Worker's composition of {@link capability}, in discovery order, for a host that serves each one's
+   * configuration. Absent or of one, {@link capability} is the whole of it.
+   */
+  sharers?: readonly HostSharer[];
   /**
    * The project's **other** composed capabilities, for the one resolution that reads across
    * capabilities: testers' host mails, and its sending identity is the email capability's.
@@ -199,6 +213,26 @@ export interface HostWorkerSpec {
   pairedBuckets?(capability: Capability): readonly PairedBucket[];
   /** Fill the template for one environment. Throws {@link capabilityLoadError} when the package is absent. */
   resolve(template: WorkflowHostTemplate, context: HostResolveContext): Promise<WorkflowHostTemplate>;
+  /**
+   * Whether the composed configuration needs this host. Absent for a host every composition needs. `false` is a
+   * positive answer, and the only one that lets `pithy deploy` delete a host left behind. `undefined` is a capability
+   * that does not say, such as an older release of its package: nothing is deployed for it and nothing is deleted.
+   */
+  needed?(capability: Capability): boolean | undefined;
+  /** What makes a composition need this host, as an instruction without a period. Stated beside {@link needed}. */
+  readonly neededBy?: string;
+  /**
+   * What one Worker's composition has this host do on its first run that cannot be undone: one line each, without a
+   * period. A deploy prints them unless it finds the host already there.
+   */
+  createdNotes?(capability: Capability): readonly string[];
+  /** The host builds no link, so it deploys for a Worker that declares no address. */
+  readonly linkless?: true;
+  /**
+   * The Workflow jobs the host runs that the capability does not declare in `workflows`, because only the host starts
+   * them. Each is a name on the account that a teardown and a feature's name budget have to count.
+   */
+  readonly jobs?: readonly string[];
   /** What this host would send from a developer's machine, or `undefined` when it sends nothing. */
   delivery?(capability: Capability, projectDir: string): Promise<HostDeliveryIdentity | undefined>;
   /**
@@ -281,6 +315,44 @@ export function hostOwnerFor(
   }
   const bindings = spec.binds(capability).filter((binding) => owned.has(binding));
   return bindings.length > 0 ? { worker: name, bindings } : undefined;
+}
+
+/** Whether a composition needs a host: every one does, unless the host reads the answer off its configuration. */
+export function hostNeeded(spec: HostWorkerSpec, capability: Capability): boolean | undefined {
+  return spec.needed === undefined ? true : spec.needed(capability);
+}
+
+/**
+ * Whether these Workers' compositions put the host they share on the account, and so take its name from an app Worker.
+ * Always, for a host every composition needs: an app holding that name loses it to whichever capability is added next.
+ * For a host the configuration decides, only when a Worker that shares it needs it.
+ */
+export function takesSharedHostName(
+  spec: HostWorkerSpec,
+  workers: readonly { dir: string; ownBindings?: readonly string[]; capabilities: readonly Capability[] }[],
+): boolean {
+  if (spec.needed === undefined) return true;
+  return workers.some((worker) =>
+    worker.capabilities.some(
+      (capability) =>
+        capability.name === spec.capability &&
+        hostNeeded(spec, capability) === true &&
+        hostOwnerFor(spec, capability, worker, { refuseSplit: false }) === undefined,
+    ),
+  );
+}
+
+/** Every Workflow a host is deployed with, by name: the jobs its capability declares, and {@link HostWorkerSpec.jobs}. */
+export function hostWorkflowNames(
+  spec: HostWorkerSpec,
+  capability: Capability,
+  parts: Omit<WorkflowHostNameParts, "capability">,
+): string[] {
+  const named = { ...parts, capability: spec.capability };
+  return [
+    ...hostWorkflowsFor(composeWorkflows([capability]), named).workflows.map((workflow) => workflow.name),
+    ...(spec.jobs ?? []).map((job) => workflowScriptName({ ...named, job })),
+  ];
 }
 
 /** The absolute path of the `wrangler.jsonc` committed beside a host's worker entry, in the project's copy. */
@@ -460,12 +532,18 @@ export const TESTERS_HOST_PEERS: HostPeerSeam = {
 };
 
 /**
+ * What a composed leaderboard says about its rank worker, or `undefined` when it says nothing. Read structurally off
+ * the composed object, as {@link catalogCreditsBalance} reads payments'.
+ */
+function rankWorkerNeed(capability: Capability): { needed: boolean; prunes: readonly string[] } | undefined {
+  const need = (capability as { rankWorker?: { needed?: unknown; prunes?: unknown } }).rankWorker;
+  if (typeof need?.needed !== "boolean") return undefined;
+  const prunes = Array.isArray(need.prunes) ? need.prunes.filter((line) => typeof line === "string") : [];
+  return { needed: need.needed, prunes };
+}
+
+/**
  * Every capability that ships a host Worker, and how one environment's config is filled.
- *
- * `@pithy-sh/leaderboard` is deliberately absent: its rank worker ships a complete template and a
- * `RankRefreshWorkflow`, but no `resolveLeaderboardConfig` and no provisioner — there is nothing to
- * drive, and driving it here would mean writing the resolver. `hostRegistry.test.ts` pins that
- * absence against what is on disk, so it cannot become an oversight.
  */
 export const HOST_WORKERS: readonly HostWorkerSpec[] = [
   {
@@ -700,6 +778,55 @@ export const HOST_WORKERS: readonly HostWorkerSpec[] = [
           metadata: [],
         }),
       );
+    },
+  },
+  {
+    capability: "leaderboard",
+    entry: "@pithy-sh/leaderboard/src/rank/worker.entry",
+    package: "@pithy-sh/leaderboard",
+    binds: () => ["DB"],
+    // A live board set that keeps every window has nothing to refresh and nothing to prune.
+    needed: (capability) => rankWorkerNeed(capability)?.needed,
+    neededBy: "Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`",
+    createdNotes: (capability) => rankWorkerNeed(capability)?.prunes ?? [],
+    linkless: true,
+    jobs: ["rank"],
+    async resolve(template, context) {
+      const [{ resolveLeaderboardConfig }, { mergeLeaderboardConfigs }, { isLeaderboardCapability }] = await load(
+        "leaderboard",
+        "@pithy-sh/leaderboard",
+        context.projectDir,
+        () =>
+          Promise.all([
+            kitImport<typeof import("@pithy-sh/leaderboard/src/provision/resolveLeaderboardConfig")>(
+              context.projectDir,
+              "@pithy-sh/leaderboard/src/provision/resolveLeaderboardConfig",
+            ),
+            kitImport<typeof import("@pithy-sh/leaderboard/src/provision/mergeLeaderboardConfigs")>(
+              context.projectDir,
+              "@pithy-sh/leaderboard/src/provision/mergeLeaderboardConfigs",
+            ),
+            kitImport<typeof import("@pithy-sh/leaderboard/src/capability")>(
+              context.projectDir,
+              "@pithy-sh/leaderboard/src/capability",
+            ),
+          ]),
+      );
+      // One database has one rank worker, so it runs the boards of every Worker sharing that database.
+      const configOf = (capability: Capability) =>
+        ownCapability({ ...context, capability }, "leaderboard", "@pithy-sh/leaderboard", isLeaderboardCapability)
+          .leaderboardConfig;
+      const [first, ...rest] = (context.sharers ?? []).map((one) => ({
+        worker: one.worker,
+        config: configOf(one.capability),
+      }));
+      return resolveLeaderboardConfig(template, {
+        project: context.project,
+        env: context.env,
+        ...hostScopeOf(context),
+        appDatabaseId: context.databaseId("DB"),
+        leaderboardConfig: first ? mergeLeaderboardConfigs([first, ...rest]) : configOf(context.capability),
+      });
     },
   },
   {

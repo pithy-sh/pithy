@@ -5,12 +5,24 @@ import { basename, join } from "node:path";
 import type { BindingSpec } from "@pithy-sh/core/src/capability/bindings";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { commandName, workerDirOf } from "@pithy-sh/core/src/cli/command";
-import { ConflictError, NotFoundError, PithyError, ValidationError } from "@pithy-sh/core/src/error/pithyError";
+import {
+  ConflictError,
+  NotFoundError,
+  PithyError,
+  sentenceOf,
+  ValidationError,
+} from "@pithy-sh/core/src/error/pithyError";
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
 import { SELF_BINDING } from "@pithy-sh/core/src/worker/identity";
 import { workflowBindings } from "@pithy-sh/core/src/workflow/bindings";
 import { addAction, addPlan, workerAddFacts } from "../capabilities/addCommand";
-import { HOST_WORKERS, hostWorkerFor } from "../capabilities/hostRegistry";
+import {
+  HOST_WORKERS,
+  type HostWorkerSpec,
+  hostNeeded,
+  hostOwnerFor,
+  hostWorkerFor,
+} from "../capabilities/hostRegistry";
 import { writeFileAtomic } from "./atomic";
 import { composeFor } from "./composeFor";
 import {
@@ -18,6 +30,7 @@ import {
   BindingName,
   type LoadWorkerConfigOptions,
   loadProject,
+  loadProjectEnvironments,
   requireProjectName,
   type WorkerConfig,
 } from "./config";
@@ -38,6 +51,7 @@ import {
   type ServiceEdge,
 } from "./serviceGraph";
 import {
+  kitHostOwner,
   planServiceStanzas,
   type ServiceStanzaPlan,
   type ServiceWorkerNames,
@@ -77,13 +91,26 @@ export interface ServiceWorker extends ServiceWorkerNames {
   loadError?: unknown;
 }
 
-/** The project as `bind` reasons about it: its Workers, the kit Workers it composes, and every declared edge. */
-export interface ServiceProject {
+/** One environment as its own composition has it. */
+export interface ServiceEnvironment {
+  env: string;
+  /** Each Worker, composed for it. */
   workers: ServiceWorker[];
-  /** Every kit Worker some Worker of the project composes — and so the only kit Workers deployed. */
-  kit: string[];
-  /** Every service binding each Worker's app declares. */
+  /** Every service binding each Worker's app declares there. */
   edges: ServiceEdge[];
+}
+
+/** The project as `bind` reasons about it: its Workers, every declared edge, and what each environment deploys. */
+export interface ServiceProject {
+  /** Each Worker, composed for `dev`. */
+  workers: ServiceWorker[];
+  /** Every service binding each Worker's app declares, composed for `dev`. */
+  edges: ServiceEdge[];
+  /**
+   * Each deployed environment the project declares, composed for itself: a config may need a kit Worker in one and not
+   * in another, and a deploy ships each by its own. `dev` alone when the declaration cannot be read.
+   */
+  environments: ServiceEnvironment[];
 }
 
 /** The seams every reader here takes, so a test fixes the Worker set and its configs. */
@@ -116,16 +143,13 @@ async function sourceServices(dir: string): Promise<ServiceDeclaration[]> {
   return source === null ? [] : declaredServiceBindings(source);
 }
 
-/**
- * Every Worker under `apps/` with what it declares, composed for `dev`. A Worker whose config will not load is
- * still listed — it can still be bound, and its literal declarations still count — with the reason kept, so the
- * one command that needs its config can refuse with it.
- */
-export async function readServiceProject(options: ServiceProjectOptions): Promise<ServiceProject> {
-  const targets = (await (options.discoverWorkers ?? discoverWorkersDefault)(options.projectDir)).filter(
-    (worker) => worker.hasWrangler !== false,
-  );
-  const workers = await composeFor(LOCAL_ENVIRONMENT, async (load) => {
+/** Every Worker in `targets` with what it declares, composed for `env`, each service target by directory name. */
+async function composeServiceWorkers(
+  env: string,
+  targets: readonly WorkerTarget[],
+  options: ServiceProjectOptions,
+): Promise<ServiceWorker[]> {
+  const workers = await composeFor(env, async (load) => {
     const read = options.loadConfig ?? load;
     const found: ServiceWorker[] = [];
     for (const target of targets) {
@@ -171,14 +195,145 @@ export async function readServiceProject(options: ServiceProjectOptions): Promis
   for (const worker of workers) {
     worker.services = worker.services.map((service) => ({ ...service, target: directoryOf(service.target) }));
   }
-  const composed = new Set(workers.flatMap((worker) => worker.capabilities));
-  return {
-    workers,
-    kit: HOST_WORKERS.map((spec) => spec.capability).filter((capability) => composed.has(capability)),
-    edges: workers.flatMap((worker) =>
-      worker.services.map((service) => ({ from: worker.app, binding: service.binding, to: service.target })),
-    ),
-  };
+  return workers;
+}
+
+/** Every service binding these Workers declare. */
+function edgesOf(workers: readonly ServiceWorker[]): ServiceEdge[] {
+  return workers.flatMap((worker) =>
+    worker.services.map((service) => ({ from: worker.app, binding: service.binding, to: service.target })),
+  );
+}
+
+/** One environment, read off its composition. */
+function serviceEnvironment(env: string, workers: ServiceWorker[]): ServiceEnvironment {
+  return { env, workers, edges: edgesOf(workers) };
+}
+
+/** The deployed environments the project declares, or none when its root config does not say. */
+async function deployedEnvironments(projectDir: string): Promise<string[]> {
+  try {
+    return loadProjectEnvironments(await loadProject(projectDir)).filter((env) => env !== LOCAL_ENVIRONMENT);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every Worker under `apps/` with what it declares, composed for `dev`, and what each deployed environment ships,
+ * composed for it. A Worker whose config will not load is still listed — it can still be bound, and its literal
+ * declarations still count — with the reason kept, so the one command that needs its config can refuse with it.
+ */
+export async function readServiceProject(options: ServiceProjectOptions): Promise<ServiceProject> {
+  const targets = (await (options.discoverWorkers ?? discoverWorkersDefault)(options.projectDir)).filter(
+    (worker) => worker.hasWrangler !== false,
+  );
+  const workers = await composeServiceWorkers(LOCAL_ENVIRONMENT, targets, options);
+  const environments: ServiceEnvironment[] = [];
+  for (const env of await deployedEnvironments(options.projectDir)) {
+    environments.push(serviceEnvironment(env, await composeServiceWorkers(env, targets, options)));
+  }
+  if (environments.length === 0) environments.push(serviceEnvironment(LOCAL_ENVIRONMENT, workers));
+  return { workers, edges: edgesOf(workers), environments };
+}
+
+/**
+ * Why a kit Worker is not there to answer: nothing composes its capability, or the config needs none.
+ */
+export interface KitHostGap {
+  kind: "uncomposed" | "unneeded";
+  /**
+   * Which host is the one missing, where others of the capability may ship: `own` when the caller owns a binding the
+   * host binds and so calls its own, `shared` when only other Workers' own hosts are there. `null` when none is.
+   */
+  host: "own" | "shared" | null;
+}
+
+/**
+ * **Whether the one host `from` would reach for `spec` ships in an environment**: the shared one, or its own. `unread`
+ * when a config that would not load could be the one that ships it.
+ *
+ * A host every composition needs is there once any Worker composes its capability, whichever host the caller reaches.
+ */
+function kitHostIn(
+  { workers }: ServiceEnvironment,
+  from: string,
+  spec: HostWorkerSpec,
+): KitHostGap | "shipped" | "unread" {
+  const anyUnread = workers.some((worker) => worker.loadError !== undefined);
+  const composing = workers.flatMap((worker) => {
+    const capability = worker.composed?.find((one) => one.name === spec.capability);
+    if (capability === undefined) return [];
+    const owner = hostOwnerFor(spec, capability, worker, { refuseSplit: false })?.worker;
+    return [{ owner, needed: hostNeeded(spec, capability) === true }];
+  });
+  if (spec.needed === undefined) {
+    if (composing.length > 0) return "shipped";
+    return anyUnread ? "unread" : { kind: "uncomposed", host: null };
+  }
+  const caller = workers.find((worker) => worker.app === from);
+  if (caller?.loadError !== undefined) return "unread";
+  const owner = caller && kitHostOwner(spec, caller, { refuseSplit: false });
+  const reached = composing.filter((one) => one.owner === owner);
+  if (reached.some((one) => one.needed)) return "shipped";
+  if (owner !== undefined) return { kind: reached.length > 0 ? "unneeded" : "uncomposed", host: "own" };
+  if (anyUnread) return "unread";
+  if (composing.length === 0) return { kind: "uncomposed", host: null };
+  return { kind: "unneeded", host: composing.some((one) => one.needed) ? "shared" : null };
+}
+
+/** One reason the host a binding reaches is missing, and the environments it holds in. */
+export interface KitHostAbsence extends KitHostGap {
+  /** `null` when it holds in every environment the project deploys. */
+  environments: string[] | null;
+}
+
+/** What the project's environments say about the host one Worker would reach. */
+export interface KitHostReach {
+  /** Each reason it is missing somewhere, in the order first met. Empty when no environment is known to lack it. */
+  absences: KitHostAbsence[];
+  /** The environments whose composition could not say. */
+  unread: ServiceEnvironment[];
+  /** Whether some environment ships it. */
+  shipped: boolean;
+}
+
+/** Judge the host `from` reaches for `target` in each of `environments`. */
+export function kitHostReach(
+  project: ServiceProject,
+  from: string,
+  target: string,
+  environments: readonly ServiceEnvironment[] = project.environments,
+): KitHostReach {
+  const reach: KitHostReach = { absences: [], unread: [], shipped: false };
+  const spec = hostWorkerFor(target);
+  if (spec === undefined) return reach;
+  const gaps = new Map<string, KitHostGap & { environments: string[] }>();
+  for (const environment of environments) {
+    const answer = kitHostIn(environment, from, spec);
+    if (answer === "shipped") reach.shipped = true;
+    else if (answer === "unread") reach.unread.push(environment);
+    else {
+      const key = `${answer.kind} ${answer.host}`;
+      const gap = gaps.get(key) ?? { ...answer, environments: [] };
+      gap.environments.push(environment.env);
+      gaps.set(key, gap);
+    }
+  }
+  reach.absences = [...gaps.values()].map((gap) => ({
+    ...gap,
+    environments: gap.environments.length === project.environments.length ? null : gap.environments,
+  }));
+  return reach;
+}
+
+/**
+ * Whether `from` may bind the kit Worker `target`: no environment is known to lack it, and one that could not be read is
+ * vouched for by another that ships it, or by a Worker composing it for `dev`.
+ */
+function kitBindable(project: ServiceProject, target: string, reach: KitHostReach): boolean {
+  if (reach.absences.length > 0) return false;
+  return reach.shipped || project.workers.some((worker) => worker.capabilities.includes(target));
 }
 
 /** The `apps/` Worker a name means — its directory name or its deploy name — or `undefined`. */
@@ -186,9 +341,12 @@ function appWorker(project: ServiceProject, name: string): ServiceWorker | undef
   return project.workers.find((worker) => worker.app === name || worker.deployedAs === name);
 }
 
-/** Every Worker `from` may bind: the other `apps/` Workers, then the kit Workers the project composes. */
+/** Every Worker `from` may bind: the other `apps/` Workers, then the kit Workers every environment deploys. */
 export function bindableFrom(project: ServiceProject, from: string): string[] {
-  return [...project.workers.map((worker) => worker.app).filter((app) => app !== from), ...project.kit];
+  const kit = HOST_WORKERS.map((spec) => spec.capability).filter((capability) =>
+    kitBindable(project, capability, kitHostReach(project, from, capability)),
+  );
+  return [...project.workers.map((worker) => worker.app).filter((app) => app !== from), ...kit];
 }
 
 /** The `apps/` Worker `--from` names. A kit Worker is refused: a binding is held by the adopter's own Worker. */
@@ -214,7 +372,86 @@ export interface ResolvedTarget {
   kind: ServiceTargetKind;
 }
 
-/** The Worker `--to` names, from `from`'s side: never itself, and a kit Worker only when its host is composed. */
+/** Which kind of Worker a bound name is. An `apps/` Worker that holds a kit host's name is the app's. */
+function kindOf(project: ServiceProject, target: string): ServiceTargetKind {
+  return appWorker(project, target) === undefined && hostWorkerFor(target) ? "kit" : "app";
+}
+
+/** Why there is no kit Worker to bind, as one sentence or two. */
+function absenceMessage(absence: KitHostAbsence, from: string, to: string): string {
+  const named = absence.environments?.join(" and ");
+  const where = named === undefined ? "" : ` in ${named}`;
+  const there = named === undefined ? "" : " there";
+  if (absence.host === "own") {
+    const why = absence.kind === "unneeded" ? `Its ${to} config needs none` : `It does not compose ${to}`;
+    return `${from} owns a binding the ${to} Worker reads, so it calls one of its own. ${why}${where}, so there is none to bind${there}.`;
+  }
+  if (absence.host === "shared") {
+    return `Only other Workers' own ${to} Workers are deployed${where}, so there is no shared ${to} Worker for ${from} to bind${there}.`;
+  }
+  return absence.kind === "unneeded"
+    ? `This project's ${to} config needs no Worker of its own${where}, so there is no ${to} Worker to bind${there}.`
+    : `No Worker in this project composes ${to}${where}, so there is no ${to} Worker to bind${there}.`;
+}
+
+/**
+ * What would put the missing host there, as an instruction without a period, for the binder `from`. Shared with
+ * `doctor`, which finds the same absence in a config edited by hand.
+ */
+export function absenceRemedy(absence: KitHostAbsence, from: string, to: string): string {
+  const own = absence.host === "own" ? ` in apps/${from}` : "";
+  const named = absence.environments?.join(" and ");
+  if (absence.kind === "uncomposed") return `Compose ${to}${own}${named === undefined ? "" : ` in ${named} too`}`;
+  const need = hostWorkerFor(to)?.neededBy ?? `Give ${to} a config that needs its Worker`;
+  const place = absence.host === "shared" ? " in a Worker that shares its bindings" : own;
+  return `${need}${place === "" ? "" : `,${place}`}${named === undefined ? "" : `, in ${named} too`}`;
+}
+
+/** The refusal for a kit Worker some environment is known to lack. */
+function absentKitWorker(
+  project: ServiceProject,
+  from: ServiceWorker,
+  to: string,
+  absences: readonly KitHostAbsence[],
+  projectDir: string,
+): NotFoundError {
+  const message = absences.map((absence) => absenceMessage(absence, from.app, to)).join(" ");
+  const remedies = absences.map((absence) => `${absenceRemedy(absence, from.app, to)}.`).join(" ");
+  if (absences.some((absence) => absence.environments !== null)) {
+    return new NotFoundError({ message, action: `A binding is written to every environment. ${remedies}` });
+  }
+  if (absences.some((absence) => absence.kind === "unneeded")) {
+    const bindable = bindableFrom(project, from.app).join(", ") || "none";
+    return new NotFoundError({ message, action: `${remedies} Bindable: ${bindable}.` });
+  }
+  return new NotFoundError({
+    message,
+    action: addAction(
+      addPlan({
+        capability: to,
+        workers: [workerDirOf(from)],
+        factsFor: workerAddFacts(projectDir, workerDirOf(from)),
+        composed: new Set(from.capabilities),
+      }),
+      (add) => `Run ${add} first.`,
+    ),
+  });
+}
+
+/** The refusal for a kit Worker no config that loads composes, while another would not load. Never an absence. */
+function unreadKitWorker(to: string, [first]: readonly ServiceEnvironment[]): ValidationError {
+  const broken = first?.workers.find((worker) => worker.loadError !== undefined);
+  return new ValidationError({
+    message: `Whether this project has ${/^[aeiou]/.test(to) ? "an" : "a"} ${to} Worker to bind is not known: apps/${broken?.app}/pithy.config.ts would not load for ${first?.env}.`,
+    action: `${sentenceOf(broken?.loadError)} Then run this again.`,
+  });
+}
+
+/**
+ * The Worker `--to` names, from `from`'s side: never itself, and a kit Worker only when every deployed environment
+ * ships the host `from` would reach. A binding is written to all of them, and an upload binding a script that is not
+ * there is refused. An environment whose config will not load is not known to lack it, and never refuses on its own.
+ */
 export function resolveBindTarget(
   project: ServiceProject,
   from: ServiceWorker,
@@ -231,19 +468,10 @@ export function resolveBindTarget(
   }
   if (app) return { name: app.app, kind: "app" };
   if (hostWorkerFor(to)) {
-    if (project.kit.includes(to)) return { name: to, kind: "kit" };
-    throw new NotFoundError({
-      message: `No Worker in this project composes ${to}, so there is no ${to} Worker to bind.`,
-      action: addAction(
-        addPlan({
-          capability: to,
-          workers: [workerDirOf(from)],
-          factsFor: workerAddFacts(projectDir, workerDirOf(from)),
-          composed: new Set(from.capabilities),
-        }),
-        (add) => `Run ${add} first.`,
-      ),
-    });
+    const reach = kitHostReach(project, from.app, to);
+    if (kitBindable(project, to, reach)) return { name: to, kind: "kit" };
+    if (reach.absences.length === 0) throw unreadKitWorker(to, reach.unread);
+    throw absentKitWorker(project, from, to, reach.absences, projectDir);
   }
   throw new ValidationError({
     message: `No Worker named ${to}.`,
@@ -413,7 +641,7 @@ export async function unbindWorker(options: UnbindWorkerOptions): Promise<Servic
     options.binding !== undefined ? service.binding === options.binding : service.target === to,
   );
   if (!found) {
-    const kind: ServiceTargetKind | null = to === null ? null : hostWorkerFor(to) ? "kit" : "app";
+    const kind: ServiceTargetKind | null = to === null ? null : kindOf(project, to);
     return {
       from: from.app,
       to,
@@ -434,7 +662,7 @@ export async function unbindWorker(options: UnbindWorkerOptions): Promise<Servic
     from: from.app,
     to: found.target,
     binding: found.binding,
-    kind: hostWorkerFor(found.target) ? "kit" : "app",
+    kind: kindOf(project, found.target),
     changed: true,
   };
 }
@@ -467,8 +695,10 @@ export function boundRefusal(target: string, binders: readonly string[]): Confli
  */
 export async function bindsKitWorker(options: ServiceProjectOptions): Promise<boolean> {
   try {
-    const { edges } = await readServiceProject(options);
-    return edges.some((edge) => hostWorkerFor(edge.to) !== undefined);
+    const project = await readServiceProject(options);
+    return [project, ...project.environments].some(({ edges }) =>
+      edges.some((edge) => kindOf(project, edge.to) === "kit"),
+    );
   } catch {
     return false;
   }

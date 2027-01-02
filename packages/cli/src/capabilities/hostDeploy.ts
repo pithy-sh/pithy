@@ -15,6 +15,7 @@ import { type RetryWait, withUnseenWorkerRetry } from "../project/unseenWorkerRe
 import { runWrangler, type WranglerAccount } from "../project/wrangler";
 import {
   deployStamp,
+  markKitHost,
   type ReadWorkerVars,
   readDeployedStamp,
   recordDeployStamp,
@@ -189,7 +190,7 @@ export interface HostDeployPlan {
 
 /** The gate's answer, and everything the upload after it needs. */
 interface HostDeployDecision extends HostDeployPlan {
-  /** The config wrangler would read: marked {@link UNFINISHED_STAMP} when the version is known. */
+  /** The config wrangler would read: marked as the capability's, and {@link UNFINISHED_STAMP} when the version is known. */
   stamped: WorkflowHostTemplate;
   /** The stamp recorded once the deploy has finished, or `undefined` when the version could not be read. */
   stamp: string | undefined;
@@ -213,7 +214,9 @@ async function decideHostDeploy(options: HostDeployOptions): Promise<HostDeployD
   const config =
     entryPath === undefined ? options.config : { ...options.config, main: `./${hostEntryFile(options.env)}` };
   const current = options.version === null ? undefined : deployStamp(config, options.version);
-  const stamped = current === undefined ? config : stampConfig(config, UNFINISHED_STAMP);
+  // Marked after the hash is taken, and with or without a stamp: a Worker nobody can stamp is still the kit's.
+  const marked = markKitHost(config, options.capability);
+  const stamped = current === undefined ? marked : stampConfig(marked, UNFINISHED_STAMP);
 
   const verdict =
     current === undefined

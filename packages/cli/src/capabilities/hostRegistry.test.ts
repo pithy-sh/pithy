@@ -5,10 +5,19 @@ import { readdir } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/naming/environment";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { describe, expect, test } from "vitest";
 import { kitImport } from "../project/kitResolve";
 import { KIT_ROOT } from "../test-utils/kitRoot";
-import { HOST_WORKERS, hostOwnerFor, hostTemplatePath, hostWorkerFor, readHostTemplate } from "./hostRegistry";
+import {
+  HOST_WORKERS,
+  hostNeeded,
+  hostOwnerFor,
+  hostTemplatePath,
+  hostWorkerFor,
+  hostWorkflowNames,
+  readHostTemplate,
+} from "./hostRegistry";
 
 /**
  * The registry is the production answer to "which capability owns which host Worker". Two properties matter,
@@ -17,9 +26,6 @@ import { HOST_WORKERS, hostOwnerFor, hostTemplatePath, hostWorkerFor, readHostTe
 
 /** `packages/` — the root every capability's template is discovered under. */
 const PACKAGES_DIR = resolve(import.meta.dirname, "../../..");
-
-/** Committed templates no resolver drives. One entry, and it is the same decision `hostTemplates.test.ts` records. */
-const UNRESOLVED = ["leaderboard/src/rank/wrangler.jsonc"];
 
 /** Every `wrangler.jsonc` committed under a package's `src/`, relative to `packages/`. */
 async function committedTemplates(): Promise<string[]> {
@@ -39,7 +45,7 @@ async function committedTemplates(): Promise<string[]> {
 }
 
 /**
- * The options each capability's composer needs before it will build. Two do; the rest default.
+ * The options each capability's composer needs before it will build. The rest default.
  *
  * A table rather than a per-capability fixture, because {@link composed} is what makes every case in
  * this file drive the resolver the way `pithy dev` and `pithy deploy --kit` both do — with the
@@ -48,6 +54,7 @@ async function committedTemplates(): Promise<string[]> {
  */
 const COMPOSE_OPTIONS: Record<string, Record<string, unknown>> = {
   email: { fromAddress: "hello@acme.dev", baseUrl: "https://api.acme.dev" },
+  leaderboard: { boards: [{ key: "daily-points", direction: "desc", window: "0 0 * * *", retain: 7 }] },
   payments: { billingSubject: "user" },
   secrets: { registry: {} },
 };
@@ -79,14 +86,41 @@ function devContext(capability: Capability) {
 }
 
 describe("the host-worker registry", () => {
-  test("names every committed host template, or records why not", async () => {
+  test("names every committed host template", async () => {
     const covered = HOST_WORKERS.map((spec) => relative(PACKAGES_DIR, hostTemplatePath(KIT_ROOT, spec.entry))).sort();
-    expect([...covered, ...UNRESOLVED].sort()).toEqual(await committedTemplates());
+    expect(covered).toEqual(await committedTemplates());
   });
 
   test("resolves a capability by name, and answers nothing for one that hosts no Workflows", () => {
     expect(hostWorkerFor("email")?.entry).toBe("@pithy-sh/email/src/workflows/worker");
     expect(hostWorkerFor("auth")).toBeUndefined();
+  });
+
+  test("leaderboard's host is needed only when its config says so, and unknown when it does not say", async () => {
+    const spec = hostWorkerFor("leaderboard");
+    if (!spec) throw new Error("leaderboard has a host");
+    const live = leaderboard({ boards: [{ key: "b1", direction: "desc" }] });
+    expect(hostNeeded(spec, await composed("leaderboard"))).toBe(true);
+    expect(hostNeeded(spec, live)).toBe(false);
+    expect(hostNeeded(spec, { name: "leaderboard", requiredBindings: [] })).toBeUndefined();
+  });
+
+  test("leaderboard names each board its new worker prunes, and nothing for a capability that does not say", async () => {
+    const spec = hostWorkerFor("leaderboard");
+    expect(spec?.createdNotes?.(await composed("leaderboard"))).toEqual(["daily-points keeps 7 windows"]);
+    expect(spec?.createdNotes?.({ name: "leaderboard", requiredBindings: [] })).toEqual([]);
+  });
+
+  /** The names a teardown deletes by, held to the names a deploy gives. */
+  test("hostWorkflowNames names the Workflow leaderboard's host registers, though the capability declares none", async () => {
+    const spec = hostWorkerFor("leaderboard");
+    if (!spec) throw new Error("leaderboard has a host");
+    const capability = await composed("leaderboard");
+    expect(capability.workflows).toBeUndefined();
+    const config = await spec.resolve(await readHostTemplate(KIT_ROOT, spec.entry), devContext(capability));
+    expect(hostWorkflowNames(spec, capability, { project: "acme", env: LOCAL_ENVIRONMENT })).toEqual(
+      config.workflows?.map((workflow) => workflow.name),
+    );
   });
 
   describe.each(HOST_WORKERS)("$capability", (spec) => {

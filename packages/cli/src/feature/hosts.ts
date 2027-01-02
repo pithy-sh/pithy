@@ -12,6 +12,8 @@ import {
   type FeatureIndex,
   type FeatureIndexOptions,
   HOST_WORKERS,
+  type HostWorkerSpec,
+  hostNeeded,
   hostOwnerFor,
   hostWorkerFor,
 } from "../capabilities/hostRegistry";
@@ -38,10 +40,11 @@ import { provisionableBindings } from "./bindings";
  * `<project>-feature-…`, one Worker every open branch would share, and that host fails rather than deploys.
  */
 
-/** The capabilities, of those composed, that own a kit host — in registry order, which is deploy order. */
+/** The capabilities, of those composed, whose configuration needs a kit host — in registry order, which is deploy order. */
 export function featureHostCapabilities(capabilities: readonly Capability[]): string[] {
-  const composed = new Set(capabilities.map((capability) => capability.name));
-  return HOST_WORKERS.filter((spec) => composed.has(spec.capability)).map((spec) => spec.capability);
+  return HOST_WORKERS.filter((spec) =>
+    capabilities.some((capability) => capability.name === spec.capability && hostNeeded(spec, capability) === true),
+  ).map((spec) => spec.capability);
 }
 
 /**
@@ -72,14 +75,21 @@ export function featureHostScripts(
  * **Refuse an app Worker whose feature script name is a kit host's.** `featureWorkerName(identity, "email")` is
  * both `apps/email`'s feature name and email's feature host: one would deploy over the other, and teardown could
  * not tell them apart. A declared environment has no such collision because an app's name there is its own
- * `wrangler.jsonc` `name`. Checked against every registry host, for the reason {@link featureHostScripts} gives.
+ * `wrangler.jsonc` `name`. Checked against every registry host, for the reason {@link featureHostScripts} gives, except
+ * one the configuration decides on, which takes the name only when a composition puts it there.
  */
 export function assertNoFeatureHostCollision(
   identity: FeatureIdentity,
   workers: readonly ProvisionWorkerNames[],
+  takesName: (spec: HostWorkerSpec) => boolean,
 ): void {
   const scope = featureScope(identity);
-  const hosts = new Map(featureHostScripts(identity).map((host) => [host.script, host.capability]));
+  const taken = new Set(HOST_WORKERS.filter(takesName).map((spec) => spec.capability));
+  const hosts = new Map(
+    featureHostScripts(identity)
+      .filter((host) => taken.has(host.capability))
+      .map((host) => [host.script, host.capability]),
+  );
   for (const worker of workers) {
     const script = scope.worker(worker);
     const capability = hosts.get(script);

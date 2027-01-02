@@ -22,6 +22,7 @@ import {
 } from "@pithy-sh/secrets/src/provision/provisionSecrets";
 import type { SecretRegistry } from "@pithy-sh/secrets/src/registry";
 import type { CliAuditEmit } from "../audit/cliAudit";
+import { takesSharedHostName } from "../capabilities/hostRegistry";
 import { managerMintedSecrets, mintDeclaredSecrets, storeSecretMinter } from "../capabilities/mintSecrets";
 import { unhostableAppJobs } from "../project/appWorkflows";
 import { type KitDeployReport, summarizeKitDeploy } from "../project/deployKit";
@@ -290,7 +291,9 @@ export async function provisionFeature(options: ProvisionFeatureOptions): Promis
     projectDir: options.projectDir,
   });
   // Before anything is created: an app Worker that would deploy under a kit host's name.
-  assertNoFeatureHostCollision(options.identity, workers.map(provisionWorkerNames));
+  assertNoFeatureHostCollision(options.identity, workers.map(provisionWorkerNames), (spec) =>
+    takesSharedHostName(spec, workers),
+  );
   // Before anything is created: a job the app declares with no class to run it. The stanza writer
   // refuses it too — `planAppWorkflows` cannot name a Workflow with no `className`, exactly as `pithy worker
   // sync` cannot — but that writer runs after every resource and store entry, so a refusal there would leave the
@@ -432,10 +435,15 @@ export async function provisionFeature(options: ProvisionFeatureOptions): Promis
 
   // Every composed host, deployed or unchanged — a skip is as fatal as a failure here, because each one is a
   // Worker the feature's app dispatches into, and a missing row is a host the pass never reached.
-  const expected = featureHostCapabilities(options.capabilities);
+  // Every Worker's own composition is read, because one may need a host another's config of the capability does not.
+  const expected = featureHostCapabilities([
+    ...options.capabilities,
+    ...workers.flatMap((worker) => worker.capabilities),
+  ]);
   const reasons = [
     ...hosts.problems,
-    ...hosts.workers.filter((row) => !deployed.has(hostKey(row))).map(summarizeKitDeploy),
+    // A deleted host is one this feature's config no longer needs, so nothing dispatches into it.
+    ...hosts.workers.filter((row) => row.outcome !== "deleted" && !deployed.has(hostKey(row))).map(summarizeKitDeploy),
     ...expected
       .filter((capability) => !hosts.workers.some((row) => row.capability === capability))
       .map((capability) => `${capability}: not deployed. Nothing composed it where the kit pass looked.`),

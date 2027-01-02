@@ -8,7 +8,7 @@ import { InternalError } from "@pithy-sh/core/src/error/pithyError";
 import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { configFromArgs, NO_PROVISION_ARG, TOP_LEVEL_STANZA_ARG } from "../project/effectiveConfig";
-import { DEPLOY_STAMP_VAR, deployStamp, UNFINISHED_STAMP } from "../provision/deployStamp";
+import { DEPLOY_STAMP_VAR, deployStamp, KIT_HOST_VAR, UNFINISHED_STAMP } from "../provision/deployStamp";
 import { narrate, type ProgressEvent } from "../terminal/progress";
 import { deployHostWorker, type HostDeployOptions, planHostDeploy } from "./hostDeploy";
 
@@ -120,6 +120,11 @@ describe("deployHostWorker", () => {
     expect(deploys[0]?.config.vars?.[DEPLOY_STAMP_VAR]).toBe(UNFINISHED_STAMP);
     expect(written).toEqual([["acme-prod-email", DEPLOY_STAMP_VAR, CURRENT]]);
     expect(deploys[0]?.dir).toBe(dir);
+  });
+
+  test.each(["0.1.7", null])("every upload says whose Worker it is, from package version %s", async (version) => {
+    await run({ vars: null, version });
+    expect(deploys[0]?.config.vars?.[KIT_HOST_VAR]).toBe("email");
   });
 
   test("a deploy that fails after its upload records no stamp, so the next run deploys again", async () => {

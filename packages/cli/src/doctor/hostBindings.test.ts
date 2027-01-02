@@ -140,6 +140,28 @@ describe("checkHostBindings", () => {
     expect(await run(["DB"])).toEqual({ state: "ok", stale: [] });
   });
 
+  test("a service binding into an app Worker that holds a host's name is the app's", async () => {
+    const scores = join(dir, "apps", "leaderboard");
+    await mkdir(scores, { recursive: true });
+    await writeFile(
+      join(scores, "wrangler.jsonc"),
+      JSON.stringify({ name: "acme-leaderboard", env: { staging: { name: "acme-staging-leaderboard" } } }),
+    );
+    await writeFile(
+      join(two, "wrangler.jsonc"),
+      JSON.stringify({
+        name: "acme-two",
+        env: { staging: { services: [{ binding: "SCORES", service: "acme-staging-leaderboard" }] } },
+      }),
+    );
+    const workers: WorkerTarget[] = [
+      { name: "acme-two", dir: two, hasWrangler: true, ownBindings: ["DB"] },
+      { name: "acme-leaderboard", dir: scores, hasWrangler: true },
+    ];
+    const check = await checkHostBindings({ projectDir: dir, workers, capabilitiesFor: async () => [] });
+    expect(check).toEqual({ state: "ok", stale: [] });
+  });
+
   test("a Worker whose ownBindings split audit's paired bindings is not checked, and doctor does not throw", async () => {
     const audit = { name: "audit", requiredBindings: [] } as unknown as Capability;
     await writeFile(

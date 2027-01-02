@@ -16,6 +16,16 @@ _Everything else is on the site. `pithy.sh/docs` is canonical — new prose goes
 
 A board whose key follows your content — one per level, per player-made level, per variation — is a family, not a list. `families: [{ pattern: "level/:levelId", direction: "asc" }]` declares the shape once; `POST /leaderboard/level/abc` and every read under it address the board `level/abc`, made by its first accepted score. A read before then answers an empty board. An optional `allow(key, c)` refuses an id the Worker does not know before anything is written, as `leaderboard/board_not_found`. An instance ranks, windows, moderates, purges and exports exactly as a configured board does, and its shape is fixed once it has entries: change the family and an instance that already has scores refuses the next one with `leaderboard/board_immutable`, while a new instance takes the new shape. An id is letters, digits, dashes and underscores, up to 64 characters, and cannot be `segment`. Instances are never removed, and nothing caps how many a family has; `allow` is how you bound them.
 
+## Retention and the rank worker
+
+`retain: 7` keeps a board's last seven closed windows, and `retainDays: 90` keeps ninety days of them. `rank: { materialize: "0 * * * *" }` stores ranks on a schedule. Each is work on a clock, done by one small Worker of its own, and you write nothing for it: `pithy deploy` deploys it when your config needs it, and `pithy dev` runs it against your local database. It runs on the `materialize` schedule, or hourly without one.
+
+**Its first run deletes every closed window past your limit, for good.** The deploy that creates it, or cannot tell whether it is already there, prints each board's rule, and `pithy deploy --dry-run` shows them before anything ships. Take the settings out of the config and the next deploy deletes the worker. A board set that ranks live and keeps everything, the default, has none.
+
+Workers that share a database share one rank worker, holding every board of each. Give a board the same limits in all of them: a deploy refuses two rules for one board.
+
+`pithy deploy` needs `leaderboard()` in the config to delete the worker, so drop the settings and deploy before you remove the capability.
+
 ## Player handles
 
 The top, around, segment and own-rank reads take `include=handle` (in the body for a segment) and return each player's public handle beside their entry, from `auth({ handles: true })`: null for a player who has none. The handles for a page come from one batched call to core's `PublicIdentity` seam, `c.var.publicIdentity`, so the leaderboard never reads auth's tables. In a Worker without handles the field is absent, not an error. `readTop`, `readAround`, `readSegment` and `readOwnRank` in the web client take `include: "handle"`.

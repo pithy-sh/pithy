@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Capability } from "@pithy-sh/core/src/capability/capability";
 import { commandName } from "@pithy-sh/core/src/cli/command";
 import { envStem } from "@pithy-sh/core/src/env/stem";
@@ -17,7 +17,9 @@ import {
   HOST_WORKERS,
   type HostDeliveryIdentity,
   type HostOwner,
+  type HostSharer,
   type HostWorkerSpec,
+  hostNeeded,
   hostOwnerFor,
   hostTemplatePath,
   hostWorkerFor,
@@ -89,6 +91,8 @@ export interface HostWorker {
    * can treat an absence as "use schema defaults" and ship defaults over an adopter's configuration.
    */
   composed: Capability;
+  /** Every Worker this host serves and how each composes the capability: those sharing it, or its one owner. */
+  sharers: readonly HostSharer[];
   /**
    * Every *other* capability this host's composition reaches, for the resolutions that read across them — testers'
    * host takes its sending identity from the email capability's config, and the secrets manager aggregates every
@@ -127,6 +131,23 @@ interface HostSource {
   owner?: HostOwner;
 }
 
+/**
+ * A host this project could have deployed before and whose composition now says it is not needed. Named, never looked
+ * up: whether one is on the account is for the caller that holds the credentials.
+ */
+export interface LeftoverHost {
+  spec: HostWorkerSpec;
+  /** A composition of the host's capability, which its Workflows are named from. */
+  capability: Capability;
+  /** The `apps/<owner>` Worker it would be the own host of. Absent for the shared host. */
+  owner?: string;
+  /**
+   * The host is unneeded because of who owns the bindings it reads, whatever the capability's config says. Every
+   * project composing the capability has such a name, so it is worth a word only when one is found.
+   */
+  byOwnership?: true;
+}
+
 /** What discovery found, and anything it had to survive on the way. */
 export interface HostWorkerDiscovery {
   hosts: HostWorker[];
@@ -142,12 +163,26 @@ export interface HostWorkerDiscovery {
   notes: string[];
 }
 
+/** {@link HostWorkerDiscovery}, and the hosts a deploy may find left behind. */
+export interface HostWorkerReport extends HostWorkerDiscovery {
+  /**
+   * The hosts no composition needs, where every Worker that composes the capability was read and says what it needs.
+   * Empty when a Worker could not be read: what it needs is then unknown.
+   */
+  leftovers: LeftoverHost[];
+}
+
 /** Options for {@link discoverHostWorkers}. */
 export interface DiscoverHostWorkersOptions {
   projectDir: string;
   /** Every discovered app Worker. Their composed capabilities decide the host set. */
   workers: readonly WorkerTarget[];
-  /** Seam: the capabilities one Worker composes. Defaults to loading its `apps/<name>/pithy.config.ts`. */
+  /**
+   * The environment each Worker's config is composed for. Defaults to `dev`, which is what runs locally; a deploy
+   * names its own, because a config may set different limits, or none, for each.
+   */
+  env?: string;
+  /** Seam: the capabilities one Worker composes. Defaults to loading its `apps/<name>/pithy.config.ts` for `env`. */
   capabilitiesFor?: (workerDir: string) => Promise<Capability[]>;
 }
 
@@ -183,15 +218,15 @@ function hostDev(): WorkerTarget["dev"] {
  * A Worker that has no `pithy.config.ts` at all and no `wrangler.jsonc` either is a dev-only process
  * rather than an unreadable Worker: it composes nothing, and nothing is said about it.
  */
-export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): Promise<HostWorkerDiscovery> {
+export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): Promise<HostWorkerReport> {
   const capabilitiesFor =
     options.capabilitiesFor ??
-    ((dir: string) => composeFor(LOCAL_ENVIRONMENT, async (load) => allCapabilities(await load(dir))));
+    ((dir: string) => composeFor(options.env ?? LOCAL_ENVIRONMENT, async (load) => allCapabilities(await load(dir))));
 
   const notes: string[] = [];
   const composed = new Map<string, { capability: Capability; dir: string }>();
   // Every Worker's composition, in discovery order: a Worker that owns what a host binds gets its own host.
-  const compositions: { worker: WorkerTarget; capabilities: Capability[] }[] = [];
+  const compositions: Composition[] = [];
   for (const worker of options.workers) {
     let capabilities: Capability[];
     try {
@@ -218,7 +253,7 @@ export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): 
     for (const capability of capabilities) {
       if (composed.has(capability.name)) continue;
       const spec = hostWorkerFor(capability.name);
-      if (spec && hostOwnerFor(spec, capability, worker)) continue;
+      if (spec && (hostNeeded(spec, capability) !== true || hostOwnerFor(spec, capability, worker))) continue;
       composed.set(capability.name, { capability, dir: worker.dir });
     }
   }
@@ -227,7 +262,7 @@ export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): 
   for (const { worker, capabilities } of compositions) {
     for (const capability of capabilities) {
       const spec = hostWorkerFor(capability.name);
-      const owner = spec && hostOwnerFor(spec, capability, worker);
+      const owner = spec && hostNeeded(spec, capability) === true && hostOwnerFor(spec, capability, worker);
       if (!owner) continue;
       owned.set(capability.name, [...(owned.get(capability.name) ?? []), { capability, dir: worker.dir, owner }]);
     }
@@ -266,7 +301,7 @@ export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): 
   } catch (error) {
     notes.push("The capability hosts could not be assembled, so none of them will run.");
     notes.push(`  ${messageOf(error)}`);
-    return { hosts: [], notes };
+    return { hosts: [], leftovers: [], notes };
   }
   // A Worker's own host reads that Worker's capability objects, so they are assembled as that Worker assembles them.
   const ownSets = new Map<string, Capability[]>();
@@ -303,6 +338,9 @@ export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): 
       capability: spec.capability,
       spec,
       composed: source.capability,
+      sharers: source.owner
+        ? [{ worker: source.owner.worker, capability: source.capability }]
+        : sharersOf(spec, compositions),
       siblings: set.filter((one) => one.name !== spec.capability),
       sourceDir: source.dir,
       ...(source.owner ? { owner: source.owner } : {}),
@@ -318,7 +356,51 @@ export async function discoverHostWorkers(options: DiscoverHostWorkersOptions): 
       add(spec, entry, ownSets.get(entry.dir) ?? [entry.capability]);
   }
 
-  return { hosts, notes };
+  return { hosts, leftovers: notes.length > 0 ? [] : leftoverHosts(compositions), notes };
+}
+
+/** What one Worker composes, as discovery read it. */
+interface Composition {
+  worker: WorkerTarget;
+  capabilities: Capability[];
+}
+
+/** Every Worker sharing a capability's host, and how each composes the capability. */
+function sharersOf(spec: HostWorkerSpec, compositions: readonly Composition[]): HostSharer[] {
+  return compositions.flatMap(({ worker, capabilities }) => {
+    const capability = capabilities.find((one) => one.name === spec.capability);
+    if (capability === undefined || hostOwnerFor(spec, capability, worker)) return [];
+    return [{ worker: basename(worker.dir), capability }];
+  });
+}
+
+/**
+ * Every host the compositions say is not needed. The shared one when each Worker sharing it says so, or when none
+ * shares it because each owns what it reads; a Worker's own when its config needs none, or when the Worker shares. A
+ * composition that does not say what it needs leaves the hosts it could use alone.
+ */
+function leftoverHosts(compositions: readonly Composition[]): LeftoverHost[] {
+  return HOST_WORKERS.filter((spec) => spec.needed !== undefined).flatMap((spec) => {
+    const composing = compositions.flatMap(({ worker, capabilities }) => {
+      const capability = capabilities.find((one) => one.name === spec.capability);
+      if (capability === undefined) return [];
+      const owns = hostOwnerFor(spec, capability, worker) !== undefined;
+      return [{ capability, worker: basename(worker.dir), owns, needed: hostNeeded(spec, capability) }];
+    });
+    const leftovers: LeftoverHost[] = [];
+    const [first] = composing;
+    const sharing = composing.filter((one) => !one.owns);
+    if (first && sharing.length === 0 && composing.every((one) => one.needed !== undefined)) {
+      leftovers.push({ spec, capability: first.capability, byOwnership: true });
+    } else if (first && sharing.length > 0 && sharing.every((one) => one.needed === false)) {
+      leftovers.push({ spec, capability: first.capability });
+    }
+    for (const { capability, worker, owns, needed } of composing) {
+      if (owns && needed === false) leftovers.push({ spec, capability, owner: worker });
+      if (!owns && needed !== undefined) leftovers.push({ spec, capability, owner: worker, byOwnership: true });
+    }
+    return leftovers;
+  });
 }
 
 /** Options for {@link materializeHostConfigs}. */
@@ -388,6 +470,7 @@ export async function materializeHostConfigs(options: MaterializeHostConfigsOpti
         // the account from `.dev.vars` like every other Worker.
         accountId: () => "",
         capability: host.composed,
+        sharers: host.sharers,
         siblings: host.siblings,
         simulateDelivery: options.simulateDelivery,
       });

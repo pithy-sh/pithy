@@ -185,7 +185,7 @@ $ pithy lakehouse materialize dailyPageRollup --params '{"tenantId":"acme","from
 
 ```
 $ pithy lakehouse delete purge --table pageViews --tenant acme --env staging --dry-run --json
-{"command":"lakehouse delete","schemaVersion":1,"operation":"purge","env":"staging","lakehouse":"analytics","table":"pageViews","dryRun":true,"deletedRows":1204,"versions":[{"tableName":"page_views__3f1c2a9d","deletedRows":1204,"deletedFiles":0,"rewrittenFiles":0,"attempts":0}],"snapshotExpiration":{"maxSnapshotAge":"7d","minSnapshotsToKeep":1},"bytes":"The bytes leave R2 after about 7 days, the table's snapshot age, once Basin's catalog maintenance expires the snapshots that still hold them. That maintenance runs each table on a 1 hour schedule and can start later.","plan":{"files":[],"resources":[],"migrations":[],"secrets":[],"data":[],"notes":["…"]}}
+{"command":"lakehouse delete","schemaVersion":1,"operation":"purge","env":"staging","lakehouse":"analytics","table":"pageViews","dryRun":true,"deletedRows":1204,"versions":[{"tableName":"page_views__3f1c2a9d","deletedRows":1204,"deletedFiles":0,"rewrittenFiles":0,"attempts":0}],"snapshotExpiration":{"maxSnapshotAge":"7d","minSnapshotsToKeep":1},"bytes":"The bytes leave R2 after about 7 days, the table's snapshot age, once Basin's catalog maintenance expires the snapshots that still hold them. That maintenance runs each table on a 1 hour schedule and can start later.","plan":{"files":[],"resources":[],"deletions":[],"migrations":[],"secrets":[],"data":[],"notes":["…"]}}
 ```
 
 | key | type | meaning |

@@ -7,7 +7,7 @@ import { FEATURE_ENVIRONMENT, LOCAL_ENVIRONMENT } from "@pithy-sh/core/src/namin
 import { environmentScope } from "@pithy-sh/core/src/naming/provisionScope";
 import { workflowHostName } from "@pithy-sh/core/src/workflow/naming";
 import { stringify } from "comment-json";
-import { hostOwnerFor, hostWorkerFor } from "../capabilities/hostRegistry";
+import { type HostWorkerSpec, hostOwnerFor, hostWorkerFor } from "../capabilities/hostRegistry";
 import { bindingSlot } from "./bindingEntries";
 import type { ServiceDeclaration } from "./configBindingSource";
 import { readWranglerConfig, writeWranglerConfig } from "./wrangler";
@@ -40,6 +40,21 @@ export interface ServiceWorkerNames {
   ownBindings?: readonly string[];
   /** The capabilities it composes, when they loaded: the host a target binds is read off the composed object. */
   composed?: readonly Capability[];
+}
+
+/**
+ * The Worker whose own host a kit target is when `caller` calls it, or `undefined` for the shared host: the caller's own
+ * where it owns a binding the host binds, whether or not it composes the capability.
+ */
+export function kitHostOwner(
+  spec: HostWorkerSpec,
+  caller: ServiceWorkerNames,
+  options: { refuseSplit?: boolean } = {},
+): string | undefined {
+  const composed =
+    caller.composed?.find((capability) => capability.name === spec.capability) ??
+    ({ name: spec.capability, requiredBindings: [] } as unknown as Capability);
+  return hostOwnerFor(spec, composed, caller, options)?.worker;
 }
 
 /**
@@ -78,10 +93,7 @@ export async function serviceScripts(project: string, workers: readonly ServiceW
     const spec = hostWorkerFor(target);
     if (spec) {
       const caller = from === undefined ? undefined : workers.find((candidate) => candidate.app === from);
-      const composed =
-        caller?.composed?.find((capability) => capability.name === target) ??
-        ({ name: target, requiredBindings: [] } as unknown as Capability);
-      const owner = caller ? hostOwnerFor(spec, composed, caller)?.worker : undefined;
+      const owner = caller ? kitHostOwner(spec, caller) : undefined;
       return workflowHostName({
         ...environmentScope(project, env).workflowHost,
         capability: target,

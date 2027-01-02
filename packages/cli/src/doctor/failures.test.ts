@@ -121,9 +121,42 @@ describe("each gating check is one entry, with its fix", () => {
       checkServiceBindings: async () => ({
         state: "faulty",
         faults: [
-          { kind: "missing-target", worker: "app-a", binding: "APP_Z", target: "app-z", path: null },
-          { kind: "uncomposed", worker: "app-a", binding: "EMAIL", target: "email", path: null },
-          { kind: "loop", worker: "app-a", binding: null, target: null, path: ["app-a", "app-b", "app-a"] },
+          {
+            kind: "missing-target",
+            worker: "app-a",
+            binding: "APP_Z",
+            target: "app-z",
+            path: null,
+            environments: null,
+            host: null,
+          },
+          {
+            kind: "uncomposed",
+            worker: "app-a",
+            binding: "EMAIL",
+            target: "email",
+            path: null,
+            environments: null,
+            host: null,
+          },
+          {
+            kind: "unneeded",
+            worker: "app-a",
+            binding: "LEADERBOARD",
+            target: "leaderboard",
+            path: null,
+            environments: null,
+            host: null,
+          },
+          {
+            kind: "loop",
+            worker: "app-a",
+            binding: null,
+            target: null,
+            path: ["app-a", "app-b", "app-a"],
+            environments: null,
+            host: null,
+          },
         ],
       }),
     });
@@ -140,10 +173,20 @@ describe("each gating check is one entry, with its fix", () => {
       },
       {
         check: "serviceBindings",
+        detail:
+          "app-a binds LEADERBOARD to leaderboard, and this project's leaderboard config needs no Worker of its own, so it is not deployed.",
+        fix: null,
+      },
+      {
+        check: "serviceBindings",
         detail: "app-b -> app-a closes a loop: app-a -> app-b -> app-a.",
         fix: null,
       },
     ]);
+    const text = renderDoctorText(report);
+    expect(text).toContain("Add email back, or unbind EMAIL with pithy worker unbind.");
+    expect(text).toContain("Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`, or unbind");
+    expect(text).not.toContain("Add leaderboard back");
   });
 
   test("a Workflow binding into the kit host that reads another database names the provision for its environment", async () => {
@@ -1124,7 +1167,17 @@ describe("every finding in every block carries fix", () => {
       }),
       checkServiceBindings: async () => ({
         state: "faulty",
-        faults: [{ kind: "missing-target", worker: "api", binding: "APP_Z", target: "app-z", path: null }],
+        faults: [
+          {
+            kind: "missing-target",
+            worker: "api",
+            binding: "APP_Z",
+            target: "app-z",
+            path: null,
+            environments: null,
+            host: null,
+          },
+        ],
       }),
       checkSelfBinding: async () => ({
         state: "unbound",

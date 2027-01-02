@@ -694,10 +694,12 @@ export async function provisionEnvironment(options: ProvisionEnvironmentOptions)
     });
   };
   // A service target is an `apps/` Worker, at this scope's copy of it, or a kit Worker, at the host this scope
-  // deploys — the calling Worker's own, where it owns a binding that host binds. An app Worker cannot take a host's
-  // name (`assertWorkerName`), so the two never collide.
+  // deploys — the calling Worker's own, where it owns a binding that host binds. An app Worker holding a host's name
+  // is the one meant: it is the adopter's.
   const serviceScript = (target: string, caller?: ProvisionWorker): string => {
-    const spec = hostWorkerFor(target);
+    const spec = workers.some((worker) => worker.name === target || workerDirName(worker) === target)
+      ? undefined
+      : hostWorkerFor(target);
     if (!spec) return scopedName(resolveServiceTarget(workers, target));
     const composed = caller?.capabilities.find((capability) => capability.name === target);
     const owner = caller && composed ? hostOwnerFor(spec, composed, caller)?.worker : undefined;
