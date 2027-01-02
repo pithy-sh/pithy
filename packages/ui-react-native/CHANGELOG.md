@@ -1,5 +1,11 @@
 # @pithy-sh/ui-react-native
 
+## 0.5.0
+
+### Minor Changes
+
+- [#1154](https://github.com/pithy-sh/pithy/pull/1154) [`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db) Thanks [@kingmesal](https://github.com/kingmesal)! - Guests can now have accounts. Turn on `methods.guest` and an app gets one on first launch, gated by attestation. Add an email later and the account keeps its id.
+
 ## 0.4.0
 
 ### Minor Changes

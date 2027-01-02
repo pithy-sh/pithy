@@ -1,5 +1,19 @@
 # @pithy-sh/multiplayer
 
+## 0.8.0
+
+### Minor Changes
+
+- [#1153](https://github.com/pithy-sh/pithy/pull/1153) [`60a11a1`](https://github.com/pithy-sh/pithy/commit/60a11a1034454c32c81ed090435968eb5198c360) Thanks [@kingmesal](https://github.com/kingmesal)! - Games can now act on the clock. A model says when to wake, and `timedRounds` runs timed rounds for you. An abandoned match can forfeit or refund its stakes.
+
+### Patch Changes
+
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`81904b5`](https://github.com/pithy-sh/pithy/commit/81904b5519cda116f2e4f0b543560ca8e258ea6a), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+  - @pithy-sh/leaderboard@0.9.0
+  - @pithy-sh/ledger@0.7.2
+  - @pithy-sh/rating@0.7.2
+
 ## 0.7.1
 
 ### Patch Changes

@@ -20,7 +20,7 @@
     },
     "packages/artifacts": {
       "name": "@pithy-sh/artifacts",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -42,7 +42,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -50,7 +50,7 @@
     },
     "packages/audit": {
       "name": "@pithy-sh/audit",
-      "version": "0.11.1",
+      "version": "0.11.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -73,8 +73,8 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -82,7 +82,7 @@
     },
     "packages/auth": {
       "name": "@pithy-sh/auth",
-      "version": "0.19.1",
+      "version": "0.20.0",
       "dependencies": {
         "@better-auth/cimd": "^1.7.11",
         "@better-auth/core": "^1.7.11",
@@ -118,10 +118,10 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/email": "^0.12.1",
-        "@pithy-sh/secrets": "^0.7.1",
-        "@pithy-sh/turnstile": "^0.10.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/email": "^0.13.0",
+        "@pithy-sh/secrets": "^0.7.2",
+        "@pithy-sh/turnstile": "^0.10.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -163,7 +163,7 @@
     },
     "packages/cli": {
       "name": "@pithy-sh/cli",
-      "version": "0.33.0",
+      "version": "0.34.0",
       "bin": {
         "pithy": "./dist/bin.js",
       },
@@ -171,14 +171,14 @@
         "@clack/prompts": "^1.7.0",
         "@cloudflare/workers-types": "^5.20260729.1",
         "@modelcontextprotocol/sdk": "1.32.1",
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/email": "^0.12.1",
-        "@pithy-sh/secrets": "^0.7.1",
-        "@pithy-sh/turnstile": "^0.10.1",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/email": "^0.13.0",
+        "@pithy-sh/secrets": "^0.7.2",
+        "@pithy-sh/turnstile": "^0.10.2",
         "@pithy-sh/ui-core": "^0.1.0",
-        "@pithy-sh/ui-react": "^0.9.0",
-        "@pithy-sh/ui-react-native": "^0.4.0",
+        "@pithy-sh/ui-react": "^0.10.0",
+        "@pithy-sh/ui-react-native": "^0.5.0",
         "citty": "^0.2.2",
         "comment-json": "^5.0.0",
         "ink": "7.1.1",
@@ -230,7 +230,7 @@
     },
     "packages/cloudflare": {
       "name": "@pithy-sh/cloudflare",
-      "version": "0.13.0",
+      "version": "0.13.1",
       "dependencies": {
         "@aws-sdk/client-s3": "^3.1111.0",
         "@aws-sdk/s3-request-presigner": "^3.1111.0",
@@ -251,13 +251,13 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "zod": "^4.4.0",
       },
     },
     "packages/consent": {
       "name": "@pithy-sh/consent",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -278,7 +278,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -286,7 +286,7 @@
     },
     "packages/core": {
       "name": "@pithy-sh/core",
-      "version": "0.29.0",
+      "version": "0.30.0",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -312,7 +312,7 @@
     },
     "packages/email": {
       "name": "@pithy-sh/email",
-      "version": "0.12.1",
+      "version": "0.13.0",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -337,8 +337,8 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -346,7 +346,7 @@
     },
     "packages/i18n": {
       "name": "@pithy-sh/i18n",
-      "version": "0.29.0",
+      "version": "0.30.0",
       "devDependencies": {
         "@cloudflare/vitest-plugin": "^1.4.2",
         "@pithy-sh/auth": "workspace:*",
@@ -372,7 +372,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "@pithy-sh/ui-core": "^0.1.0",
         "@react-native-async-storage/async-storage": "^2.2.0",
         "expo-localization": "^57.0.2",
@@ -406,7 +406,7 @@
     },
     "packages/lakehouse": {
       "name": "@pithy-sh/lakehouse",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "dependencies": {
         "kysely-basin": "^0.3.1",
       },
@@ -430,9 +430,9 @@
       "peerDependencies": {
         "@duckdb/node-api": "^1.5.6-r.2",
         "@pithy-sh/basin": "^0.3.0",
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "kysely-duckdb": "^0.4.0",
@@ -445,7 +445,7 @@
     },
     "packages/leaderboard": {
       "name": "@pithy-sh/leaderboard",
-      "version": "0.8.1",
+      "version": "0.9.0",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -467,7 +467,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -475,7 +475,7 @@
     },
     "packages/ledger": {
       "name": "@pithy-sh/ledger",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -496,7 +496,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -504,7 +504,7 @@
     },
     "packages/matchmaking": {
       "name": "@pithy-sh/matchmaking",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -527,9 +527,9 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/auth": "^0.19.1",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/rating": "^0.7.1",
+        "@pithy-sh/auth": "^0.20.0",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/rating": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -541,7 +541,7 @@
     },
     "packages/media": {
       "name": "@pithy-sh/media",
-      "version": "0.9.1",
+      "version": "0.9.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -565,10 +565,10 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
-        "@pithy-sh/storage": "^0.8.1",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
+        "@pithy-sh/storage": "^0.8.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -576,7 +576,7 @@
     },
     "packages/multiplayer": {
       "name": "@pithy-sh/multiplayer",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -600,10 +600,10 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/leaderboard": "^0.8.1",
-        "@pithy-sh/ledger": "^0.7.1",
-        "@pithy-sh/rating": "^0.7.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/leaderboard": "^0.9.0",
+        "@pithy-sh/ledger": "^0.7.2",
+        "@pithy-sh/rating": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -616,7 +616,7 @@
     },
     "packages/organization": {
       "name": "@pithy-sh/organization",
-      "version": "0.18.0",
+      "version": "0.18.1",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -641,9 +641,9 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/auth": "^0.19.1",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/email": "^0.12.1",
+        "@pithy-sh/auth": "^0.20.0",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/email": "^0.13.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -654,7 +654,7 @@
     },
     "packages/payments": {
       "name": "@pithy-sh/payments",
-      "version": "0.10.1",
+      "version": "0.10.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -685,9 +685,9 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/ledger": "^0.7.1",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/ledger": "^0.7.2",
+        "@pithy-sh/secrets": "^0.7.2",
         "@pithy-sh/ui-core": "^0.1.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
@@ -701,7 +701,7 @@
     },
     "packages/rating": {
       "name": "@pithy-sh/rating",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -722,7 +722,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -730,7 +730,7 @@
     },
     "packages/secrets": {
       "name": "@pithy-sh/secrets",
-      "version": "0.7.1",
+      "version": "0.7.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -753,8 +753,8 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -762,7 +762,7 @@
     },
     "packages/storage": {
       "name": "@pithy-sh/storage",
-      "version": "0.8.1",
+      "version": "0.8.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -785,9 +785,9 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -795,7 +795,7 @@
     },
     "packages/support": {
       "name": "@pithy-sh/support",
-      "version": "0.9.1",
+      "version": "0.10.0",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -824,13 +824,13 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/auth": "^0.19.1",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/email": "^0.12.1",
-        "@pithy-sh/payments": "^0.10.1",
-        "@pithy-sh/secrets": "^0.7.1",
-        "@pithy-sh/storage": "^0.8.1",
-        "@pithy-sh/vector": "^0.6.1",
+        "@pithy-sh/auth": "^0.20.0",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/email": "^0.13.0",
+        "@pithy-sh/payments": "^0.10.2",
+        "@pithy-sh/secrets": "^0.7.2",
+        "@pithy-sh/storage": "^0.8.2",
+        "@pithy-sh/vector": "^0.6.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -842,7 +842,7 @@
     },
     "packages/testers": {
       "name": "@pithy-sh/testers",
-      "version": "0.6.1",
+      "version": "0.6.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -867,10 +867,10 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/auth": "^0.19.1",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/email": "^0.12.1",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/auth": "^0.20.0",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/email": "^0.13.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -881,7 +881,7 @@
     },
     "packages/turnstile": {
       "name": "@pithy-sh/turnstile",
-      "version": "0.10.1",
+      "version": "0.10.2",
       "devDependencies": {
         "@cloudflare/vitest-plugin": "^1.4.2",
         "@cloudflare/workers-types": "^5.20260729.1",
@@ -899,9 +899,9 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/cloudflare": "^0.13.0",
-        "@pithy-sh/core": "^0.29.0",
-        "@pithy-sh/secrets": "^0.7.1",
+        "@pithy-sh/cloudflare": "^0.13.1",
+        "@pithy-sh/core": "^0.30.0",
+        "@pithy-sh/secrets": "^0.7.2",
         "hono": "^4.13.2",
         "zod": "^4.4.0",
       },
@@ -931,7 +931,7 @@
     },
     "packages/ui-react": {
       "name": "@pithy-sh/ui-react",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "devDependencies": {
         "@pithy-sh/auth": "workspace:*",
         "@pithy-sh/consent": "workspace:*",
@@ -963,7 +963,7 @@
     },
     "packages/ui-react-native": {
       "name": "@pithy-sh/ui-react-native",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "devDependencies": {
         "@expo/app-integrity": "57.0.2",
         "@pithy-sh/auth": "workspace:*",
@@ -1021,7 +1021,7 @@
     },
     "packages/vector": {
       "name": "@pithy-sh/vector",
-      "version": "0.6.1",
+      "version": "0.6.2",
       "dependencies": {
         "@cloudflare/workers-types": "^5.20260729.1",
         "@hono/zod-validator": "^0.9.0",
@@ -1044,7 +1044,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "hono": "^4.13.2",
         "kysely": "^0.29.0",
         "zod": "^4.4.0",
@@ -1052,7 +1052,7 @@
     },
     "packages/vite": {
       "name": "@pithy-sh/vite",
-      "version": "0.29.0",
+      "version": "0.30.0",
       "devDependencies": {
         "@pithy-sh/auth": "workspace:*",
         "@pithy-sh/consent": "workspace:*",
@@ -1072,7 +1072,7 @@
         "zod": "^4.4.0",
       },
       "peerDependencies": {
-        "@pithy-sh/core": "^0.29.0",
+        "@pithy-sh/core": "^0.30.0",
         "vite": "^6.1.0 || ^7.0.0 || ^8.0.0",
       },
     },

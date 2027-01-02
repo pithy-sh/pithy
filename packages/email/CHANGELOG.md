@@ -1,5 +1,17 @@
 # @pithy-sh/email
 
+## 0.13.0
+
+### Minor Changes
+
+- [#1154](https://github.com/pithy-sh/pithy/pull/1154) [`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db) Thanks [@kingmesal](https://github.com/kingmesal)! - Guests can now have accounts. Turn on `methods.guest` and an app gets one on first launch, gated by attestation. Add an email later and the account keeps its id.
+
+### Patch Changes
+
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+  - @pithy-sh/secrets@0.7.2
+
 ## 0.12.1
 
 ### Patch Changes

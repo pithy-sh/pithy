@@ -1,5 +1,14 @@
 # @pithy-sh/audit
 
+## 0.11.2
+
+### Patch Changes
+
+- [#1160](https://github.com/pithy-sh/pithy/pull/1160) [`82bbe46`](https://github.com/pithy-sh/pithy/commit/82bbe46dbc345c3154b9300a8e6692c93ae8d1ba) Thanks [@kingmesal](https://github.com/kingmesal)! - The audit trail's control-plane reach is now fast on a busy connection. Ten thousand calls took it many seconds, and could time out.
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+  - @pithy-sh/secrets@0.7.2
+
 ## 0.11.1
 
 ### Patch Changes

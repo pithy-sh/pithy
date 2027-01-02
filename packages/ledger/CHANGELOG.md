@@ -1,5 +1,12 @@
 # @pithy-sh/ledger
 
+## 0.7.2
+
+### Patch Changes
+
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+
 ## 0.7.1
 
 ### Patch Changes

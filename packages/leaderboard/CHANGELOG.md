@@ -1,5 +1,18 @@
 # @pithy-sh/leaderboard
 
+## 0.9.0
+
+### Minor Changes
+
+- [#1158](https://github.com/pithy-sh/pithy/pull/1158) [`81904b5`](https://github.com/pithy-sh/pithy/commit/81904b5519cda116f2e4f0b543560ca8e258ea6a) Thanks [@kingmesal](https://github.com/kingmesal)! - `pithy deploy` now runs the leaderboard's rank worker when your config needs it, so `retain`, `retainDays` and materialized rank take effect on a deployment. Its first run deletes every closed window past your limit, for good.
+  
+  `pithy deploy` also composes every kit Worker's config for the environment you deploy to. A `pithy.config.ts` that varies by environment ships prod's settings to prod.
+
+### Patch Changes
+
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+
 ## 0.8.1
 
 ### Patch Changes

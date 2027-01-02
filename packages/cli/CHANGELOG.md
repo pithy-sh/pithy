@@ -1,5 +1,28 @@
 # @pithy-sh/cli
 
+## 0.34.0
+
+### Minor Changes
+
+- [#1154](https://github.com/pithy-sh/pithy/pull/1154) [`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db) Thanks [@kingmesal](https://github.com/kingmesal)! - Guests can now have accounts. Turn on `methods.guest` and an app gets one on first launch, gated by attestation. Add an email later and the account keeps its id.
+
+- [#1158](https://github.com/pithy-sh/pithy/pull/1158) [`81904b5`](https://github.com/pithy-sh/pithy/commit/81904b5519cda116f2e4f0b543560ca8e258ea6a) Thanks [@kingmesal](https://github.com/kingmesal)! - `pithy deploy` now runs the leaderboard's rank worker when your config needs it, so `retain`, `retainDays` and materialized rank take effect on a deployment. Its first run deletes every closed window past your limit, for good.
+  
+  `pithy deploy` also composes every kit Worker's config for the environment you deploy to. A `pithy.config.ts` that varies by environment ships prod's settings to prod.
+
+- [#1157](https://github.com/pithy-sh/pithy/pull/1157) [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf) Thanks [@kingmesal](https://github.com/kingmesal)! - Operators can now reset an abusive handle. The player gets a random one and can pick another right away. The old handle is blocked until an operator unblocks it.
+
+### Patch Changes
+
+- Updated dependencies [[`86230c2`](https://github.com/pithy-sh/pithy/commit/86230c27294dc312849fd45935327ffb97e186db), [`f9f6d68`](https://github.com/pithy-sh/pithy/commit/f9f6d6834948e161af952ff34fbda2dfa4ad2caf)]:
+  - @pithy-sh/core@0.30.0
+  - @pithy-sh/email@0.13.0
+  - @pithy-sh/ui-react@0.10.0
+  - @pithy-sh/ui-react-native@0.5.0
+  - @pithy-sh/cloudflare@0.13.1
+  - @pithy-sh/secrets@0.7.2
+  - @pithy-sh/turnstile@0.10.2
+
 ## 0.33.0
 
 ### Minor Changes
