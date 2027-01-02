@@ -162,6 +162,199 @@ describe("bindWorker", () => {
     expect(action).toBe("Run `pithy add secrets --worker app-a` first.");
   });
 
+  test("a composed capability whose config needs no kit Worker has none to bind", async () => {
+    const lean = '[{ name: "leaderboard", requiredBindings: [], rankWorker: { needed: false, prunes: [] } }]';
+    await writeApp("app-c", configSource("app-c", [], lean));
+    const { message } = await refusal(bindWorker({ projectDir, from: "app-a", to: "leaderboard" }));
+    expect(message).toBe(
+      "This project's leaderboard config needs no Worker of its own, so there is no leaderboard Worker to bind.",
+    );
+    await writeApp("app-c", configSource("app-c", [], lean.replace("false", "true")));
+    expect((await bindWorker({ projectDir, from: "app-a", to: "leaderboard" })).kind).toBe("kit");
+  });
+
+  describe("a kit Worker only some environments need", () => {
+    /** app-c composes leaderboard, needing its host only where `when` holds. */
+    const needing = (when: string) =>
+      writeApp(
+        "app-c",
+        configSource(
+          "app-c",
+          [],
+          `[{ name: "leaderboard", requiredBindings: [], rankWorker: { needed: ${when}, prunes: [] } }]`,
+        ),
+      );
+
+    test("binds when every deployed environment needs it, whatever dev needs", async () => {
+      await needing('process.env.ENVIRONMENT !== "dev"');
+      expect((await bindWorker({ projectDir, from: "app-a", to: "leaderboard" })).kind).toBe("kit");
+      expect((await wranglerOf("app-a")).env.prod?.services).toEqual([
+        { binding: "LEADERBOARD", service: "acme-prod-leaderboard" },
+      ]);
+    });
+
+    test("binds on prod's need alone when prod is the one environment declared", async () => {
+      await writeFile(
+        join(projectDir, "pithy.config.ts"),
+        'export default { name: "acme", environments: ["prod"] };\n',
+      );
+      await needing('process.env.ENVIRONMENT === "prod"');
+      expect((await bindWorker({ projectDir, from: "app-a", to: "leaderboard" })).changed).toBe(true);
+    });
+
+    test("is refused when only dev needs it: no deployed script would answer", async () => {
+      await needing('process.env.ENVIRONMENT === "dev"');
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "app-a", to: "leaderboard" }));
+      expect(message).toBe(
+        "This project's leaderboard config needs no Worker of its own, so there is no leaderboard Worker to bind.",
+      );
+      expect(action).toBe(
+        "Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`. Bindable: app-b, app-c.",
+      );
+    });
+
+    test("is refused naming the environment without one, and neither file is written", async () => {
+      await needing('process.env.ENVIRONMENT === "prod"');
+      const config = await configOf("app-a");
+      const wrangler = await readFile(join(projectDir, "apps", "app-a", "wrangler.jsonc"), "utf8");
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "app-a", to: "leaderboard" }));
+      expect(message).toBe(
+        "This project's leaderboard config needs no Worker of its own in staging, so there is no leaderboard Worker to bind there.",
+      );
+      expect(action).toBe(
+        "A binding is written to every environment. Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`, in staging too.",
+      );
+      expect(await configOf("app-a")).toBe(config);
+      expect(await readFile(join(projectDir, "apps", "app-a", "wrangler.jsonc"), "utf8")).toBe(wrangler);
+    });
+
+    test("a capability composed in one environment alone is refused naming the others", async () => {
+      await writeApp(
+        "app-c",
+        configSource(
+          "app-c",
+          [],
+          'process.env.ENVIRONMENT === "prod" ? [{ name: "email", requiredBindings: [] }] : []',
+        ),
+      );
+      const { message } = await refusal(bindWorker({ projectDir, from: "app-a", to: "email" }));
+      expect(message).toBe(
+        "No Worker in this project composes email in staging, so there is no email Worker to bind there.",
+      );
+    });
+  });
+
+  describe("a config that will not load for an environment", () => {
+    const EMAIL = '[{ name: "email", requiredBindings: [] }]';
+    /** app-c composes `capabilities`, and its config throws where `when` holds. */
+    const throwing = (when: string, capabilities = EMAIL) =>
+      writeApp(
+        "app-c",
+        `if (${when}) throw new Error("STRIPE_KEY is unset.");\n${configSource("app-c", [], capabilities)}`,
+      );
+
+    test("binds what the rest of the project composes: prod alone is unread", async () => {
+      await throwing('process.env.ENVIRONMENT === "prod"');
+      expect((await bindWorker({ projectDir, from: "app-a", to: "email" })).changed).toBe(true);
+    });
+
+    test("binds on dev's composition when no deployed environment can be read", async () => {
+      await throwing('process.env.ENVIRONMENT !== "dev"');
+      expect((await bindWorker({ projectDir, from: "app-a", to: "email" })).changed).toBe(true);
+    });
+
+    test("never says a capability is absent when nothing could be read: the refusal is the load error", async () => {
+      await throwing("true");
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "app-a", to: "email" }));
+      expect(message).toBe(
+        "Whether this project has an email Worker to bind is not known: apps/app-c/pithy.config.ts would not load for staging.",
+      );
+      expect(action).toContain("STRIPE_KEY is unset.");
+    });
+
+    test("an environment that was read and has none is still refused", async () => {
+      await throwing(
+        'process.env.ENVIRONMENT === "prod"',
+        'process.env.ENVIRONMENT === "staging" ? [] : [{ name: "email", requiredBindings: [] }]',
+      );
+      const { message } = await refusal(bindWorker({ projectDir, from: "app-a", to: "email" }));
+      expect(message).toContain("composes email in staging, so");
+    });
+  });
+
+  describe("the one host a binding reaches", () => {
+    const boards = (needed: string) =>
+      `[{ name: "leaderboard", requiredBindings: [], rankWorker: { needed: ${needed}, prunes: [] } }]`;
+    /** A Worker with its own database, and so its own rank worker. */
+    const owning = async (name: string, capabilities: string) => {
+      await writeApp(name, configSource(name, [], capabilities));
+      await writeFile(join(projectDir, "apps", name, "pithy.worker.jsonc"), '{ "ownBindings": ["DB"] }\n');
+    };
+
+    test("another Worker's own host is not the shared one", async () => {
+      await owning("two", boards("true"));
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "app-a", to: "leaderboard" }));
+      expect(message).toBe(
+        "Only other Workers' own leaderboard Workers are deployed, so there is no shared leaderboard Worker for app-a to bind.",
+      );
+      expect(action).toBe(
+        "Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`, in a Worker that shares its bindings. Bindable: app-b, app-c, two, email.",
+      );
+    });
+
+    test("the shared host is not a Worker's own, which its own config does not need", async () => {
+      await writeApp("app-b", configSource("app-b", [], boards("true")));
+      await owning("two", boards("false"));
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "two", to: "leaderboard" }));
+      expect(message).toBe(
+        "two owns a binding the leaderboard Worker reads, so it calls one of its own. Its leaderboard config needs none, so there is none to bind.",
+      );
+      expect(action).toBe(
+        "Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`, in apps/two. Bindable: app-a, app-b, app-c, email.",
+      );
+      expect((await bindWorker({ projectDir, from: "app-a", to: "leaderboard" })).changed).toBe(true);
+    });
+
+    test("nor is it there for an owner that does not compose the capability", async () => {
+      await writeApp("app-b", configSource("app-b", [], boards("true")));
+      await owning("two", "[]");
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "two", to: "leaderboard" }));
+      expect(message).toBe(
+        "two owns a binding the leaderboard Worker reads, so it calls one of its own. It does not compose leaderboard, so there is none to bind.",
+      );
+      expect(action).toBe("Run `pithy add leaderboard --worker two` first.");
+    });
+
+    test("an owner whose config needs its own binds that one", async () => {
+      await owning("two", boards("true"));
+      await bindWorker({ projectDir, from: "two", to: "leaderboard" });
+      expect((await wranglerOf("two")).env.prod?.services).toEqual([
+        { binding: "LEADERBOARD", service: "acme-prod-two---leaderboard" },
+      ]);
+    });
+
+    test("an unreadable neighbor says nothing about a Worker's own host", async () => {
+      await writeApp("app-b", "throw new Error('broken');\n");
+      await owning("two", boards("false"));
+      const { message } = await refusal(bindWorker({ projectDir, from: "two", to: "leaderboard" }));
+      expect(message).toContain("Its leaderboard config needs none");
+    });
+
+    test("two reasons are each told of their own environment", async () => {
+      await writeApp(
+        "app-b",
+        configSource("app-b", [], `process.env.ENVIRONMENT === "prod" ? [] : ${boards("false")}`),
+      );
+      const { message, action } = await refusal(bindWorker({ projectDir, from: "app-a", to: "leaderboard" }));
+      expect(message).toBe(
+        "This project's leaderboard config needs no Worker of its own in staging, so there is no leaderboard Worker to bind there. No Worker in this project composes leaderboard in prod, so there is no leaderboard Worker to bind there.",
+      );
+      expect(action).toBe(
+        "A binding is written to every environment. Set `retain` or `retainDays` on a board or family, or `rank: { materialize }`, in staging too. Compose leaderboard in prod too.",
+      );
+    });
+  });
+
   test("a composed kit Worker binds, at its host's script per environment", async () => {
     const report = await bindWorker({ projectDir, from: "app-a", to: "email" });
     expect(report).toEqual({ from: "app-a", to: "email", binding: "EMAIL", kind: "kit", changed: true });
@@ -348,6 +541,24 @@ describe("bindsKitWorker", () => {
     expect(await bindsKitWorker({ projectDir })).toBe(false);
     await bindWorker({ projectDir, from: "app-a", to: "email" });
     expect(await bindsKitWorker({ projectDir })).toBe(true);
+  });
+
+  test("sees a kit binding only one deployed environment declares", async () => {
+    await writeApp(
+      "app-a",
+      configSource("app-a").replace(
+        "requiredBindings: []",
+        `requiredBindings: process.env.ENVIRONMENT === "prod" ? [${SERVICE("EMAIL", "email")}] : []`,
+      ),
+    );
+    expect(await bindsKitWorker({ projectDir })).toBe(true);
+  });
+
+  test("is false for an app Worker that holds a host's name", async () => {
+    await writeApp("leaderboard", configSource("leaderboard"));
+    await writeApp("app-a", configSource("app-a", [SERVICE("SCORES", "leaderboard")]));
+    expect(await bindsKitWorker({ projectDir })).toBe(false);
+    expect((await unbindWorker({ projectDir, from: "app-a", to: "leaderboard" })).kind).toBe("app");
   });
 
   test("is false, never a throw, for a project it cannot read", async () => {

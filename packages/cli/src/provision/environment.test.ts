@@ -1357,6 +1357,30 @@ describe("a Durable Object script_name, resolved", () => {
     expect(report.services).toEqual([{ binding: "EMAIL", service: "acme-staging-email" }]);
   });
 
+  test("a service target that is an app Worker holding a host's name is that Worker, never the host", async () => {
+    const appA = await worker("app-a", "acme-app-a");
+    const scores = await worker("leaderboard", "acme-leaderboard");
+    const app = defineCapability({
+      name: "appa",
+      requiredBindings: [{ type: "service", name: "SCORES", service: "leaderboard" }] satisfies BindingSpecInput[],
+    });
+    const report = await provisionEnvironment({
+      projectDir: dir,
+      scope: environmentScope("acme", "staging"),
+      capabilities: [app],
+      provisioners: fakeProvisioners().provisioners,
+      seedData: false,
+      administersItself: false,
+      resolveWorkers: async () => [
+        { name: "acme-app-a", dir: appA, capabilities: [app] },
+        { name: "acme-leaderboard", dir: scores, capabilities: [] },
+      ],
+      migrate: async () => {},
+      seed: async () => {},
+    });
+    expect(report.services).toEqual([{ binding: "SCORES", service: "acme-leaderboard-staging" }]);
+  });
+
   test("a service target is still resolved by its apps/<name> directory, which is what a capability writes", async () => {
     const realtime = await worker("realtime", "acme-realtime");
     const board = await worker("board", "acme-board");

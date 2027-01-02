@@ -8,6 +8,7 @@ import type { CloudflareClients } from "@pithy-sh/cloudflare/src/client/clients"
 import { type Capability, defineCapability } from "@pithy-sh/core/src/capability/capability";
 import { type FeatureIdentity, featureWorkerName } from "@pithy-sh/core/src/naming/feature";
 import { email } from "@pithy-sh/email/src/capability";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { media } from "@pithy-sh/media/src/capability";
 import { payments } from "@pithy-sh/payments/src/capability";
 import { secrets } from "@pithy-sh/secrets/src/capability";
@@ -84,6 +85,7 @@ const COMPOSED: Record<string, Capability> = {
   payments: payments({ billingSubject: "user" }),
   // A mail-only inbox: the in-app channel needs auth in this Worker, and this fixture composes none.
   support: support({ inboundAddresses: ["help@support.replay.example"], submission: { enabled: false } }),
+  leaderboard: leaderboard({ boards: [{ key: "daily-points", direction: "desc", window: "0 0 * * *", retain: 7 }] }),
   testers: testers({}),
   vector: vector({ indexes: { notes: { model: "@cf/baai/bge-base-en-v1.5", dimensions: 768 } } }),
   secrets: secrets({ registry: {} }),

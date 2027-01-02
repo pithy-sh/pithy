@@ -9,6 +9,7 @@ import { PithyError } from "@pithy-sh/core/src/error/pithyError";
 import { maxFeatureSlug } from "@pithy-sh/core/src/naming/feature";
 import { MAX_PROJECT_NAME } from "@pithy-sh/core/src/naming/resource";
 import { email } from "@pithy-sh/email/src/capability";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { media } from "@pithy-sh/media/src/capability";
 import { secrets } from "@pithy-sh/secrets/src/capability";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -90,6 +91,20 @@ describe("featureNameShapes", () => {
     expect(things).toContain("marketing-frontend---email-schedule");
     // `replay-f958-` is 12; `--marketing-frontend---email-schedule` is 37; a Workflow stops at 64: 15.
     expect(maxFeatureSlug(head, shapes)).toBe(15);
+  });
+
+  test("counts the rank Workflow, which only leaderboard's host declares", async () => {
+    const ranked = leaderboard({ boards: [{ key: "b1", direction: "desc" }] });
+    const shapes = await featureNameShapes({
+      head: { project: "replay", issue: "958" },
+      capabilities: [ranked],
+      workers: WORKERS,
+      hostOwners: [{ dir: join(dir, "apps", "two"), ownBindings: ["DB"], capabilities: [ranked] }],
+      projectDir: dir,
+    });
+    const things = shapes.map((shape) => shape.thing);
+    expect(things).toContain("leaderboard-rank");
+    expect(things).toContain("two---leaderboard-rank");
   });
 
   /**

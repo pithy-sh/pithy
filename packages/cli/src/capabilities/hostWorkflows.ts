@@ -98,7 +98,7 @@ export function ownedHostNames(naming: OwnedHostNaming): { workers: string[]; wo
  * A name teardown recomputes, or none when the namer refuses it. A name the namer refuses is one no deploy could have
  * created, since every deploy composes through the same namer, so there is nothing on the account to delete under it.
  */
-export function composable(compose: () => string): string[] {
+export function composable<T = string>(compose: () => T): T[] {
   try {
     return [compose()];
   } catch (error) {

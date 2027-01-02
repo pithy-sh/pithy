@@ -10,6 +10,7 @@ import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
 import { email } from "@pithy-sh/email/src/capability";
 import { catalogsFromEnv } from "@pithy-sh/email/src/templates/messages";
 import { i18n } from "@pithy-sh/i18n/src/capability";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { ledger } from "@pithy-sh/ledger/src/capability";
 import { payments } from "@pithy-sh/payments/src/capability";
 import { parse } from "comment-json";
@@ -68,6 +69,81 @@ describe("discoverHostWorkers", () => {
 
   test("a capability that hosts none contributes nothing", async () => {
     expect((await discover({ "/proj/apps/api": ["auth", "turnstile", "rating"] })).hosts).toEqual([]);
+  });
+
+  describe("a host only some configurations need", () => {
+    const board = { key: "daily-points", direction: "desc", window: "0 0 * * *" } as const;
+    const needs = leaderboard({ boards: [{ ...board, retain: 7 }] });
+    const lean = leaderboard({ boards: [board] });
+    const find = (api: Capability, web?: Capability, own = false) =>
+      discoverHostWorkers({
+        projectDir: "/proj",
+        workers: [
+          { name: "api", dir: "/proj/apps/api", hasWrangler: true },
+          { name: "web", dir: "/proj/apps/web", hasWrangler: true, ...(own ? { ownBindings: ["DB"] } : {}) },
+        ],
+        capabilitiesFor: async (dir) => (dir.endsWith("api") ? [api] : web ? [web] : []),
+      });
+    const names = (found: Awaited<ReturnType<typeof find>>) => ({
+      hosts: found.hosts.map((host) => host.worker.name),
+      leftovers: found.leftovers.filter((left) => !left.byOwnership).map((left) => left.owner ?? "shared"),
+    });
+
+    test("is found when the config needs it, from the Worker that does", async () => {
+      expect(names(await find(needs))).toEqual({ hosts: ["leaderboard"], leftovers: [] });
+      const second = await find(lean, needs);
+      expect(names(second)).toEqual({ hosts: ["leaderboard"], leftovers: [] });
+      expect(second.hosts[0]?.composed).toBe(needs);
+    });
+
+    test("is a leftover when every Worker sharing it says it does not", async () => {
+      expect(names(await find(lean))).toEqual({ hosts: [], leftovers: ["shared"] });
+      expect(names(await find(needs, lean, true))).toEqual({ hosts: ["leaderboard"], leftovers: ["web"] });
+    });
+
+    test("is neither when a capability does not say", async () => {
+      expect(names(await find(capability("leaderboard")))).toEqual({ hosts: [], leftovers: [] });
+      expect(names(await find(lean, capability("leaderboard")))).toEqual({ hosts: [], leftovers: [] });
+    });
+
+    test("is a leftover by ownership alone: a sharer's own, and the shared one nobody shares", async () => {
+      const byOwnership = (found: Awaited<ReturnType<typeof find>>) =>
+        found.leftovers.filter((left) => left.byOwnership).map((left) => left.owner ?? "shared");
+      expect(byOwnership(await find(needs, needs, true))).toEqual(["api"]);
+      const owned = await discoverHostWorkers({
+        projectDir: "/proj",
+        workers: [{ name: "api", dir: "/proj/apps/api", hasWrangler: true, ownBindings: ["DB"] }],
+        capabilitiesFor: async () => [needs],
+      });
+      expect(byOwnership(owned)).toEqual(["shared"]);
+      expect(byOwnership(await find(capability("leaderboard")))).toEqual([]);
+    });
+
+    /** The id an app Worker's own `DB` runs on locally is the binding name, so the two share one local database. */
+    test("runs locally on the app's database, with its Workflow, cron and boards", async () => {
+      const projectDir = await mkdtemp(join(tmpdir(), "pithy-hosts-rank-"));
+      await linkKitPackages(projectDir, ["leaderboard"]);
+      const found = await discoverHostWorkers({
+        projectDir,
+        workers: [{ ...(apps[0] as WorkerTarget) }],
+        capabilitiesFor: async () => [needs],
+      });
+      const result = await materializeHostConfigs({
+        projectDir,
+        project: "acme",
+        baseUrl: "http://localhost:8787",
+        hosts: found.hosts,
+      });
+      const written = parse(
+        await readFile(join(hostWorkerDir(projectDir, "leaderboard"), "wrangler.jsonc"), "utf8"),
+      ) as unknown as WorkflowHostTemplate;
+      await rm(projectDir, { recursive: true, force: true });
+      expect(result).toEqual({ notes: [], failed: [] });
+      expect(written.d1_databases?.map((entry) => [entry.binding, entry.database_id])).toEqual([["DB", "DB"]]);
+      expect(written.workflows?.map((workflow) => workflow.class_name)).toEqual(["RankRefreshWorkflow"]);
+      expect(written.triggers?.crons).toEqual(["0 * * * *"]);
+      expect(JSON.parse(written.vars?.LEADERBOARD_CONFIG as string).boards[0]).toMatchObject({ retain: 7 });
+    });
   });
 
   test("two Workers composing one capability share its single host", async () => {

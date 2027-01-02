@@ -10,6 +10,7 @@ import { leaderboardAdminRoutes } from "./http/scopes";
 import { LEADERBOARD_MIGRATIONS } from "./migrations/all";
 import { type LeaderboardPeer, leaderboardPeer } from "./peer";
 import { leaderboardUserPurge } from "./purge/contribution";
+import { retentionRules } from "./retention/rule";
 import { leaderboardExampleSeed } from "./seeds/example";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./version.generated";
 
@@ -24,8 +25,18 @@ export type LeaderboardOptions = LeaderboardConfigInput & {
   basePath?: string;
 };
 
+/** What `pithy deploy` and `pithy dev` read to decide whether a project gets a rank worker. */
+export interface RankWorkerNeed {
+  /** Whether this configuration needs the worker. `false` is what lets a deploy delete one left behind. */
+  needed: boolean;
+  /** One line per board and family it prunes, such as `daily-points keeps 7 windows`. */
+  prunes: string[];
+}
+
 export interface LeaderboardCapability extends Capability {
   leaderboardConfig: LeaderboardConfig;
+  /** Whether this board set needs the rank worker, and what that worker prunes. */
+  rankWorker: RankWorkerNeed;
   /**
    * What a capability composed beside this one publishes through — `multiplayer`, submitting a session's
    * result to a board. Found in its `compose` hook, so it never imports this package and a project without it
@@ -95,7 +106,8 @@ export function leaderboard(options: LeaderboardOptions = { boards: [] }): Leade
     purge: [leaderboardUserPurge()],
   });
 
-  return Object.assign(capability, { leaderboardConfig: resolved, leaderboardPeer });
+  const rankWorker: RankWorkerNeed = { needed: needsRankWorker(resolved), prunes: retentionRules(resolved) };
+  return Object.assign(capability, { leaderboardConfig: resolved, leaderboardPeer, rankWorker });
 }
 
 export function isLeaderboardCapability(capability: Capability): capability is LeaderboardCapability {

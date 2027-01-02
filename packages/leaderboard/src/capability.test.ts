@@ -111,6 +111,28 @@ describe("leaderboard()", () => {
   });
 });
 
+describe("rankWorker", () => {
+  const daily = { key: "daily-points", direction: "desc" as const, window: "0 0 * * *", retain: 7 };
+
+  it("says the worker is needed and what it prunes", () => {
+    expect(leaderboard({ boards: [daily] }).rankWorker).toEqual({
+      needed: true,
+      prunes: ["daily-points keeps 7 windows"],
+    });
+  });
+
+  it("says a materialized board set needs the worker and prunes nothing", () => {
+    expect(leaderboard({ boards, rank: { materialize: "0 * * * *" } }).rankWorker).toEqual({
+      needed: true,
+      prunes: [],
+    });
+  });
+
+  it("says a live, keep-all board set needs no worker", () => {
+    expect(leaderboard({ boards }).rankWorker).toEqual({ needed: false, prunes: [] });
+  });
+});
+
 describe("isLeaderboardCapability", () => {
   it("recognizes the capability", () => {
     expect(isLeaderboardCapability(leaderboard({ boards }))).toBe(true);

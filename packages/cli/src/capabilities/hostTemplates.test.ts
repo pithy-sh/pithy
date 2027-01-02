@@ -11,6 +11,8 @@ import { emailSigningRegistry } from "@pithy-sh/email/src/crypto/signingKey";
 import type { EmailWorkerWranglerTemplate } from "@pithy-sh/email/src/provision/resolveEmailConfig";
 import { resolveEmailConfig } from "@pithy-sh/email/src/provision/resolveEmailConfig";
 import { defaultTheme } from "@pithy-sh/email/src/templates/theme";
+import { LeaderboardConfig } from "@pithy-sh/leaderboard/src/config/config";
+import { resolveLeaderboardConfig } from "@pithy-sh/leaderboard/src/provision/resolveLeaderboardConfig";
 import { MediaConfig } from "@pithy-sh/media/src/config/config";
 import { resolveMediaConfig } from "@pithy-sh/media/src/provision/resolveMediaConfig";
 import { mediaSecretsRegistry } from "@pithy-sh/media/src/secret/registry";
@@ -56,8 +58,7 @@ import { KIT_ROOT } from "../test-utils/kitRoot";
  *
  * So this is the one property, asserted across every capability at once: **resolve the real committed
  * template through the real resolver and nothing is left to fill in.** Templates are discovered from disk
- * rather than listed, so a new capability's template is covered here or named in {@link UNRESOLVED} — it
- * cannot arrive unnoticed.
+ * rather than listed, so a new capability's template is covered here or this fails.
  *
  * `emailTemplate.test.ts` stays: it asserts what email's resolved config *is* (which id lands on which
  * binding, which Workflow names, which crons). This asserts only what no resolved config may contain.
@@ -145,8 +146,7 @@ const HOST_SECRET_REGISTRIES: Readonly<Record<string, SecretRegistry>> = {
  * The sending identity testers copies from the email capability when a project composes one.
  *
  * `messages` states the project that speaks one language, out loud. The field is required rather than
- * optional for exactly that: a provisioner that forgot the catalogs is what left `EMAIL_MESSAGES`
- * written by nobody, twice (pithy-sh/pithy#441).
+ * optional for exactly that: a provisioner that forgets the catalogs leaves `EMAIL_MESSAGES` unwritten.
  */
 const TESTERS_EMAIL = { fromAddress: "beta@acme.test", fromName: "Acme Beta", theme: defaultTheme, messages: {} };
 
@@ -263,6 +263,25 @@ const COVERAGE: readonly HostCoverage[] = [
     },
   },
   {
+    capability: "leaderboard",
+    entry: "@pithy-sh/leaderboard/src/rank/worker.entry",
+    async resolve(env, entry) {
+      const template = await readTemplate(entry);
+      const base = { project: PROJECT, env, appDatabaseId: DATABASE.app };
+      const board = { key: "daily-points", direction: "desc" as const, window: "0 0 * * *" };
+      return {
+        retention: resolveLeaderboardConfig(template, {
+          ...base,
+          leaderboardConfig: LeaderboardConfig.parse({ boards: [{ ...board, retain: 7 }] }),
+        }),
+        materialized: resolveLeaderboardConfig(template, {
+          ...base,
+          leaderboardConfig: LeaderboardConfig.parse({ boards: [board], rank: { materialize: "*/15 * * * *" } }),
+        }),
+      };
+    },
+  },
+  {
     capability: "testers",
     entry: "@pithy-sh/testers/src/workflows/worker",
     async resolve(env, entry) {
@@ -328,19 +347,6 @@ const COVERAGE: readonly HostCoverage[] = [
 ];
 
 /**
- * Committed templates no resolver drives, and why. **An entry here is a decision, not a gap that went
- * unnoticed** — the count assertion below fails the moment a template is neither covered nor listed.
- */
-const UNRESOLVED: Readonly<Record<string, string>> = {
-  // Leaderboard's rank worker ships a complete template and a `RankRefreshWorkflow`, but no
-  // `resolveLeaderboardConfig` and no `leaderboardProvisioner` in the CLI — `pithy add leaderboard`
-  // wires the routes and migrations and deploys nothing. There is no resolver to drive, so driving one
-  // here would mean writing it. Its `<filled-at-provision>` markers (both database fields, the cron,
-  // `LEADERBOARD_CONFIG`, `ENVIRONMENT`) are unfilled today because nothing fills anything.
-  "leaderboard/src/rank/wrangler.jsonc": "no resolver and no provisioner exist yet",
-};
-
-/**
  * Every `wrangler.jsonc` committed under a package's `src/`, relative to `packages/`.
  *
  * Scoped to `packages/` deliberately: `templates/starter/apps/api/wrangler.jsonc` is the adopter's own
@@ -378,16 +384,14 @@ function placeholderPaths(value: unknown, path = ""): string[] {
 }
 
 describe("the committed worker templates", () => {
-  test("every one on disk is either resolved here or a named exclusion", async () => {
+  test("every one on disk is resolved here", async () => {
     const covered = COVERAGE.map((entry) => relative(PACKAGES_DIR, templatePath(entry.entry))).sort();
-    const excluded = Object.keys(UNRESOLVED).sort();
 
     // The vacuity guard. A suite that silently covered nothing would pass every assertion below it, so
     // the set of templates it drives is pinned against the set that exists — a new capability's
-    // template fails here until it is resolved or explicitly excluded.
-    expect([...covered, ...excluded].sort()).toEqual(await committedTemplates());
+    // template fails here until it is resolved.
+    expect(covered).toEqual(await committedTemplates());
     expect(covered).toHaveLength(COVERAGE.length);
-    expect(excluded).toEqual(["leaderboard/src/rank/wrangler.jsonc"]);
   });
 
   test.each(COVERAGE)("$capability's template still marks what provisioning fills", async ({ entry }) => {
@@ -435,7 +439,7 @@ describe("the committed worker templates", () => {
    * here would be a second declaration free to drift from the value provisioning actually writes — and
    * a drifted entry name deploys a worker that dies on its first secret read.
    */
-  test("the master key and the runtime token resolve to the names secrets wrote (#728)", async () => {
+  test("the master key and the runtime token resolve to the names secrets wrote", async () => {
     const template = await readTemplate<ManagerWranglerTemplate>("@pithy-sh/secrets/src/manager/worker");
     const config = resolveManagerConfig(template, {
       env: "prod",
@@ -447,13 +451,13 @@ describe("the committed worker templates", () => {
     expect(Object.fromEntries(config.secrets_store_secrets.map((s) => [s.binding, s.secret_name]))).toEqual({
       SECRETS_ENCRYPTION_KEYS: masterKeySecretName(PROJECT, "prod"),
       RUNTIME_CF_API_TOKEN: runtimeTokenSecretName(PROJECT, "prod"),
-      // The field key (#390), under the entry provisioning mints and every app Worker with an encrypted field binds.
+      // The field key, under the entry provisioning mints and every app Worker with an encrypted field binds.
       PITHY_FIELD_KEYS: fieldKeysSecretName(PROJECT, "prod"),
     });
   });
 
   /**
-   * **A host binds every Secrets Store secret it reads, at the entry provisioning writes (#596).**
+   * **A host binds every Secrets Store secret it reads, at the entry provisioning writes.**
    *
    * Stated as what must be true of each resolved config, never as a list of names: the set of bindings is
    * {@link boundSecretNames} over the registry the host reads — the predicate `pithy secrets provision` binds
@@ -470,7 +474,7 @@ describe("the committed worker templates", () => {
       const registry = HOST_SECRET_REGISTRIES[capability] ?? {};
       for (const env of managedEnvironments(DEFAULT_ENVIRONMENTS)) {
         const scope = environmentScope(PROJECT, env);
-        // Keyed by the binding each secret is read through, never by its registry key (#603).
+        // Keyed by the binding each secret is read through, never by its registry key.
         const expected = Object.fromEntries(
           boundSecretNames(registry).map((name) => [
             secretBindingName(name),

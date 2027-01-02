@@ -169,6 +169,7 @@ import {
   type ServiceBindingsCheck,
   serviceBindingDetail,
   serviceBindingFix,
+  serviceBindingRemedy,
 } from "../doctor/serviceBindings";
 import {
   describeSettingsAccount,
@@ -3425,21 +3426,14 @@ function secretBindingsBlock(check: SecretBindingsCheck): string {
 }
 
 /**
- * Every service binding that cannot land — a loop, a target that is no Worker, a kit Worker nothing composes —
+ * Every service binding that cannot land — a loop, a target that is no Worker, a kit Worker that is not deployed —
  * one line each, then what rights it. The block is the finding: a project whose bindings all land prints nothing.
  */
 function serviceBindingsBlock(check: ServiceBindingsCheck): string {
   const lines = ["Service bindings:"];
   for (const fault of check.faults) {
     lines.push(healthLine(fault.worker, describeServiceBinding(fault)));
-    const fix = serviceBindingFix(fault);
-    if (fix) lines.push(`${HEALTH_CONT}Run ${fix}.`);
-    else if (fault.kind === "loop")
-      lines.push(`${HEALTH_CONT}Run ${commandName("worker unbind")} for one binding in that path.`);
-    else
-      lines.push(
-        `${HEALTH_CONT}Add ${fault.target} back, or unbind ${fault.binding} with ${commandName("worker unbind")}.`,
-      );
+    lines.push(`${HEALTH_CONT}${serviceBindingRemedy(fault)}`);
   }
   return lines.join("\n");
 }
@@ -5135,7 +5129,7 @@ const DoctorPayload = z
       {
         state: State("`ok`, `faulty`, `could-not-check`"),
         faults: Fixed(
-          "service binding that cannot land — a loop, a target that is no Worker, a kit Worker nothing composes",
+          "service binding that cannot land — a loop, a target that is no Worker, a kit Worker that is not deployed",
         ),
       },
     ),

@@ -104,6 +104,45 @@ describe("deployPlan", () => {
     ]);
   });
 
+  test("a kit Worker the config no longer needs is a deletion with its Workflows, and never an upload", () => {
+    const reason = "The config no longer needs it.";
+    const plan = deployPlan(
+      input({
+        kit: {
+          workers: [],
+          problems: [],
+          planned: [],
+          deletions: [
+            {
+              capability: "leaderboard",
+              worker: "acme-staging-leaderboard",
+              workflows: ["acme-staging-leaderboard-rank"],
+              reason,
+            },
+          ],
+        },
+      }),
+    );
+    expect(Plan.parse(plan)).toEqual(plan);
+    expect(plan.resources).toEqual([]);
+    expect(plan.deletions).toEqual([
+      { kind: "workflow", name: "acme-staging-leaderboard-rank", env: "staging", reason },
+      { kind: "worker", name: "acme-staging-leaderboard", env: "staging", reason },
+    ]);
+  });
+
+  test("what a new kit Worker would delete on its first run is a note per rule", () => {
+    const planned = {
+      capability: "leaderboard",
+      worker: "acme-staging-leaderboard",
+      reason: "It was not on the account.",
+      prunes: ["daily-points keeps 7 windows"],
+    };
+    const plan = deployPlan(input({ kit: { workers: [], problems: [], planned: [planned] } }));
+    expect(plan.resources.map((resource) => resource.name)).toEqual(["acme-staging-leaderboard"]);
+    expect(plan.notes).toEqual(["acme-staging-leaderboard: daily-points keeps 7 windows."]);
+  });
+
   test("pending migrations are a note naming each one and the command that applies them, never plan.migrations", () => {
     const plan = deployPlan(
       input({ pending: { state: "read", migrations: [MIGRATION, { ...MIGRATION, name: "1000_app_0002_more" }] } }),

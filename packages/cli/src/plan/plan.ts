@@ -79,6 +79,17 @@ export const PlanResource = z
   .describe("One Cloudflare resource the command would create, adopt, or upload.");
 export type PlanResource = z.infer<typeof PlanResource>;
 
+/** One Cloudflare resource the command would delete. */
+export const PlanDeletion = z
+  .object({
+    kind: z.enum(["worker", "workflow"]).describe("The kind of Cloudflare resource."),
+    name: z.string().describe("Its name in the account."),
+    env: z.string().optional().describe("The environment it belongs to."),
+    reason: z.string().describe("Why it would be deleted, in one sentence."),
+  })
+  .describe("One Cloudflare resource the command would delete.");
+export type PlanDeletion = z.infer<typeof PlanDeletion>;
+
 /** One migration the command would apply or roll back. */
 export const PlanMigration = z
   .object({
@@ -130,6 +141,7 @@ export const Plan = z
   .object({
     files: z.array(PlanFile).describe("Files and directories it would write, in the order it would write them."),
     resources: z.array(PlanResource).describe("Cloudflare resources it would create, adopt, or upload."),
+    deletions: z.array(PlanDeletion).describe("Cloudflare resources it would delete."),
     migrations: z.array(PlanMigration).describe("Migrations it would apply or roll back, in order."),
     secrets: z.array(PlanSecret).describe("Secrets it would mint, write, rotate, or bind."),
     data: z.array(PlanData).describe("Rows, entries, and objects it would write into existing stores."),
@@ -148,7 +160,7 @@ export const PlanKey = Plan.optional().describe("What `--dry-run` would change. 
 
 /** A plan with nothing in it. */
 export function emptyPlan(): Plan {
-  return { files: [], resources: [], migrations: [], secrets: [], data: [], notes: [] };
+  return { files: [], resources: [], deletions: [], migrations: [], secrets: [], data: [], notes: [] };
 }
 
 /** `--dry-run`, declared once, so every command that plans says the same thing about it. */
@@ -165,7 +177,7 @@ function qualifier(...parts: (string | undefined)[]): string {
 }
 
 /**
- * A plan as lines a person reads, in the plan's own order: files, resources, migrations, secrets, data,
+ * A plan as lines a person reads, in the plan's own order: files, resources, deletions, migrations, secrets, data,
  * then the notes. The command prints its own closing line, `Dry run. Nothing written.` on most of them.
  */
 export function planText(plan: Plan): string[] {
@@ -179,6 +191,9 @@ export function planText(plan: Plan): string[] {
   for (const resource of plan.resources) {
     const verb = resource.action === "unknown" ? "need" : resource.action;
     lines.push(`Would ${verb} ${resource.kind} ${resource.name}${qualifier(resource.binding, resource.env)}.`);
+  }
+  for (const deletion of plan.deletions) {
+    lines.push(`Would delete ${deletion.kind} ${deletion.name}${qualifier(deletion.env)}.`);
   }
   for (const migration of plan.migrations) {
     const where = `${migration.database}${qualifier(migration.binding, migration.env)}`;

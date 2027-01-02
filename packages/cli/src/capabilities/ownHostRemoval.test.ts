@@ -3,6 +3,7 @@
 
 import { email } from "@pithy-sh/email/src/capability";
 import { emailWorkflowNames } from "@pithy-sh/email/src/provision/resolveEmailConfig";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { describe, expect, test } from "vitest";
 import type { CliAuditEvent } from "../audit/cliAudit";
 import type { ConfirmedAccount } from "../cloudflare/accountAnswer";
@@ -43,6 +44,16 @@ describe("ownHostNames", () => {
     expect(names?.workflows).toEqual(
       shared.map((name) => name.replace("acme-staging-email-", "acme-staging-two---email-")),
     );
+  });
+
+  test("a Worker owning DB has its own rank worker, with the Workflow only that worker starts", () => {
+    const ranked = leaderboard({
+      boards: [{ key: "daily-points", direction: "desc", window: "0 0 * * *", retain: 7 }],
+    });
+    expect(ownHostNames("acme", "staging", ranked, two)).toMatchObject({
+      script: "acme-staging-two---leaderboard",
+      workflows: ["acme-staging-two---leaderboard-rank"],
+    });
   });
 
   test("a Worker owning nothing the host binds shares the host, and has none to delete", () => {

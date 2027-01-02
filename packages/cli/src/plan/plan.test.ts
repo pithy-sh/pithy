@@ -6,14 +6,22 @@ import { z } from "zod";
 import { DRY_RUN_ARG, emptyPlan, Plan, planText } from "./plan";
 
 /**
- * **One plan shape, whichever command made it (#697).** Every `--dry-run --json` payload carries `plan`,
+ * **One plan shape, whichever command made it.** Every `--dry-run --json` payload carries `plan`,
  * and an agent reads all of them with one parser. These hold the shape itself; `dryRun.test.ts` holds every
  * command that takes `--dry-run` to it.
  */
 
 describe("Plan", () => {
   test("an empty plan has every list, so one parser reads every command's", () => {
-    expect(emptyPlan()).toEqual({ files: [], resources: [], migrations: [], secrets: [], data: [], notes: [] });
+    expect(emptyPlan()).toEqual({
+      files: [],
+      resources: [],
+      deletions: [],
+      migrations: [],
+      secrets: [],
+      data: [],
+      notes: [],
+    });
     expect(Plan.parse(emptyPlan())).toEqual(emptyPlan());
   });
 
@@ -71,6 +79,13 @@ describe("planText", () => {
       "Would write 3 to d1 DB.users.",
       "Then migrates dev.",
     ]);
+  });
+
+  test("a deletion is said as one", () => {
+    const deletion = { kind: "worker" as const, name: "acme-prod-leaderboard", env: "prod", reason: "Not needed." };
+    const plan = { ...emptyPlan(), deletions: [deletion] };
+    expect(Plan.parse(plan)).toEqual(plan);
+    expect(planText(plan)).toEqual(["Would delete worker acme-prod-leaderboard (prod)."]);
   });
 
   test("a plan with nothing in it says so", () => {

@@ -826,7 +826,9 @@ async function provisionBranch(
           audit: seams.audit,
         }),
     });
-    const hosts = plannedFeatureHosts(identity, capabilities, { store: store !== null });
+    // Every Worker's own composition: one may need a kit host that another's config of the same capability does not.
+    const composed = (await workers()).flatMap((worker) => worker.capabilities);
+    const hosts = plannedFeatureHosts(identity, composed, { store: store !== null });
     writeReport(report, {
       json: options.json,
       seeded: true,
@@ -882,7 +884,8 @@ async function provisionBranch(
         feature: identity,
         ...(store ? { ids: { storeId: store.storeId } } : {}),
         // What the host gate follows a bound id to: the feature's own, asked of the account by name.
-        featureOwned: (feature, composed) => featureOwnedIds(provisioners, feature, composed),
+        featureOwned: (feature, composed, owners) => featureOwnedIds(provisioners, feature, composed, owners),
+        audit,
       }),
     ...(progress ? { onProgress: progress } : {}),
     audit,
@@ -1164,8 +1167,8 @@ export default withContract(
   }),
   {
     output: "document",
-    // 2: a resource's `kind`, in the report, the plan and the events, takes `queue`.
-    schemaVersion: 2,
+    // 3: a kit Worker's `outcome`, in `hosts`, takes `deleted`.
+    schemaVersion: 3,
     payload: ProvisionPayload,
     events: ProvisionEvents,
     mutates: true,

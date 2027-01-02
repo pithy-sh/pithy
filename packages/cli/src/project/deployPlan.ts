@@ -11,9 +11,9 @@ import { type KitDeployReport, kitDeployFailed } from "./deployKit";
 /**
  * **`pithy deploy --dry-run`'s plan.**
  *
- * Deploy uploads Workers and does nothing else, so a plan's `resources` are its uploads: each app Worker whose
- * bundle `wrangler deploy --dry-run` accepted and whose stamp says the run would ship it, and each kit Worker
- * whose stamp says the same.
+ * A plan's `resources` are the deploy's uploads: each app Worker whose bundle `wrangler deploy --dry-run` accepted
+ * and whose stamp says the run would ship it, and each kit Worker whose stamp says the same. `deletions` are the kit
+ * Workers the config no longer needs, and their Workflows.
  * `files`, `migrations`, `secrets` and `data` stay empty, because a deploy writes none of them.
  *
  * **What a deploy does not do goes in `notes`.** The migrations it would leave unapplied are named there,
@@ -81,6 +81,12 @@ export function deployPlan(input: DeployPlanInput): Plan {
   for (const planned of input.kit?.planned ?? []) {
     const upload: PlanResource = { kind: "worker", name: planned.worker, ...env, action: "upload" };
     plan.resources.push({ ...upload, reason: planned.reason });
+    // What the Worker would delete on its first run, which no list of this deploy's own changes holds.
+    for (const line of planned.prunes ?? []) plan.notes.push(`${planned.worker}: ${line}.`);
+  }
+  for (const { worker, workflows, reason } of input.kit?.deletions ?? []) {
+    for (const name of workflows) plan.deletions.push({ kind: "workflow", name, ...env, reason });
+    plan.deletions.push({ kind: "worker", name: worker, ...env, reason });
   }
   const pending = pendingNote(input.env, input.pending);
   if (pending !== undefined) plan.notes.push(pending);

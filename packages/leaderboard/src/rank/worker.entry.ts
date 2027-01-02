@@ -32,11 +32,9 @@ import { materializedBoards, RankPassContinuation } from "./worker";
  * into an incoherent rank set. A crashed instance's lock ages out (see `lock.ts`) so the next fire
  * reclaims it.
  *
- * Why it does NOT require a dedicated worker: this is a Workflow class plus a `scheduled()` handler plus
- * one cron trigger. `pithy add leaderboard` deploys it as its own small worker by default (the template
- * in `wrangler.jsonc`), but the same three pieces can be merged into the adopter's app worker — the
- * capability contributes the Workflow through its manifest. A cron trigger is the one hard requirement;
- * a separate worker is not.
+ * `pithy deploy` deploys it as its own small worker, off the request path, when the config needs it
+ * (`needsRankWorker`). The pass itself needs only this class, a `scheduled()` handler and a cron trigger, so an
+ * app Worker that exports the same three runs it too.
  *
  * Bounded however many instances there are: a family's instances have no ceiling, so one run walks the
  * configured boards and one page of instances (`INSTANCE_PAGE_SIZE`), then, when more follow, starts the

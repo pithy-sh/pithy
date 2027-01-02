@@ -10,6 +10,8 @@ import type { WorkflowHostTemplate } from "@pithy-sh/core/src/workflow/host";
 import { email } from "@pithy-sh/email/src/capability";
 import type { EmailWorkerWranglerTemplate } from "@pithy-sh/email/src/provision/resolveEmailConfig";
 import { resolveEmailConfig } from "@pithy-sh/email/src/provision/resolveEmailConfig";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
+import { resolveLeaderboardConfig } from "@pithy-sh/leaderboard/src/provision/resolveLeaderboardConfig";
 import { media } from "@pithy-sh/media/src/capability";
 import { mediaBucketName } from "@pithy-sh/media/src/provision/provisionMedia";
 import { resolveMediaConfig } from "@pithy-sh/media/src/provision/resolveMediaConfig";
@@ -98,7 +100,7 @@ const DATABASE_IDS: Record<string, string> = {
  * least one field the schema would not have chosen.
  */
 const COMPOSED = {
-  // The trail in a database of its own, so a host that read `DB` by assumption would bind the wrong one (#822).
+  // The trail in a database of its own, so a host that read `DB` by assumption would bind the wrong one.
   audit: audit({ database: "AUDIT_DB" }),
   email: email({
     fromAddress: "hello@acme.example",
@@ -113,9 +115,13 @@ const COMPOSED = {
   storage: storage({ visibility: { default: "public" }, pendingTtlSeconds: 3600 }),
   payments: payments({ billingSubject: "user", basePath: "/billing", graceGrantsAccess: true }),
   support: support({ inboundAddresses: ["help@support.acme.example"] }),
+  leaderboard: leaderboard({
+    boards: [{ key: "daily-points", direction: "desc", window: "0 0 * * *", retain: 7 }],
+    rank: { materialize: "*/15 * * * *" },
+  }),
   testers: testers({ snapshotHourUtc: 9, activeWithinDays: 7 }),
   vector: vector({ indexes: { notes: { model: "@cf/baai/bge-base-en-v1.5", dimensions: 768 } } }),
-  // A secret on a period, so the schedule both paths stamp into the manager is not an empty list (#602).
+  // A secret on a period, so the schedule both paths stamp into the manager is not an empty list.
   secrets: secrets({
     registry: {
       "app-session-secret": {
@@ -186,7 +192,7 @@ const SECRET_HOST = {
  */
 const VIA_PROVISION: Record<keyof typeof COMPOSED, () => Promise<WorkflowHostTemplate>> = {
   // No provision of its own: the checkpoint host is created by `pithy deploy`, so this is the resolver it must
-  // agree with, reading the adopter's `audit({ database })` and the bucket `pithy provision` creates (#822).
+  // agree with, reading the adopter's `audit({ database })` and the bucket `pithy provision` creates.
   audit: async () =>
     resolveAuditConfig(await template("@pithy-sh/audit/src/workflows/worker"), {
       project: PROJECT,
@@ -231,6 +237,14 @@ const VIA_PROVISION: Record<keyof typeof COMPOSED, () => Promise<WorkflowHostTem
       appDatabaseId: DATABASE_IDS.DB as string,
       supportConfig: COMPOSED.support.supportConfig,
     }),
+  // No provision of its own either: `pithy deploy` creates the rank worker.
+  leaderboard: async () =>
+    resolveLeaderboardConfig(await template("@pithy-sh/leaderboard/src/rank/worker.entry"), {
+      project: PROJECT,
+      env: ENV,
+      appDatabaseId: DATABASE_IDS.DB as string,
+      leaderboardConfig: COMPOSED.leaderboard.leaderboardConfig,
+    }),
   // `testersProvisioner.ts:164`, with the sending identity `commands/testers.ts:404` copies off the
   // composed email capability — the four fields, `messages` included.
   testers: async () =>
@@ -259,7 +273,7 @@ const VIA_PROVISION: Record<keyof typeof COMPOSED, () => Promise<WorkflowHostTem
       config: COMPOSED.vector.vectorConfig,
     }),
   // `secretsProvisioner.ts`'s `buildManagerDeploy`, with the schedule `pithy secrets provision` hands it: the
-  // project's merged registry and its last declared environment (#602).
+  // project's merged registry and its last declared environment.
   secrets: async () =>
     resolveManagerConfig(await template<ManagerWranglerTemplate>("@pithy-sh/secrets/src/manager/worker"), {
       project: PROJECT,
@@ -290,6 +304,13 @@ describe("pithy deploy --kit resolves what pithy <capability> provision resolves
  * what broke rather than only that something did.
  */
 describe("what the adopter's configuration decides", () => {
+  test("leaderboard deploys the project's boards, at the project's refresh schedule", async () => {
+    const config = await viaKit("leaderboard");
+    expect(JSON.parse(config.vars?.LEADERBOARD_CONFIG as string)).toEqual(COMPOSED.leaderboard.leaderboardConfig);
+    expect(config.triggers?.crons).toEqual(["*/15 * * * *"]);
+    expect(config.d1_databases?.map((entry) => [entry.binding, entry.database_id])).toEqual([["DB", "db-app-1"]]);
+  });
+
   test("media deploys the project's visibility policy, not the schema's", async () => {
     const config = await viaKit("media");
     expect(config.kv_namespaces).toBeUndefined();

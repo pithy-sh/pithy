@@ -74,6 +74,7 @@ interface HostBindingConfig {
   env?: Record<
     string,
     | {
+        name?: string;
         workflows?: { binding?: string; script_name?: string }[];
         services?: { binding?: string; service?: string }[];
       }
@@ -110,6 +111,13 @@ export async function checkHostBindings(options: HostBindingsOptions): Promise<H
   const capabilitiesFor =
     options.capabilitiesFor ??
     ((dir: string) => composeFor(LOCAL_ENVIRONMENT, async (load) => allCapabilities(await load(dir))));
+
+  // The scripts the project's own Workers deploy as: a service binding into one is never a kit host's.
+  const appScripts = new Set<string>();
+  for (const worker of workers) {
+    const config = (await readWranglerConfig(worker.dir).catch(() => undefined)) as HostBindingConfig | undefined;
+    for (const env of environments) appScripts.add(config?.env?.[env]?.name ?? `${worker.name}-${env}`);
+  }
 
   const stale: StaleHostBinding[] = [];
   let unreadable = false;
@@ -150,7 +158,7 @@ export async function checkHostBindings(options: HostBindingsOptions): Promise<H
       }
       // A service binding reaches a kit host the same way, and the same host must answer it.
       for (const entry of stanza.services ?? []) {
-        if (entry.binding === undefined || entry.service === undefined) continue;
+        if (entry.binding === undefined || entry.service === undefined || appScripts.has(entry.service)) continue;
         const spec = HOST_WORKERS.find((candidate) =>
           isKitHost(entry.service as string, project, env, candidate.capability),
         );

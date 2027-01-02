@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { declineRefusal, type ReconcileApplied, type ReconcilePlan } from "../capabilities/reconcile";
 import { declaredSpecs } from "../kitPackages/ranges";
 import type { RegistryFetch } from "../kitPackages/registry";
-import { Plan } from "../plan/plan";
+import { emptyPlan, Plan } from "../plan/plan";
 import { AGENTS_FILE, BLOCK_CLOSE, BLOCK_OPEN, renderAgentsBlock, syncAgentsBlock } from "../project/agentInstructions";
 import { scaffoldProject } from "../project/scaffold";
 import { doctorHarness } from "../test-utils/doctorHarness";
@@ -1759,7 +1759,7 @@ describe("planUpgrade", () => {
 
   test("a clean run plans nothing", async () => {
     const planned = await planUpgrade(root, runOf({}), false);
-    expect(Plan.parse(planned)).toEqual({ files: [], resources: [], migrations: [], secrets: [], data: [], notes: [] });
+    expect(Plan.parse(planned)).toEqual(emptyPlan());
   });
 
   test("a missing binding names its stanza: the top-level one for dev, env.<name> for the rest", async () => {

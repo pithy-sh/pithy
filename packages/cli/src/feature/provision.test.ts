@@ -16,6 +16,7 @@ import {
   featureWorkerName,
   isFeatureOwnedName,
 } from "@pithy-sh/core/src/naming/feature";
+import { leaderboard } from "@pithy-sh/leaderboard/src/capability";
 import { secrets } from "@pithy-sh/secrets/src/capability";
 import { parse } from "comment-json";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -23,6 +24,7 @@ import { z } from "zod";
 import type { CliAuditEvent } from "../audit/cliAudit";
 import { CloudflareSecretsProvisioner } from "../capabilities/secretsProvisioner";
 import { sourceFiles } from "../ci/sourceFiles";
+import type { KitWorkerDeploy } from "../project/deployKit";
 import type { ProvisionWorker } from "../provision/environment";
 import { featureConfigPath } from "../provision/featureConfig";
 import {
@@ -185,6 +187,28 @@ describe("provisionFeature / deprovisionFeature", () => {
       expect([...stores.d1.keys(), ...stores.kv.keys(), ...stores.r2.keys()]).toEqual([]);
     },
   );
+
+  test.each([true, false])("refuses apps/leaderboard only when the rank worker is needed (%s)", async (needed) => {
+    const scores = join(dir, "apps", "leaderboard");
+    await mkdir(scores, { recursive: true });
+    await writeFile(join(scores, "wrangler.jsonc"), '{ "name": "acme-leaderboard" }\n');
+    const composed = [
+      ...capabilities,
+      { name: "leaderboard", requiredBindings: [], rankWorker: { needed, prunes: [] } } as unknown as Capability,
+    ];
+    const run = provisionFeature({
+      administersItself: false,
+      projectDir: dir,
+      capabilities: composed,
+      identity,
+      provisioners: fakeProvisioners().provisioners,
+      resolveWorkers: async () => [{ name: "acme-leaderboard", dir: scores, capabilities: composed }],
+      migrate: async () => {},
+      seed: async () => {},
+    });
+    if (needed) await expect(run).rejects.toThrow("the name this feature's leaderboard host takes");
+    else await expect(run).resolves.toBeDefined();
+  });
 
   test("fresh provision creates every resource, records the manifest, writes wrangler ids, migrates + seeds", async () => {
     const { stores, provisioners } = fakeProvisioners();
@@ -2009,7 +2033,7 @@ describe("a feature deployment serves a request", () => {
   });
 
   /** One real provisioning run over stubbed Cloudflare, with the kit host deploying as it would. */
-  async function provision(): Promise<void> {
+  async function provision(others: KitWorkerDeploy[] = [], composing: Capability[] = []): Promise<void> {
     const { provisioners } = fakeProvisioners();
     await provisionFeature({
       administersItself: false,
@@ -2021,7 +2045,7 @@ describe("a feature deployment serves a request", () => {
         {
           name: "acme-board",
           dir: join(dir, "apps", "board"),
-          capabilities,
+          capabilities: [...capabilities, ...composing],
           // The Worker's own `pithy.config.ts`: the libraries it composes, and its app.
           config: { capabilities: [emailHost], app: board },
         },
@@ -2029,11 +2053,32 @@ describe("a feature deployment serves a request", () => {
       migrate: async () => {},
       seed: async () => {},
       deployHosts: async () => ({
-        workers: [{ capability: "email", worker: "acme-f650-app-workflows--email", outcome: "deployed", reason: "" }],
+        workers: [
+          { capability: "email", worker: "acme-f650-app-workflows--email", outcome: "deployed", reason: "" },
+          ...others,
+        ],
         problems: [],
       }),
     });
   }
+
+  test("a kit Worker the config stopped needing is deleted, and that refuses nothing", async () => {
+    const worker = "acme-f650-app-workflows--leaderboard";
+    const row = { capability: "leaderboard", worker, reason: "The config no longer needs it." };
+    await provision([{ ...row, outcome: "deleted" }]);
+    await expect(provision([{ ...row, outcome: "failed" }])).rejects.toThrow();
+  });
+
+  test("a rank worker one Worker's own config needs is a missing host until it deploys", async () => {
+    const ranked = leaderboard({
+      boards: [{ key: "daily-points", direction: "desc", window: "0 0 * * *", retain: 7 }],
+    });
+    await expect(provision([], [ranked])).rejects.toMatchObject({
+      payload: { action: expect.stringContaining("leaderboard: not deployed.") },
+    });
+    const worker = "acme-f650-app-workflows--leaderboard";
+    await provision([{ capability: "leaderboard", worker, outcome: "deployed", reason: "" }], [ranked]);
+  });
 
   /**
    * **A job with no class is refused before anything is created.**

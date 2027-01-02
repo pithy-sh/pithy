@@ -54,6 +54,13 @@ export const DEPLOY_STAMP_VAR = "PITHY_DEPLOY_STAMP";
  */
 export const UNFINISHED_STAMP = "unfinished";
 
+/**
+ * The var naming the capability a kit Worker belongs to, in every upload, finished or not, and in no app Worker's.
+ * It is how a deploy knows a script is the kit's before it deletes one: an app Worker can take a kit Worker's name,
+ * run its Workflow and carry its config.
+ */
+export const KIT_HOST_VAR = "PITHY_KIT_HOST";
+
 /** How many hex characters of the digest the stamp carries. Change detection, not a signature. */
 const HASH_LENGTH = 16;
 
@@ -114,12 +121,22 @@ export function deployStamp(config: WorkflowHostTemplate, version: string): stri
  * a resolver may hand to something else on the same run.
  */
 export function stampConfig(config: WorkflowHostTemplate, stamp: string): WorkflowHostTemplate {
-  // The vars are copied one by one into a block of the copy's own, so the stamp never lands in the caller's.
+  return withVar(config, DEPLOY_STAMP_VAR, stamp);
+}
+
+/** A copy of the config with one var set. */
+function withVar(config: WorkflowHostTemplate, name: string, value: string): WorkflowHostTemplate {
+  // The vars are copied one by one into a block of the copy's own, so the new one never lands in the caller's.
   const { vars = {}, ...rest } = config;
-  const stamped: WorkflowHostTemplate = rest;
-  for (const [name, value] of Object.entries(vars)) setStanzaVar(stamped, name, value);
-  setStanzaVar(stamped, DEPLOY_STAMP_VAR, stamp);
-  return stamped;
+  const copy: WorkflowHostTemplate = rest;
+  for (const [key, held] of Object.entries(vars)) setStanzaVar(copy, key, held);
+  setStanzaVar(copy, name, value);
+  return copy;
+}
+
+/** The config with {@link KIT_HOST_VAR} naming its capability. A copy, as {@link stampConfig}'s is. */
+export function markKitHost(config: WorkflowHostTemplate, capability: string): WorkflowHostTemplate {
+  return withVar(config, KIT_HOST_VAR, capability);
 }
 
 /** A stamp read off a deployed Worker, split back into the two facts it carries. */
